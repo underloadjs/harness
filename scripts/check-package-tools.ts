@@ -122,9 +122,19 @@ const RUNTIME_SOURCE_ENTRIES = [
     'toolRegistry.tool.ts',
     'toolRequest.tool.ts',
     'fetch.tool.ts',
-    'search.tool.ts'
+    'search.tool.ts',
+    // The browser render (2026-11-28 spec). Listed, so its absence is now a FAILURE rather
+    // than a line in `additionalRuntime`: the opt-in entry ships and must compile in the
+    // copied package exactly like the two web rows. It has ZERO imports — the launch
+    // posture lives in `harness.runtime.screenshot`, never in editable source — so the
+    // `dependencies: []` assertion in the web-entry check below holds.
+    'screenshot.tool.ts'
 ];
-const WEB_SOURCE_ENTRIES = ['fetch.tool.ts', 'search.tool.ts'];
+// The opt-in rows this gate compiles and registers without invoking: each needs a
+// configured harness (a provider closure for `fetch`/`search`, a Chromium launch posture
+// for `screenshot`), so the check proves independent loadability and a source record, and
+// never makes a network call or starts a browser.
+const WEB_SOURCE_ENTRIES = ['fetch.tool.ts', 'search.tool.ts', 'screenshot.tool.ts'];
 // App tool entries (T25): DERIVED from the server tools folders, never a hand list.
 // The layout is the contract: `src/server/tools/shared` IS the shared toolbox. There used
 // to be a second, opt-in folder — `src/server/tools/examples`, which held the one file the

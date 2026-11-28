@@ -202,6 +202,10 @@ const TOOL_NAMES = [
     // N4: conditional harness-owned tools, appended to the global catalogue.
     'actionRequest',
     'threadFork',
+    // The browser render (2026-11-28 spec) is NOT in the core block: `screenshot` is one
+    // of the activations `createCoreToolEntries()` filters out
+    // (./harnesses/core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`), so like `search` and
+    // `fetch` it is represented once — by the catalogue's Browser row at the tail below.
     'syntax',
     'read',
     'write',
@@ -219,7 +223,13 @@ const TOOL_NAMES = [
     'textSummarize',
     'search',
     // R9-R11: the web core pair is listed together (src/server/harnesses/webfetch.ts).
-    'fetch'
+    'fetch',
+    // 2026-11-28 spec: the catalogue's Browser row is appended LAST by
+    // `createToolCatalogue` (./harnesses/index.ts:283-300), listed in both the
+    // configured and the unconfigured state (./harnesses/browser.ts). It is the ONLY
+    // `screenshot` row over HTTP: the core block filters the `browser` activation
+    // (./harnesses/core.ts), mirroring the single `search`/`fetch` rows above.
+    'screenshot'
 ];
 
 const parseSse = (text: string): SessionStreamItem[] => {

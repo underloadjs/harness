@@ -417,7 +417,7 @@ import type { ThreadAddressCandidate } from './core';
 // Only the two provider FACTORIES are imported here. The preset table and the web
 // wire names are no longer needed for registration: every baseline row comes from
 // descriptor discovery, so this module holds no inventory of tool names.
-import { createWebSearchTool, createWebFetchTool } from './tools';
+import { createWebSearchTool, createWebFetchTool, createScreenshotTool } from './tools';
 // The plugin framework (R2/R3/R4). `BUILTIN_PLUGINS` is the GENERATED auto-discovery
 // result (src/plugins/**/*.plugin.ts); the bus and the default settings provider are
 // built once per harness so no plugin state is ever shared between two writers.
@@ -2027,6 +2027,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             case 'threads':
             case 'websearch':
             case 'webfetch':
+            case 'browser':
                 // Registered on their own trigger, not at startup.
                 return false;
             default:
@@ -2035,7 +2036,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 throw new HarnessError(
                     `Tool "${descriptor.name}" declares activation ${JSON.stringify(
                         String(descriptor.activation)
-                    )}, which this harness does not understand. Use always, creation, delegation, interaction, forks, threads, websearch, or webfetch.`
+                    )}, which this harness does not understand. Use always, creation, delegation, interaction, forks, threads, websearch, webfetch, or browser.`
                 );
         }
     });
@@ -4768,9 +4769,9 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     const downloadsDirectory = downloadsDirectorySettingOf(configuration.downloadsDirectory);
 
     // Per-harness network closures. They are populated during startup from the
-    // `websearch`/`webfetch` configuration and carry the credentials; the compiled
-    // source entries only reference the operations, never the keys.
-    const webOperations: { search?: Tool; fetch?: Tool } = {};
+    // `websearch`/`webfetch`/`browser` configuration and carry the credentials; the
+    // compiled source entries only reference the operations, never the keys.
+    const webOperations: { search?: Tool; fetch?: Tool; screenshot?: Tool } = {};
 
     // Live operations used by the standalone core source entries. These are not a
     // capability substitute: core tools also receive the full `context.harness`.
@@ -4809,6 +4810,18 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
 
             if (operation === undefined) {
                 throw new HarnessError('fetch is not configured for this harness.');
+            }
+
+            return operation.execute(context);
+        },
+        // The browser render, dispatched exactly like `fetch`: the compiled entry names
+        // the operation, and the launch posture (binary, CDP endpoint, SSRF allowlist,
+        // capture seam) stays in the tool closure built from `configuration.browser`.
+        screenshot: (context) => {
+            const operation = webOperations.screenshot;
+
+            if (operation === undefined) {
+                throw new HarnessError('screenshot is not configured for this harness.');
             }
 
             return operation.execute(context);
@@ -7075,17 +7088,18 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         registerAtStartup({ name, definition: wrapped, ...configured.source });
     }
 
-    // Opt-in web tools (W3/W4). The provider closure (and its credentials) stays
-    // harness-owned; the REGISTERED entry is the discovered `websearch`/`webfetch`
-    // descriptor, compiled from its editable source. Candidate metadata supplies the
-    // configured provider surface (dynamic schema), so no credential or provider
-    // list is baked into source.
+    // Opt-in web tools (W3/W4) and the browser render. The provider closure (and its
+    // credentials) — or the browser launch posture, for `browser` — stays harness-owned;
+    // the REGISTERED entry is the discovered `websearch`/`webfetch`/`browser` descriptor,
+    // compiled from its editable source. Candidate metadata supplies the configured
+    // surface (dynamic schema and the posture-aware description), so no credential,
+    // provider list, or allowlist is baked into source.
     //
-    // DERIVED (T19/R8): the two names are no longer hardcoded. The descriptors with
-    // those activations ARE the rows, so adding another provider-backed tool needs
-    // no edit here.
+    // DERIVED (T19/R8): the names are no longer hardcoded. The descriptors with those
+    // activations ARE the rows, so adding another provider-backed tool needs no edit
+    // here — which is exactly how `browser` joined without touching the descriptor scan.
     const registerWebTool = (
-        activation: 'websearch' | 'webfetch',
+        activation: 'websearch' | 'webfetch' | 'browser',
         configured: unknown,
         create: () => Tool | undefined
     ): void => {
@@ -7102,8 +7116,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         const operation = create();
         if (operation === undefined) return;
 
+        // The closure the compiled source entry dispatches through. A three-way branch
+        // rather than a map, so a new activation cannot silently fall into `fetch`.
         if (activation === 'websearch') webOperations.search = operation;
-        else webOperations.fetch = operation;
+        else if (activation === 'webfetch') webOperations.fetch = operation;
+        else webOperations.screenshot = operation;
 
         // The provider surface (description, tags, dynamic schema) replaces the
         // entry's generic literal. That is the documented contract: the credential
@@ -7123,6 +7140,14 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
 
     registerWebTool('webfetch', configuration.webfetch, () =>
         createWebFetchTool(configuration.webfetch === true ? {} : (configuration.webfetch as never))
+    );
+
+    // The browser render (2026-11-28 spec). `true` means Chromium defaults; the factory
+    // ALWAYS returns a tool, because the capability needs no credential — a missing
+    // `playwright` install or browser binary fails the first CALL with the install
+    // sentence, which is the honest posture for a deployment dependency (§5).
+    registerWebTool('browser', configuration.browser, () =>
+        createScreenshotTool(configuration.browser === true ? {} : (configuration.browser as never))
     );
 
     // THE SCOPE ESCAPE HATCH (delegate-stress finding 2, landed 2026-11-09).
@@ -20026,6 +20051,18 @@ export {
     // WEB_SEARCH_METADATA plays for search.
     WEB_FETCH_METADATA,
     WEB_FETCH_TOOL_NAME,
+    // The browser render, same three exports and same role: the server catalogue's
+    // `unconfigured` row for a harness without `browser: true` needs the static
+    // metadata and the wire name without constructing an engine.
+    //
+    // `closeScreenshotBrowsers` travels with them because it is a HOST door, not a tool
+    // detail: a CLI host or a test suite that must exit promptly has no way to close the
+    // process-level Chromium pool without it (spec §5), and a re-export from an internal
+    // path would make every host hard-code `src/engine/tools/browser/playwright`.
+    createScreenshotTool,
+    SCREENSHOT_METADATA,
+    SCREENSHOT_TOOL_NAME,
+    closeScreenshotBrowsers,
     presetTools
 } from './tools';
 export type {

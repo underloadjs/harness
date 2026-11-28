@@ -448,12 +448,20 @@ const wireMessage = (message: HarnessMessage, policy: AttachmentPolicy): Record<
             return wire;
         }
 
-        case 'tool':
+        case 'tool': {
+            // A MEDIA-ONLY tool result — the `screenshot` contract is `toolMedia('',
+            // images)` — commits an EMPTY content string, and some providers reject an
+            // empty `tool` content outright. The fallback is one space, and it is a WIRE
+            // fact only: the transcript keeps `''`, so snapshots, forks, and the §4
+            // marker rule stay byte-stable, and no summary text is invented to stand in
+            // for an image the model is about to receive as a separate user-role part
+            // (`wireToolMediaMessages`, below).
             return {
                 role: 'tool',
                 tool_call_id: message.toolCallId,
-                content: message.content
+                content: message.content === '' ? ' ' : message.content
             };
+        }
 
         case 'system':
             return { role: 'system', content: message.content };

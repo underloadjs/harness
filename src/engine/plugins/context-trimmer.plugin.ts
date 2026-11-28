@@ -1140,6 +1140,14 @@ const effectiveOutcomeOf = (
 
     if (outcome !== RESOLVING_OUTCOME) return outcome;
 
+    // A result that carries ATTACHMENTS is not blank, however blank its text is. The
+    // `screenshot` contract is `toolMedia('', images)` — the image IS the entire result
+    // (docs/tasks/2026-11-28-screenshot-tool.md §4) — so classifying it as `empty` would
+    // let an operator who opts into `invalidOutcomes=...,empty` prune the whole turn out
+    // of context, pixels and all, which is the one outcome that makes the call
+    // worthless. The text alone cannot see this fact; the attachment list is it.
+    if (Array.isArray(result.attachments) && result.attachments.length > 0) return 'completed';
+
     return typeof result.content === 'string' && result.content.trim().length === 0 ? 'empty' : 'completed';
 };
 

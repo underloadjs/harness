@@ -141,7 +141,7 @@ describe('tool catalogue', () => {
         expect(JSON.stringify(entry?.availability)).not.toContain('exa-secret-key');
     });
 
-    it('keeps the preset and harness groups intact, then appends the web pair', () => {
+    it('keeps the preset and harness groups intact, then appends the environment rows', () => {
         const catalogue = createToolCatalogue({ websearch: keyless() });
 
         expect(catalogue.entries.map((entry) => entry.name)).toEqual([
@@ -167,7 +167,13 @@ describe('tool catalogue', () => {
             // R9-R11: the fetch entry rides with search. It is the second half of the
             // environment-backed core pair, so a card can only advertise the
             // declaration its harness will really make because this entry exists.
-            'fetch'
+            'fetch',
+            // The browser row LAST: it is the third environment-backed entry, and a client
+            // that executes the list without reading `availability` must not meet a
+            // non-callable row in the middle of it. Listed always, callable only under
+            // `browser: true` + an installed `playwright` — see ./browser.test.ts for the
+            // exact availability pins.
+            'screenshot'
         ]);
 
         // Existing tools keep working exactly as before; only the two web rows carry
@@ -178,6 +184,11 @@ describe('tool catalogue', () => {
         // Fetch needs no key: the default entry is executable (native provider).
         expect(catalogue.find('fetch')?.availability?.state).toBe('available');
         expect(catalogue.tools.fetch).toBeDefined();
+        // THE BROWSER DEFAULT IS OFF. The row is listed like the other two, but with no
+        // `browser` opt-in there is nothing to call — the opposite default from `fetch`,
+        // which is the whole point of the divergence documented in ./browser.ts.
+        expect(catalogue.find('screenshot')?.availability?.state).toBe('unconfigured');
+        expect(catalogue.tools.screenshot).toBeUndefined();
     });
 
     it('advertises fetch on a live card only while the catalogue can run it', () => {

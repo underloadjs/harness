@@ -2610,6 +2610,132 @@ export const BUILTIN_TOOL_DESCRIPTORS: readonly BuiltinToolDescriptor[] = [
     alwaysDeclared: true
 },
 {
+    name: "screenshot",
+    metadata: {
+        name: "screenshot",
+        description: "Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, or `file`; the result is the image, not a text summary. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. This generic revision is replaceable source: the configured browser posture is supplied at registration.",
+        tags: [
+            "browser",
+            "screenshot",
+            "snapshot",
+            "render",
+            "visual",
+            "page",
+            "html",
+            "url",
+            "image",
+            "eyes"
+        ],
+        parameters: {
+            type: "object",
+            properties: {
+                url: {
+                    type: "string",
+                    description: "Absolute http(s) URL to render."
+                },
+                html: {
+                    type: "string",
+                    description: "Raw HTML to render."
+                },
+                file: {
+                    type: "string",
+                    description: "Path to a local .html/.htm/.xhtml file, relative to the working directory."
+                },
+                baseUrl: {
+                    type: "string",
+                    description: "Base URL for relative assets when html is used."
+                },
+                viewport: {
+                    type: "object",
+                    properties: {
+                        width: {
+                            type: "integer",
+                            minimum: 320,
+                            maximum: 4096
+                        },
+                        height: {
+                            type: "integer",
+                            minimum: 240,
+                            maximum: 4096
+                        },
+                        deviceScaleFactor: {
+                            type: "number",
+                            minimum: 1,
+                            maximum: 3
+                        }
+                    },
+                    additionalProperties: false
+                },
+                fullPage: {
+                    type: "boolean"
+                },
+                waitUntil: {
+                    type: "string",
+                    enum: [
+                        "load",
+                        "domcontentloaded",
+                        "networkidle"
+                    ]
+                },
+                waitForSelector: {
+                    type: "string"
+                },
+                delayMs: {
+                    type: "integer",
+                    minimum: 0,
+                    maximum: 10000
+                },
+                timeoutMs: {
+                    type: "integer",
+                    minimum: 1000,
+                    maximum: 120000
+                },
+                colorScheme: {
+                    type: "string",
+                    enum: [
+                        "light",
+                        "dark"
+                    ]
+                },
+                maxBytes: {
+                    type: "integer",
+                    minimum: 0,
+                    description: "Encoded-size target in bytes; 0 means no target beyond the harness media profile."
+                }
+            },
+            additionalProperties: false,
+            oneOf: [
+                {
+                    required: [
+                        "url"
+                    ]
+                },
+                {
+                    required: [
+                        "html"
+                    ]
+                },
+                {
+                    required: [
+                        "file"
+                    ]
+                }
+            ]
+        },
+        visibility: "searchable"
+    },
+    sourcePath: "tools/runtime/screenshot.tool.ts",
+    label: "tools/runtime/screenshot.tool.ts",
+    origin: "package",
+    group: "runtime",
+    activation: "browser",
+    mode: "sync",
+    order: 255,
+    sessionBound: false,
+    listed: true,
+    alwaysDeclared: false
+},
+{
     name: "threadDelete",
     metadata: {
         name: "threadDelete",
@@ -2910,6 +3036,8 @@ export const loadDiscoveredTool = (label: string): Promise<unknown> => {
             return import("../tools/runtime/search.tool");
         case "tools/runtime/fetch.tool.ts":
             return import("../tools/runtime/fetch.tool");
+        case "tools/runtime/screenshot.tool.ts":
+            return import("../tools/runtime/screenshot.tool");
         case "tools/runtime/threadDelete.tool.ts":
             return import("../tools/runtime/threadDelete.tool");
         case "tools/runtime/threadSend.tool.ts":

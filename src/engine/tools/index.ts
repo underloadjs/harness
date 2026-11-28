@@ -209,6 +209,32 @@ export type {
     WebFetchResult
 } from '../types';
 
+// The browser render sits beside the web pair for the same reason: it is opt-in per
+// harness, and what it closes over is that harness's launch posture (binary or CDP
+// endpoint, SSRF allowlist, concurrency, and the optional `capture` seam) rather than a
+// credential. It is NOT in `presetTools` — a preset is shared by every harness, and a
+// browser is a deployment dependency the default harness must not advertise.
+//
+// The factory itself imports nothing external: Playwright, `node:path`, `node:url`, and
+// `node:dns/promises` all load lazily inside `./playwright`, because this line makes the
+// module statically reachable from `src/engine/browser.ts`.
+export {
+    closeScreenshotBrowsers,
+    createScreenshotTool,
+    SCREENSHOT_METADATA,
+    SCREENSHOT_TOOL_NAME
+} from './browser';
+export type {
+    BrowserToolConfiguration,
+    ScreenshotCapture,
+    ScreenshotCaptureSpec,
+    ScreenshotCapturedImage,
+    ScreenshotParameters,
+    ScreenshotResolvedRequest,
+    ScreenshotTile,
+    ScreenshotViewport
+} from '../types';
+
 // `download` IS in `presetTools` (no credential, no per-harness closure), but its
 // types are re-exported here like the web tools' so a direct caller can type the
 // envelope result without reaching into an internal path.

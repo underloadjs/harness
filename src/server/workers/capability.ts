@@ -152,6 +152,11 @@ const laneToolboxPostureOf = (toolbox: HarnessToolboxDefaults): LaneToolboxPostu
         sharedToolbox: shared,
         websearch: toolbox.websearch ?? shared,
         webfetch: toolbox.webfetch ?? shared,
+        // NOT `?? shared`: the browser row's own default is off (see the field's rule in
+        // ./../harnesses/toolbox.ts and ./protocol.ts). The OBJECT form is an opt-in too,
+        // so the projection asks "stated and not false" and drops the posture — a replica
+        // runs Chromium defaults exactly as a durable restore does.
+        browser: toolbox.browser !== undefined && toolbox.browser !== false,
         ...(toolbox.maxIterations === undefined ? {} : { maxIterations: toolbox.maxIterations }),
         // COPIED, so a later mutation of the registry's object cannot move a live
         // lane's blueprint (the snapshot rule every other blueprint field follows).
@@ -441,12 +446,20 @@ export type AuthorityRuntimeMethod = keyof typeof AUTHORITY_RUNTIME_METHODS;
 export const ROUTED_RUNTIME_METHODS = Object.keys(AUTHORITY_RUNTIME_METHODS) as AuthorityRuntimeMethod[];
 
 // The runtime methods a lane runs LOCALLY. `search`/`fetch` are provider/network work with no
-// session-state write. `delegate` is listed because the key EXISTS on the replica and nothing
+// session-state write. `screenshot` joins them for the same reason and with one hard
+// consequence: the key is on EVERY harness runtime (../../engine/harness.ts builds it beside
+// `search`/`fetch` and throws only when the tool is not registered), so an unclassified key
+// makes ./lane-worker-loop.ts refuse the hello for EVERY lane worker in the build, not just
+// one whose card enabled the browser. Like those two, it writes nothing to the canonical
+// document: it renders, and returns media into the lane's own tool result. The optional
+// `playwright` dependency is the worker's problem in the same way the provider credential is
+// the replica's for `search` — a lane without a browser fails the CALL, naming the install.
+// `delegate` is listed because the key EXISTS on the replica and nothing
 // crosses for it - T12 (S7) replaced it with the nested-run refusal (./lane-worker-loop.ts
 // `refuseNestedRuns`), so the classification stays "local" while the behaviour is a named
 // refusal. A new runtime method must be classified here or above before a worker accepts a
 // run, and ./lane-authority.test.ts asserts the two sets cover every key the replica exposes.
-export const LOCAL_RUNTIME_METHODS = ['delegate', 'search', 'fetch'] as const;
+export const LOCAL_RUNTIME_METHODS = ['delegate', 'search', 'fetch', 'screenshot'] as const;
 
 export type LocalRuntimeMethod = (typeof LOCAL_RUNTIME_METHODS)[number];
 

@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agent, tool, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { agent, SCREENSHOT_TOOL_NAME, tool, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
 import type { HarnessCommandConfiguration, HarnessPlugin, HarnessProgress } from '../../engine/harness';
 import { agentProfiles } from '../../engine/agents';
 import { BUILTIN_PLUGINS } from '../../engine/plugin/manifest';
@@ -831,9 +831,13 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
 
         expect(chat.tools).toEqual([]);
         expect(chat.environmentTools).toBeUndefined();
+        // The compiled card records the RESOLVED posture, and `browser` is part of it: a
+        // shared deployment floor does not buy a Chromium binary, so the row stays off for
+        // a tool-less card exactly like the two web rows (./types.ts
+        // `HarnessToolboxDefaults.browser`, ./toolbox.ts `useBrowser`).
         expect(chat.creation).toEqual({
             factory: 'profiled',
-            toolbox: { sharedToolbox: false, websearch: false, webfetch: false }
+            toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false }
         });
 
         const chatTools = Object.keys(chat.create(SETTINGS, progress).tools);
@@ -841,15 +845,22 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         expect(chatTools).not.toContain('read');
         expect(chatTools).not.toContain(WEB_SEARCH_TOOL_NAME);
         expect(chatTools).not.toContain(WEB_FETCH_TOOL_NAME);
+        expect(chatTools).not.toContain(SCREENSHOT_TOOL_NAME);
 
         // The seven real cards keep the shared set AND both rows they declare.
         expect(general.tools).toEqual([...SHARED_TOOL_NAMES]);
         expect(general.environmentTools).toEqual([WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME]);
+        // `browser: false` rides the materialized posture even for a shared-toolbox card:
+        // the row is absent from `environmentTools` for exactly the same reason, so the
+        // declaration and the factory still agree.
         expect(general.creation).toEqual({
             factory: 'profiled',
-            toolbox: { sharedToolbox: true, websearch: true, webfetch: true }
+            toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: false }
         });
         expect(Object.keys(general.create(SETTINGS, progress).tools)).toContain('read');
+        expect(Object.keys(general.create(SETTINGS, progress).tools)).not.toContain(
+            SCREENSHOT_TOOL_NAME
+        );
     });
 
     it('an advanced factory declares only what the host stated', () => {

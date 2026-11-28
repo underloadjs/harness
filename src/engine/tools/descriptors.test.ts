@@ -130,6 +130,9 @@ const ALL_PACKAGE_NAMES = [
     'download',
     'search',
     'fetch',
+    // The browser render (2026-11-28): `order: 255`, activation `browser`, so it
+    // registers immediately after `fetch` (250).
+    'screenshot',
     // Issue 0027: the 'threads'-group release door, order 255.
     'threadDelete',
     'threadSend',
@@ -164,13 +167,14 @@ describe('live Node descriptor catalogue (T24)', () => {
         expect(BUILTIN_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name)).not.toContain(
             'syntax'
         );
-        // The generated manifest ships 34 package rows (the 32 historical entries,
-        // plus the `threadDelete` runtime entry at order 255, the `knowledge`
-        // runtime entry at order 95 and the `sleep` runtime entry at order 145); the filter
-        // above removes `syntax`, so 33 is the stale table this simulation really
+        // The generated manifest ships 35 package rows (the historical entries, plus
+        // the `threadDelete` runtime entry at order 255, the `knowledge`
+        // runtime entry at order 95, the `sleep` runtime entry at order 145 and the
+        // `screenshot` browser render at order 255); the
+        // filter above removes `syntax`, so 34 is the stale table this simulation really
         // contains. Kept exact on purpose: a row count that silently moves is how a
         // new `.tool.ts` stops being covered by this file.
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(33);
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(34);
 
         // The live scan still reports the whole package tree, in scan order. The
         // generated table is one row shorter: it lost `syntax` to the filter above.
@@ -321,6 +325,10 @@ describe('live Node descriptor catalogue (T24)', () => {
         'delegate',
         'actionRequest',
         'threadFork',
+        // The browser render is listable (`listed: true`) with the NEW `browser`
+        // activation, the LAST entry of `ACTIVATION_ORDER` (descriptors.ts:305-315),
+        // so it sorts after every other capability row.
+        'screenshot',
         ]);
         // A package catalogue can never contain a host-folder row.
         expect(EXTERNAL_DESCRIPTORS).toEqual([]);

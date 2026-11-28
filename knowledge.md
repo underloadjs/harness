@@ -1171,6 +1171,7 @@ reach into `src/`.
 - [Web search](#web-search) — opt-in per-harness `search` over Exa/Tavily/Linkup
 - [Web fetch](#web-fetch) — opt-in `fetch`: keyless `native` default, hosted `exa`/`linkup`
 - [Web download](#web-download) — always-registered `download`: 20 MiB bytes as model media, saved in the session's folder, saved in the session folder
+- [Browser screenshot](#browser-screenshot) — opt-in `screenshot`: Chromium pixels as model media
 
 ### Harness
 - [harness](#harness-1) — Callable execution loop
@@ -4465,6 +4466,143 @@ private-address tests are restated here and the focused test compares the two
 predicate sets over an address corpus instead of sharing them. The folder barrel is
 type-only for the same reason a value re-export anywhere else would eagerly
 evaluate the entry.
+
+---
+
+## Browser screenshot
+
+`screenshot` (`tools/browser/`) is the third environment-backed capability and the only
+one whose gate is a **binary** instead of a credential or a free flag: it renders a page in
+Chromium and returns the **pixels** as model-facing media. `harness({ browser: true })`
+registers it — or `browser: { executablePath | endpoint | headless | maxConcurrency |
+idleTimeoutMs | allowPrivateHosts | allowedHosts | maxBytes | dns | capture }`, which is the
+same opt-in carrying its launch posture. **The default is off**, and that is a decision
+rather than an omission: a Chromium build is a deployment dependency, so a default harness
+must not advertise a dead tool.
+
+| Fact | Behaviour |
+|---|---|
+| Wire name / visibility | `screenshot`, **`searchable`** (NOT `core` like `search`/`fetch`): it needs a browser and costs seconds per call, so it is reached by `toolRequest('screenshot')` — or the server session's `enableAllTools` seed — instead of riding every request's declarations. |
+| Registration | `tools/runtime/screenshot.tool.ts`, `registration: { group: 'runtime', activation: 'browser', mode: 'sync', order: 255, sessionBound: false, alwaysDeclared: false, listed: true }`. Sync, like `fetch`: the image is the input to the NEXT turn. Zero imports (the launch posture is harness-owned), `sessionBound: false` because v1 never writes the PNG to disk. |
+| Sources | `oneOf` exactly one of `url` / `html` / `file`. The root `oneOf` is enforced by the schema validator; the tool body repeats the check for a raw `Tool`-object call. `baseUrl` is accepted only with `html`; `file` must end in `.html`/`.htm`/`.xhtml` (case-insensitive), resolve against `process.cwd()`, and carry no NUL. |
+| Defaults | viewport 1280×720 at DPR 1, `fullPage: false`, `waitUntil: 'load'`, `delayMs: 300`, `timeoutMs: 30_000`, `colorScheme: 'light'`, `maxBytes: 0` (no tool target beyond the harness media profile). |
+| Tags | `browser`, `screenshot`, `snapshot`, `render`, `visual`, `page`, `html`, `url`, `image`, `eyes` (`eyes` is the verb a model reaches for when it wants to LOOK). |
+
+**The image is the whole result.** On success the tool returns `toolMedia('', attachments)`
+— no JSON object, no title, no status, no dimensions, no "saved to" path. The committed
+`tool` message therefore has EMPTY content plus the attachments, and
+`transport/openai.ts` flushes the attachments **after the tool block** as a synthetic user
+message: the model sees the `[Image N]` marker plus an
+`{ type: 'image_url', image_url: { url: 'data:image/png;base64,…' } }` part — the same part
+a user-pasted image produces. A provider that rejects an empty tool content gets a single
+space (`transport/openai.ts:462`), never a summary. `tool_result` events carry
+`ToolMediaDescriptor[]`, not base64. A FAILURE is the one case where text exists, because
+there is no image to return: a `HarnessError` with a single actionable sentence.
+
+**The ceiling is the media profile, not the tool.** `toolMedia()` validates against
+`DOWNLOAD_ATTACHMENT_LIMITS` (`shared/attachments.ts:93`): 20 MiB per attachment, **4
+attachments**, 80 MiB total. One call therefore returns at most four images; a page taller
+than `MAX_CAPTURE_HEIGHT_CSS_PIXELS` (16,384 CSS px, `tools/browser/fit.ts:52`) tiles
+vertically into at most `MAX_TILES` (4) bands, and a fifth tile is
+`TILE_CAP_MESSAGE` — a refusal naming the limit and a section capture, never a silently
+dropped image. Lifting four is a core media-profile change, not a tool change.
+
+**Size policy: a target, never a truncation.**
+`target = min(perCallMaxBytes || configuration.maxBytes || profile, profile)`, and the
+fitter (`tools/browser/fit.ts`) spends the cheapest, least destructive lever first: PNG at
+the requested DPR → PNG at `scale: 'css'` (1×) → JPEG q90/q80/q70/q60
+(`JPEG_QUALITY_LADDER`) at DPR then 1× → tiling, each tile fitted on its own. Nothing that
+survives the ladder is cropped away, and a tile that still misses the target fails rather
+than downsampling into mush. There is deliberately **no per-format or quality argument in
+the model schema**: the fitter decides, and no "compressed" note comes back. For v1 there
+is no native image dependency — Playwright's own encoders and `scale` are the levers.
+
+**Engine: lazy, pooled, and closable.** Playwright loads through
+`await import(PLAYWRIGHT_MODULE)` with a **non-literal** specifier
+(`tools/browser/playwright.ts:281`), and no module reachable from `src/engine/browser.ts`
+statically imports `playwright`, `node:fs`, `node:path` or `node:dns` — a literal import
+would both bundle a browser into the client build and make the package unimportable for a
+host that never turns the feature on. One process-level browser per LAUNCH CONFIGURATION
+key (`executablePath` / `endpoint` / `headless`) lives in a module pool shared by every
+harness; each capture opens a fresh context and closes it in `finally`, and
+`maxConcurrency` (default 2) bounds how many captures run at once. An idle browser is
+closed after `idleTimeoutMs` (default 60 s) on an `unref()`ed timer, and
+`closeScreenshotBrowsers()` (`playwright.ts:857`) is the explicit door for a test or CLI
+host that must exit promptly. Launch modes: `chromium.launch()`,
+`launch({ executablePath })`, or `connectOverCDP(endpoint)` for a browser this host already
+owns. Deployment: `yarn playwright install chromium`; a missing module or binary fails the
+**first call** with a sentence naming that command
+(`PLAYWRIGHT_INSTALL_MESSAGE`, `playwright.ts:69`) — not construction.
+
+**Security: every request is gated, not only the top-level URL.** A browser is a wider
+SSRF surface than `fetch` — it loads subresources, follows redirects and runs page script —
+so `context.route('**/*')` installs a gate BEFORE navigation: `about:`/`data:`/`blob:` are
+allowed, `http(s)` is refused for private/loopback/link-local/metadata addresses (this
+path value-imports only `fetchableUrl`, `isPrivateHost` and `resolvePublicHost` from
+`tools/webfetch/request.ts`), `file:` is allowed only in `file` mode and only inside the
+file's own directory, and any other scheme is aborted. `safeFetchUrl` is deliberately NOT
+called anywhere on it: that helper composes `fetchableUrl` with an UNCONDITIONAL
+private-host refusal and knows nothing about `allowedHosts`, so calling it would make an
+`allowedHosts` entry for a private host impossible — the allowlist must outrank the
+private-host posture, and that ordering is exactly what the gate does (`playwright.ts:544-558`
+asks `isHostAllowed`, then `allowPrivateHosts`, then `isPrivateHost`, then the
+resolved-address verdict), with the tool body taking the URL shape from `fetchableUrl` and
+the verdict from the same pair (`tools/browser/index.ts:580-586`). The blunt override is
+`allowPrivateHosts: true`; `allowedHosts` (an exact host or `*.suffix`, and
+`*.example.com` does NOT match the apex) is the targeted one that keeps "screenshot my dev
+server" an explicit host decision. Service workers are blocked so they cannot bypass the
+route, dialogs are dismissed, downloads cancelled and popups closed, and no harness
+environment variable or credential enters the context. The **DNS-rebinding residual is
+stated fail-open**, in the tool description and here: a public name whose address is
+private is refused whenever names can be resolved here, but a resolver failure is not a
+private verdict, and the second resolution is not the last hop a browser takes. Two
+further residuals are process-level, and the operator owns both: the browser **process**
+inherits the server's environment on `chromium.launch()` (Chromium honours e.g.
+`HTTP_PROXY`), even though the fresh context carries no cookies, storage or headers and no
+harness configuration — no keys, no `env` — is passed in, so environment hygiene at the
+process level is a deployment concern; and `closeScreenshotBrowsers()` and the idle-close
+close a browser obtained through `connectOverCDP` too, which on some Playwright versions
+terminates the operator's own Chromium, so a CDP-endpoint host that must not be closed
+cannot rely on the pool's idle timer (tests and CLI hosts calling
+`closeScreenshotBrowsers()` control this themselves).
+
+**Server wiring.** `src/server/harnesses/browser.ts` builds the catalogue row (group
+`Browser`) and it is **always listed**, in both opt-in states, because `ToolAvailability`
+has no `'disabled'` arm: the two fixes are carried by the HINT —
+`BROWSER_UNCONFIGURED_HINT` (the flag is off) and `BROWSER_ENGINE_MISSING_HINT` (the flag
+is on and `playwright` cannot be resolved). No `environment` key is emitted: no variable
+enables this row. An `available` state is advertised only when the synchronous
+`createRequire(import.meta.url).resolve('playwright')` probe passes, and a callable `tool`
+is attached under exactly the same condition — an `available` row with no engine would
+promise a capability the machine cannot run. The probe deliberately stops at module
+resolution: `chromium.executablePath()` needs the module's async initializer, and
+"no local binary" is not "cannot render" for a host using `endpoint` (CDP).
+`toolbox.browser` (default **false**, and NOT `?? sharedToolbox` — see the loud comment at
+`src/server/harnesses/toolbox.ts` `useBrowser`) drives registration, `declaredToolboxNames`
+projects `screenshot` into the card's `environmentTools`, and `CORE_ENVIRONMENT_TOOL_NAMES`
+carries the name so an enabled host's card advertises the row it can really run.
+`harnessBootSignature` and the lane blueprint (`LaneToolboxPosture.browser`) both state it;
+the wire carries a BOOLEAN because a launch posture may hold a `capture`/`dns.lookup`
+function, so a lane replica re-enables the row on Chromium **defaults** rather than
+guessing a posture it cannot receive — and a restored registry card does the same
+(`registry.ts` `recordToolbox`): the durable record states only that `screenshot` exists,
+so a card that booted with `browser: { allowedHosts: [...] }` comes back **enabled but
+relaxed** (the allowlist is gone). Restoring the full object is a direct-factory feature
+(a host-supplied `HarnessPreset` or a boot card keeps its posture), and widening the record
+schema for it would be a contract change.
+
+**Direct-route limitation.** The manual HTTP tool route (`POST
+/v1/harness/tools/screenshot/executions`) peels the envelope and answers
+`ToolMediaDescriptor[]` — **a remote HTTP agent does not receive the pixels.** The image is
+a transcript/model channel, not a REST byte channel; a byte route is a separate contract
+change, not a flag on this one. The `toolMedia` path that does deliver is the model one:
+`deliverTask` → `unwrapToolResult` → the transport's post-block flush.
+
+Cross-references: `src/engine/tools/browser/{index,playwright,fit}.ts`,
+`src/engine/tools/runtime/screenshot.tool.ts`, `src/server/harnesses/{browser,toolbox,boot,
+registry}.ts`, `src/server/workers/{capability,protocol}.ts`,
+`docs/tasks/2026-11-28-screenshot-tool.md` (the spec), and the tests
+`src/server/harnesses/browser.test.ts` / `src/server/workers/capability.test.ts`.
 
 ---
 

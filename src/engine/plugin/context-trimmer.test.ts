@@ -1100,6 +1100,59 @@ describe('context-trimmer plan — invalidOutcomes (T4)', () => {
                 settings: { dropSupersededToolCalls: false, invalidOutcomes: ['empty'] },
                 plan: []
             },
+            // The media-only result: blank TEXT carrying an attachment. `screenshot` commits
+            // exactly this (`toolMedia('', images)` — the image IS the result), so a pass
+            // that read the blank text as `empty` would prune a turn whose entire payload is
+            // an image the model still needs. The guard lives in `effectiveOutcomeOf`
+            // (../plugins/context-trimmer.plugin.ts), and this is the pin that holds it.
+            {
+                case: "set 'empty' does NOT read a blank `completed` result that carries attachments",
+                messages: unitThenAnswer({
+                    role: 'tool',
+                    content: '',
+                    toolCallId: 'c1',
+                    name: 'screenshot',
+                    attachments: [
+                        {
+                            id: 'shot-1',
+                            kind: 'image',
+                            marker: '[Image 1]',
+                            name: 'screenshot.png',
+                            mime: 'image/png',
+                            // 8 bytes: the PNG signature, so the fixture is a real attachment.
+                            size: 8,
+                            data: 'iVBORw0KGgo='
+                        }
+                    ]
+                }),
+                settings: { dropSupersededToolCalls: false, invalidOutcomes: ['empty'] },
+                plan: []
+            },
+            {
+                case: "the whole four-name set still keeps a blank result that carries attachments",
+                messages: unitThenAnswer({
+                    role: 'tool',
+                    content: '',
+                    toolCallId: 'c1',
+                    name: 'screenshot',
+                    attachments: [
+                        {
+                            id: 'shot-1',
+                            kind: 'image',
+                            marker: '[Image 1]',
+                            name: 'screenshot.png',
+                            mime: 'image/png',
+                            size: 8,
+                            data: 'iVBORw0KGgo='
+                        }
+                    ]
+                }),
+                settings: {
+                    dropSupersededToolCalls: false,
+                    invalidOutcomes: ['failed', 'rejected', 'cancelled', 'empty']
+                },
+                plan: []
+            },
             {
                 case: 'a set naming all four still keeps the unit with one real completed answer',
                 messages: mixedUnit(result('c1', 'read', 'stopped', 'cancelled')),

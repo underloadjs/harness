@@ -42,6 +42,10 @@
 // from the same generated copy the runtime registration reads, so a descriptor can
 // never advertise a name, description, tags, or schema the runtime does not use.
 //
+// ONE EXCEPTION, BY ACTIVATION (T9): a capability whose tool already has its own
+// catalogue row (`search`, `fetch`, `screenshot` — built by the factories in
+// ./index.ts) is filtered out below, so `GET /tools` lists it exactly once.
+//
 // Order is the descriptor `order` (the scan's registration order). The generated
 // manifest is responsible for emitting it in the kernel's registration order
 // (toolRegistry first, then the always-declared set, then the conditional tools);
@@ -53,6 +57,7 @@
 //   - ../api.ts      — compose + session-bound call routing
 //   - ../sessions.ts — SessionStore.callTool → harness.executeTool
 
+import type { ToolActivation } from '../../engine/core/tool-metadata';
 import { RUNTIME_DESCRIPTORS } from '../../engine/tools/descriptors';
 import type { CatalogueEntry } from './types';
 
@@ -68,13 +73,47 @@ export const CORE_TOOL_GROUP = 'Core tools' as const;
 export const CORE_TOOL_SESSION_HINT =
     'Runs inside a session harness: send a sessionId with the call.';
 
+// Capability activations whose tool has its OWN catalogue row, appended by the
+// per-capability factories in ./index.ts (`search`, `fetch`, `screenshot`). Their
+// descriptor rows are dropped here so `GET /tools` lists each of them EXACTLY ONCE —
+// the catalogue row is the single representation, because it is the row that carries a
+// callable `tool` and a real `availability` state, while a core row is a session-bound
+// stub with `tool: undefined`.
+//
+// WHY A FILTER HERE RATHER THAN `listed: false` ON THE DESCRIPTOR
+// ---------------------------------------------------------------
+// `search`/`fetch` already opt out upstream: each sets `listed: false`, so
+// `RUNTIME_DESCRIPTORS` — the filter at ../../engine/tools/descriptors.ts:326
+// (`group === 'runtime' && listed !== false`) — never emits them. `screenshot` keeps
+// `listed: true` (src/engine/tools/runtime/screenshot.tool.ts:104, pinned by
+// ../../engine/tools/descriptors.test.ts:328 and by the generated manifest); that flag
+// is the projection's own contract and is not this module's to change. Naming the
+// activation here states the same rule where the duplication is actually created
+// (./api.ts:1104 composes `[...coreEntries, ...catalogue.entries]`), and for the two
+// rows that already opt out the filter is redundant-but-harmless: it documents the
+// invariant instead of relying on a flag three modules away.
+//
+// EDGE CASE: an activation covers a whole capability, so this set holds only
+// activations whose tool IS represented by a dedicated factory row. A new capability
+// row that is not separately represented must not be added here, or it disappears from
+// the Tools tab entirely.
+const CATALOGUE_REPRESENTED_ACTIVATIONS: readonly ToolActivation[] = [
+    'websearch',
+    'webfetch',
+    'browser'
+];
+
 // Build the core entries from the generated runtime descriptors, in descriptor
 // order. Every row is session-bound by definition (see the header), so the flag is
 // set here rather than being read off the descriptor: the descriptor says the tool
 // lives in the runtime group, and the SERVER's rule is that the whole group needs a
 // session.
 export const createCoreToolEntries = (): CatalogueEntry[] =>
-    RUNTIME_DESCRIPTORS.map((descriptor) => ({
+    RUNTIME_DESCRIPTORS.filter(
+        // The three activations above are already in the catalogue tail; keeping the
+        // core copy too would list `screenshot` twice in `GET /tools` (T9).
+        (descriptor) => !CATALOGUE_REPRESENTED_ACTIVATIONS.includes(descriptor.activation)
+    ).map((descriptor) => ({
         name: descriptor.metadata.name,
         group: CORE_TOOL_GROUP,
         // No `tool`: the session's harness owns the implementation (see header).

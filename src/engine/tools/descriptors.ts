@@ -297,7 +297,7 @@ export const PRESET_DESCRIPTORS: readonly ToolDescriptor[] = SNAPSHOT_DESCRIPTOR
 // kernel's registration order and a catalogue must not disagree with the runtime.
 // Capability rows are ordered by the ACTIVATION VOCABULARY — the union declared in
 // core/tool-metadata.ts: always, creation, delegation, interaction, forks, threads,
-// websearch, webfetch. That reproduces the historical catalogue sequence
+// websearch, webfetch, browser. That reproduces the historical catalogue sequence
 // (delegate → actionRequest → threadFork) from DATA instead of a name list, so
 // adding a capability row needs no edit here and no test rewrite: the position
 // follows its declared activation.
@@ -309,7 +309,8 @@ const ACTIVATION_ORDER: readonly ToolActivation[] = [
     'forks',
     'threads',
     'websearch',
-    'webfetch'
+    'webfetch',
+    'browser'
 ];
 
 const activationRank = (descriptor: ToolDescriptor): number => {

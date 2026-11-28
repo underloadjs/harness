@@ -49,7 +49,8 @@ const ACTIVATIONS: readonly ToolActivation[] = [
     'forks',
     'threads',
     'websearch',
-    'webfetch'
+    'webfetch',
+    'browser'
 ];
 
 const GROUPS: readonly ToolGroup[] = ['runtime', 'preset', 'external'];

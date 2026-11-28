@@ -139,7 +139,7 @@ import { attachDefaultAgentState, createAgentState } from './agent-state';
 import type { AgentProfilePatch, AgentState } from './agent-state';
 import { LEGACY_PRESET_DEFINITIONS, presets } from './presets';
 import type { LegacyPresetDefinition } from './presets';
-import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { SCREENSHOT_TOOL_NAME, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
 import {
     SHARED_TOOL_NAMES,
     agentsFromProfiles,
@@ -1360,7 +1360,22 @@ const recordToolbox = (
         // deployment's creation default cannot add `search`/`fetch` to a frozen card that
         // never declared them.
         websearch: environment.has(WEB_SEARCH_TOOL_NAME),
-        webfetch: environment.has(WEB_FETCH_TOOL_NAME)
+        webfetch: environment.has(WEB_FETCH_TOOL_NAME),
+        // THE BROWSER ROW, reconstructed the same symmetric way — with one documented loss.
+        // The durable record can state only that the row EXISTS (`screenshot` in
+        // `environmentTools`); the launch posture lives in the `browser` OBJECT, which is
+        // not part of the record schema and never was. So a restored card comes back with
+        // the row ON and Chromium DEFAULTS when its record declares `screenshot`, and OFF
+        // when it does not — and the `creation` posture spread above cannot supply the
+        // missing object either, because the record's declaration is the more specific
+        // statement (the same rule that keeps a deployment default from adding `search` to
+        // a card that never declared it). A deployment that booted with
+        // `toolbox.browser = { allowedHosts: [...] }` therefore gets its frozen cards back
+        // enabled but relaxed: the row works, the SSRF allowlist is gone. Restoring the
+        // FULL object is a direct-factory feature — a host that passes its own
+        // `HarnessPreset`, or a boot card, keeps its posture because the posture is still
+        // in scope there — and widening the record schema for it is a contract change.
+        browser: environment.has(SCREENSHOT_TOOL_NAME)
     };
 };
 

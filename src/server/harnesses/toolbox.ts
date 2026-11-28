@@ -27,6 +27,13 @@
 //                        harness factory registers it only when a key resolves,
 //                        so a keyless host is offline-safe. The global catalogue
 //                        still lists it as `unconfigured`, never fake-callable.
+//   - screenshot    — the third environment row (2026-11-28 browser spec), and the
+//                        one that does NOT follow `sharedToolbox`: it registers only
+//                        when the factory states `browser` (true, or a launch-posture
+//                        object), because Chromium is a deployment dependency rather
+//                        than a credential. The catalogue lists the row as
+//                        `unconfigured` with the opt-in hint either way
+//                        (./browser.ts).
 //   - core tools       - the core file tools (read, write,
 //                        edit, glob, grep), search and fetch when the host
 //                        configured them (a provider key for search, the
@@ -86,10 +93,11 @@
 //   - ../src/harness.ts — `presets: false` + `toolSources` startup compilation
 //   - ../api.ts  — descriptors resolved from the same preset metadata
 
-import { agent, harness, presetTools, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { agent, harness, presetTools, SCREENSHOT_TOOL_NAME, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
 import type {
     Agent,
     AgentConfiguration,
+    BrowserToolConfiguration,
     Harness,
     HarnessCommandConfiguration,
     HarnessConfiguration,
@@ -228,7 +236,23 @@ export const CORE_PRESET_TOOL_NAMES: readonly string[] = Object.freeze(
 // search, the `webfetch` flag for fetch), which is why they are not in the
 // static list above. R9-R11: both entries declare `visibility: core`, so a
 // production preset that registers one must advertise it here as well.
-export const CORE_ENVIRONMENT_TOOL_NAMES = [WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME] as const;
+//
+// `screenshot` joins the list (2026-11-28 browser spec) with one honest difference, and
+// the difference is why this list is a FILTER rather than a declaration promise: the row
+// reaches `coreTools` only when the card's effective toolbox enabled `browser` AND the
+// runtime catalogue carries a callable `screenshot` (./descriptor.ts pairs the two), and
+// no shipped card does that — the opt-in defaults to false, so every shipped card keeps
+// the exact `coreTools` it had before. A host that DOES enable the browser gets the row
+// advertised on its card, which is the point: a registered capability must be visible.
+// Its `searchable` visibility still means the model reaches it through `toolRequest`
+// rather than a declaration on every request (spec §1) — this list names what the host
+// CAN run, and `coreTools` is the card's "registered and callable" projection, not the
+// wire's declaration list.
+export const CORE_ENVIRONMENT_TOOL_NAMES = [
+    WEB_SEARCH_TOOL_NAME,
+    WEB_FETCH_TOOL_NAME,
+    SCREENSHOT_TOOL_NAME
+] as const;
 
 // Resolve a REQUEST's rank map into the map the harness actually RUNS with: one entry
 // per roster member, in roster order, every value a letter.
@@ -337,7 +361,10 @@ export const coreToolNames = (
 // The resolution is the SAME precedence `createToolboxHarness` applies: an explicit
 // `websearch`/`webfetch` opt-in wins, otherwise both follow `sharedToolbox`, which is
 // `true` only when the caller states it (the boot resolver states `false`; direct
-// factory callers leave it absent and keep the historical shared toolbox).
+// factory callers leave it absent and keep the historical shared toolbox). `browser`
+// resolves by its OWN rule in the same function — stated-and-not-false, with no
+// `sharedToolbox` fallback — because a browser binary is a deployment dependency; see
+// `createToolboxHarness` and `HarnessToolboxDefaults.browser` (./types.ts).
 //
 // The returned `environmentTools` names the environment-backed rows the harness WILL
 // register. The descriptor layer additionally filters `search` against the runtime
@@ -359,6 +386,11 @@ export const declaredToolboxNames = (
     const shared = toolbox?.sharedToolbox !== false;
     const websearch = toolbox?.websearch ?? shared;
     const webfetch = toolbox?.webfetch ?? shared;
+    // THE BROWSER ROW IS OPT-IN IN, NOT OUT (deliberate divergence — see
+    // `createToolboxHarness` for the full reasoning). Absent means OFF, so this cannot
+    // reuse the `?? shared` fallback above; an OBJECT means ON with a launch posture, so
+    // the predicate tests for "stated and not false" instead of `=== true`.
+    const browser = toolbox?.browser !== undefined && toolbox?.browser !== false;
 
     // Shared names first (catalogue order), then the card's own registrations in map
     // order, deduplicated: an extra that overrides a shared name is already listed where
@@ -374,9 +406,14 @@ export const declaredToolboxNames = (
 
     return {
         tools,
+        // Registration order is the kernel's (search, fetch, then the browser row at
+        // descriptor order 255), and each name appears exactly when the factory will
+        // register it. `screenshot` is the third row and the only one whose fallback is
+        // FALSE, so an untouched toolbox projects exactly the two web rows it did before.
         environmentTools: [
             ...(websearch ? [WEB_SEARCH_TOOL_NAME] : []),
-            ...(webfetch ? [WEB_FETCH_TOOL_NAME] : [])
+            ...(webfetch ? [WEB_FETCH_TOOL_NAME] : []),
+            ...(browser ? [SCREENSHOT_TOOL_NAME] : [])
         ]
     };
 };
@@ -766,6 +803,12 @@ export type ToolboxHarnessConfiguration = {
     // tool-less card. See `declaredToolboxNames` for the matching card projection.
     websearch?: boolean;
     webfetch?: boolean;
+    // THE BROWSER RENDER (2026-11-28 screenshot spec) — and the ONE environment row whose
+    // default is NOT `sharedToolbox`. Read `useBrowser` below before "fixing" this.
+    // `true` registers `screenshot` with Chromium defaults; an OBJECT is the launch
+    // posture (binary / CDP endpoint / SSRF allowlist / `maxBytes` / capture seam);
+    // `false` or absent registers nothing.
+    browser?: boolean | BrowserToolConfiguration;
     // Extra SOURCE entries, by package-relative path. Merged after the shared source
     // map and before host `extraTools`, so an extra is still compiled from its editable
     // entry instead of a prebuilt definition, while a host definition can still override
@@ -825,6 +868,21 @@ export const createToolboxHarness = (
     const useSharedToolbox = configuration.sharedToolbox ?? true;
     const useWebsearch = configuration.websearch ?? useSharedToolbox;
     const useWebfetch = configuration.webfetch ?? useSharedToolbox;
+    // THE BROWSER IS DEFAULT-FALSE, ON PURPOSE — DO NOT "FIX" IT TO `?? useSharedToolbox`.
+    //
+    // The two lines above inherit from the shared toolbox because both of their rows are
+    // free to a host that already asked for a shared toolbox: `search` registers only when
+    // a provider key resolved, and the native `fetch` needs no credential. `browser` is
+    // different in kind — it needs a CHROMIUM BINARY (an optional peer dependency plus
+    // `yarn playwright install chromium`), so a deployment that turns on the shared file
+    // tools would silently gain a tool whose first call cannot render. Spec §11 states the
+    // rule: "a browser binary is a deployment dependency; a default harness must not
+    // advertise a dead tool". Hence: stated-and-not-false = ON, anything else = OFF,
+    // whatever `sharedToolbox` says.
+    //
+    // The three-state read (rather than `=== true`) is because the OBJECT form is also an
+    // opt-in: `browser: { allowedHosts: ['localhost'] }` means ON with a launch posture.
+    const useBrowser = configuration.browser !== undefined && configuration.browser !== false;
     const extraToolSources = { ...(configuration.extraToolSources ?? {}) };
     const extraTools = { ...(configuration.extraTools ?? {}) };
     const toolFolders = [...(configuration.toolFolders ?? [])];
@@ -894,6 +952,16 @@ export const createToolboxHarness = (
         // keyless host; the tool stays SEARCHABLE (see src/harness.ts), so it
         // costs no request schema until the model asks for it.
         webfetch: useWebfetch,
+        // THE BROWSER RENDER (2026-11-28 spec). It rides the SAME field name the kernel
+        // reads (`HarnessConfiguration.browser`, ../../engine/harness.ts `registerWebTool`),
+        // and the value is forwarded VERBATIM when enabled so a launch posture survives:
+        // `browser: { allowedHosts: [...] }` on a card must reach the SSRF gate, not
+        // collapse to `true`. A disabled posture OMITS the key rather than writing
+        // `undefined`, which keeps the configuration object a harness built without a
+        // browser byte-identical to the one it built before this field existed.
+        ...(useBrowser
+            ? { browser: configuration.browser as boolean | BrowserToolConfiguration }
+            : {}),
         // THE PLUGIN SET (R-boot). An absent report leaves the library default
         // (`BUILTIN_PLUGINS`); a reported ARRAY is the whole set, so `builtinPlugins: []`
         // is what makes "the host configured no plugins" mean none instead of the shipped

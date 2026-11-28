@@ -20,9 +20,14 @@
 //   - a slash command or a direct tool call executed here reaches the authority through the
 //     same door (src/harness.ts ~2690 / ~2804 / ~3370 call `runtime.*`, not
 //     `handle.runtime.*`), so an operator action performed on a lane still has one writer;
-//   - `delegate`, `search` and `fetch` stay local (./capability.ts LOCAL_RUNTIME_METHODS):
-//     their loop and IO are the work isolation protects, and their shared effects (a delegated
-//     transcript, an archived result) are committed as operations, never merged.
+//   - `delegate`, `search`, `fetch` and `screenshot` stay local (./capability.ts
+//     LOCAL_RUNTIME_METHODS): their loop and IO are the work isolation protects - a Chromium
+//     render belongs on this thread exactly like a provider round trip - and their shared
+//     effects (a delegated transcript, an archived result) are committed as operations, never
+//     merged. The browser writes nothing of its own to the canonical document: it renders and
+//     returns media into the lane's own tool result, and a lane without the optional
+//     `playwright` dependency fails the CALL naming the install, as a lane without a `search`
+//     credential does.
 //
 // WHY THE COMMIT IS AN OPERATION LIST AND NOT A DIFF
 // --------------------------------------------------
@@ -1632,6 +1637,24 @@ export const lanePluginSetOf = (posture: LanePluginPosture | undefined): readonl
 // The comparable form of a toolbox posture: every boolean materialized with the same
 // rule `createToolboxHarness` applies, maps key-sorted, and the budget stringified so
 // `Infinity` compares as itself. Used only to prove the rebuilt card matches.
+//
+// THE BROWSER ARM (2026-11-28 screenshot tool) is the fourth value and it is NOT
+// `?? shared` like the two web rows above: the browser row's own default is OFF, so the
+// materialization asks `createToolboxHarness`'s question verbatim — "stated and not
+// false" (../harnesses/toolbox.ts `useBrowser`) — which is also the rule
+// ./capability.ts `laneToolboxPostureOf` used to build the expected side. Without this
+// arm the drift check would ignore the axis entirely: a card whose record declares
+// `screenshot` while the approved posture says off (or the reverse) would rebuild
+// silently, and the lane would run a harness with a tool the canonical session does not
+// declare — the exact silent widening/narrowing this guard exists to refuse.
+//
+// It compares ENABLED-NESS, not the configuration. `HarnessToolboxDefaults.browser` may
+// hold the launch posture OBJECT (`{ endpoint, allowedHosts, ... }`) while
+// ./protocol.ts `LaneToolboxPosture.browser` carries a BOOLEAN, because a closure
+// (`dns.lookup`) and a CDP endpoint have no wire form. So an allowlisted card rebuilds as
+// an allowlist-less one (Chromium defaults) on BOTH the lane and a durable restore
+// (../harnesses/registry.ts `recordToolbox` states the same loss); the arm still catches
+// the axis that changes the tool SET, which is the only difference that can change a turn.
 const toolboxPostureShape = (toolbox: HarnessToolboxDefaults): string => {
     const shared = toolbox.sharedToolbox !== false;
 
@@ -1639,6 +1662,7 @@ const toolboxPostureShape = (toolbox: HarnessToolboxDefaults): string => {
         shared,
         toolbox.websearch ?? shared,
         toolbox.webfetch ?? shared,
+        toolbox.browser !== undefined && toolbox.browser !== false,
         toolbox.maxIterations === undefined ? null : String(toolbox.maxIterations),
         Object.entries(toolbox.extraToolSources ?? {}).sort(([left], [right]) =>
             left < right ? -1 : left > right ? 1 : 0
@@ -1648,13 +1672,15 @@ const toolboxPostureShape = (toolbox: HarnessToolboxDefaults): string => {
 };
 
 // The rebuilt preset must state EXACTLY the posture the blueprint approved. It usually
-// will: `presetFromRecord` infers `sharedToolbox`/`websearch`/`webfetch` from the
-// record's declared names and takes the rest from the posture passed in. The check
+// will: `presetFromRecord` infers `sharedToolbox`/`websearch`/`webfetch`/`browser` from
+// the record's declared names and takes the rest from the posture passed in. The check
 // exists for the case where the record's declaration CANNOT express the card's posture
-// (a boot card that stated a `tools` list inconsistent with its factory, or an extra
-// source that reuses a shared name), because then the "rebuild" would run a different
-// harness. Faulting the hello is the only honest answer: the alternatives are a silent
-// widening/narrowing or an inline fallback, and worker mode promises neither.
+// (a boot card that stated a `tools` list inconsistent with its factory, an extra
+// source that reuses a shared name, or a frozen card that never declared the `screenshot`
+// row on a deployment that has since enabled the browser), because then the "rebuild"
+// would run a different harness. Faulting the hello is the only honest answer: the
+// alternatives are a silent widening/narrowing or an inline fallback, and worker mode
+// promises neither.
 export const assertLaneRebuildPosture = (
     preset: HarnessPreset,
     posture: LaneToolboxPosture

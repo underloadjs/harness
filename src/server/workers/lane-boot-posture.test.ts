@@ -131,6 +131,11 @@ const SUPPORTED_POSTURE = {
     sharedToolbox: false,
     websearch: false,
     webfetch: false,
+    // MATERIALIZED like the two above, and it says "off" here precisely because
+    // `SUPPORTED_TOOLBOX` above omits the field: the wire posture never leaves a consumer
+    // to re-derive a fallback, and this row's fallback is false rather than `sharedToolbox`
+    // (../protocol.ts `LaneToolboxPosture.browser`, ../../harnesses/toolbox.ts `useBrowser`).
+    browser: false,
     maxIterations: 7,
     extraToolSources: { bootEcho: SHARED_APP_TOOL_SOURCES.timeNow },
     toolFolders: []
@@ -464,6 +469,10 @@ describe('B6 the real blueprint and the real rebuild path', () => {
                 sharedToolbox: false,
                 websearch: false,
                 webfetch: false,
+                // Stated for every posture, including the one this case faults: the browser
+                // row is off on BOTH sides, so the mismatch below stays the
+                // `extraToolSources` name collision and nothing else.
+                browser: false,
                 maxIterations: 7,
                 extraToolSources: { timeNow: SHARED_APP_TOOL_SOURCES.timeNow },
                 toolFolders: []
@@ -472,8 +481,15 @@ describe('B6 the real blueprint and the real rebuild path', () => {
 
         const blueprint = { record: presetToRecord(card), presetRebuild: posture };
 
+        // THE PINNED SENTENCE carries the comparable shape, and the shape gained a FOURTH
+        // value when the browser row joined it (./lane-worker-loop.ts
+        // `toolboxPostureShape`): `[sharedToolbox, websearch, webfetch, browser,
+        // maxIterations, extraToolSources, toolFolders]`. Both sides say `false` here —
+        // the card never asked for the browser and its record therefore declares no
+        // `screenshot` row — so this case still isolates the `extraToolSources` name
+        // collision (arm 1 flips: `false` approved, `true` rebuilt) and nothing else.
         expect(() => laneReplicaPreset(structuredClone(blueprint))).toThrowError(
-            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [true,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [true,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
         );
 
         // The guard is also callable directly on the rebuilt card, which is what the
@@ -488,6 +504,69 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         });
 
         expect(() => assertLaneRebuildPosture(good, SUPPORTED_POSTURE)).not.toThrow();
+    });
+
+    it('propagates and validates the browser posture on both sides of the drift check', () => {
+        // THE AGREING CASE — `browser: true` in the registry's creation defaults. Two
+        // independent projections must say the same thing:
+        //   - ./capability.ts `laneToolboxPostureOf` puts `browser: true` on the wire;
+        //   - ../harnesses/toolbox.ts `declaredToolboxNames` puts `screenshot` in the
+        //     durable record, and ../harnesses/registry.ts `recordToolbox` re-derives
+        //     `browser` from that declaration on the way back.
+        // Nothing else in `SUPPORTED_TOOLBOX` moves, so a pass here proves the browser row
+        // PROPAGATES (record → replica) rather than merely surviving the comparison.
+        const enabledRegistry = createHarnessRegistry([], {
+            creation: { ...SUPPORTED_TOOLBOX, browser: true }
+        });
+
+        enabledRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const enabled = enabledRegistry.find('boot') as HarnessPreset;
+        const enabledPosture = laneBootPosture(enabled).presetRebuild;
+        const enabledRecord = presetToRecord(enabled);
+
+        expect(enabledPosture?.toolbox.browser).toBe(true);
+        // THE DECLARATION IS THE WIRE PROOF: the row is present exactly because the
+        // posture is enabled, and it is the ONLY environment row this card claims.
+        expect(enabledRecord.environmentTools).toEqual(['screenshot']);
+
+        const enabledReplica = laneReplicaPreset({ record: enabledRecord, presetRebuild: enabledPosture });
+
+        expect(enabledReplica.creation?.toolbox?.browser).toBe(true);
+        // The replica's OWN registry carries the tool — the same list the inline session
+        // exposes, which is the whole point of B6.
+        expect(Object.keys(enabledReplica.create(SETTINGS, () => undefined).tools)).toContain('screenshot');
+
+        // DRIFT ONE WAY — an enabled posture replayed against a record that never declared
+        // the row, which is a session frozen BEFORE the deployment turned the browser on.
+        // `SUPPORTED_TOOLBOX` (browser absent) is exactly that card. The approved posture
+        // and the rebuilt card differ in the FOURTH value only — same `sharedToolbox`, the
+        // same two web rows, the same budget, the same extra source — so the fault below
+        // cannot be anything but the browser arm: before it existed, this rebuild was
+        // accepted and the lane ran a harness with no `screenshot` tool.
+        const staleRegistry = createHarnessRegistry([], { creation: SUPPORTED_TOOLBOX });
+
+        staleRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const staleRecord = presetToRecord(staleRegistry.find('boot') as HarnessPreset);
+
+        expect(staleRecord.environmentTools).toBeUndefined();
+
+        expect(() => laneReplicaPreset({ record: staleRecord, presetRebuild: enabledPosture })).toThrowError(
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+        );
+
+        // DRIFT THE OTHER WAY — the record declares the row while the approved posture
+        // says off. The replica would then register a tool the canonical session does not
+        // have, which is the silent WIDENING direction; the same arm catches it.
+        expect(() =>
+            laneReplicaPreset({
+                record: enabledRecord,
+                presetRebuild: { factory: 'profiled', toolbox: SUPPORTED_POSTURE }
+            })
+        ).toThrowError(
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+        );
     });
 });
 

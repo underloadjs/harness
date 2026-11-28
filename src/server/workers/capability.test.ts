@@ -229,6 +229,12 @@ describe('assessWorkerToolSurface', () => {
         expect(assessWorkerToolSurface({ name: 'delegate', source: 'x' }).placement).toBe('lane-local');
         expect(assessWorkerToolSurface({ name: 'threadFork', source: 'x' }).placement).toBe('lane-local');
         expect(assessWorkerToolSurface({ name: 'toolCancel', source: 'x' }).placement).toBe('lane-local');
+        // `screenshot` is the same class as `search`/`fetch`: external render work whose only
+        // output is the tool result (the image rides the lane's own transcript), so nothing
+        // crosses. Paired with the LOCAL_RUNTIME_METHODS pin below - the replica's
+        // `harness.runtime.screenshot` must be classifiable or the hello fails for EVERY
+        // lane worker, browser-enabled card or not.
+        expect(assessWorkerToolSurface({ name: 'screenshot', source: 'x' }).placement).toBe('lane-local');
     });
 
     it('names the nested-run refusal on delegate and threadFork without blocking the hello', () => {
@@ -266,9 +272,14 @@ describe('assessWorkerToolSurface', () => {
         // The interception surface and the refusal list must be the SAME decision, or a core
         // tool could mutate shared state on a lane with nobody routing it (a lost write).
         expect(Object.keys(AUTHORITY_RUNTIME_METHODS).sort()).toEqual([...ROUTED_RUNTIME_METHODS].sort());
-        expect(LOCAL_RUNTIME_METHODS).toEqual(['delegate', 'search', 'fetch']);
+        // `screenshot` joins the local set: the key is on every `harness.runtime`
+        // (../../engine/harness.ts builds it beside `search`/`fetch`), and the render writes
+        // no canonical state. An unclassified key here fails
+        // ./lane-worker-loop.ts's hello guard for every lane worker.
+        expect(LOCAL_RUNTIME_METHODS).toEqual(['delegate', 'search', 'fetch', 'screenshot']);
         expect(isAuthorityRuntimeMethod('threadSend')).toBe(true);
         expect(isAuthorityRuntimeMethod('delegate')).toBe(false);
+        expect(isAuthorityRuntimeMethod('screenshot')).toBe(false);
         expect(isAuthorityRuntimeMethod('whatever')).toBe(false);
     });
 

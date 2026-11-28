@@ -81,7 +81,14 @@ describe('CLI --serve options', () => {
             'noteSearch',
             'textSummarize',
             'search',
-            'fetch'
+            'fetch',
+            // 2026-11-28 spec: `createToolCatalogue` appends the Browser row last, and it
+            // is LISTED even on a host without the `browser` opt-in
+            // (./../harnesses/index.ts:283-300, ./../harnesses/browser.ts) — the CLI's
+            // direct-call catalogue therefore carries it with an `unconfigured` state.
+            // It is the ONLY `screenshot` row the CLI serves: the core block filters the
+            // `browser` activation (./../harnesses/core.ts), as it does for `search`/`fetch`.
+            'screenshot'
         ]);
 
         // Per options build (never a module-level snapshot): `./index.ts` loads `.env`

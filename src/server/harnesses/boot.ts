@@ -81,8 +81,9 @@
 import type { AgentRank } from '../../engine/types';
 // The two environment-backed row names the kernel registers. They are the vocabulary an
 // explicit `environmentTools` array is resolved against (see `compilePreset`).
-import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME, SCREENSHOT_TOOL_NAME } from '../../engine/harness';
 import type {
+    BrowserToolConfiguration,
     HarnessCommandConfiguration,
     HarnessPlugin,
     HarnessPluginMetadata,
@@ -159,6 +160,21 @@ export type HarnessBootPresetConfiguration = {
     // provider registering a row outside the two shipped names).
     websearch?: boolean;
     webfetch?: boolean;
+    // THE BROWSER ROW (2026-11-28 screenshot spec), and it follows NEITHER knob above:
+    // its fallback is FALSE, not `sharedToolbox`, because Chromium is a deployment
+    // dependency (see `HarnessToolboxDefaults.browser`, ./types.ts). Three states are
+    // accepted, exactly as at the factory seam: `false`/omitted is off, `true` registers
+    // `screenshot` on Chromium defaults, and a plain OBJECT registers it with that launch
+    // posture (binary / CDP endpoint / SSRF allowlist / `maxBytes`).
+    //
+    // The object is forwarded UNVALIDATED and by reference into the compiled factory,
+    // because this seam cannot interpret a launch posture and the engine checks the parts
+    // it enforces at call time. Its two function members (`capture`, `dns.lookup`) are
+    // therefore INLINE-ONLY facts: a lane replica re-enables the row on Chromium defaults
+    // rather than receiving a closure (../workers/protocol.ts `LaneToolboxPosture.browser`
+    // is a boolean), and a restored registry card does the same (./registry.ts
+    // `recordToolbox`).
+    browser?: boolean | BrowserToolConfiguration;
     // EXTRA SOURCES / DEFINITIONS / FOLDERS. REPLACE semantics: a stated map or list (an
     // EMPTY one included) is this card's complete value and replaces the deployment's;
     // omitted inherits it. That is what makes `{}`/`[]` a usable "none for this card"
@@ -253,6 +269,39 @@ const optionalBoolean = (value: unknown, where: string): boolean | undefined => 
     return value;
 };
 
+const optionalBrowser = (
+    value: unknown,
+    where: string
+): boolean | BrowserToolConfiguration | undefined => {
+    if (value === undefined) return undefined;
+
+    if (typeof value === 'boolean') return value;
+
+    // A plain object is the launch posture, forwarded VERBATIM: this seam neither reads
+    // nor copies its members, so `allowedHosts` survives and a host's `capture`/
+    // `dns.lookup` function survives with it (both are in-process-only facts — see the
+    // note on `HarnessBootPresetConfiguration.browser`). Anything that is neither — a
+    // string, a number, an array — is a typo worth a sentence rather than a harness that
+    // silently never registers the row.
+    if (isPlainObject(value)) return value as BrowserToolConfiguration;
+
+    throw new Error(
+        `The harness boot configuration ${where} must be true, false, or a browser configuration object.`
+    );
+};
+
+// The three states spelled out for the contradiction message below: `String({})` would
+// print `[object Object]`, which tells an operator nothing about which member to fix.
+const browserStateOf = (value: boolean | BrowserToolConfiguration): string =>
+    typeof value === 'boolean' ? String(value) : 'a browser configuration object';
+
+// Whether a stated `browser` value turns the row ON. Shared by the factory resolver, the
+// per-card resolver and the signature canonicalizer, so "is the row enabled" is ONE
+// predicate: an object is ON (it is a posture, not an absence), and only `false`/omitted
+// is off. The web pair can compare a boolean directly; this one cannot.
+const browserEnabled = (value: boolean | BrowserToolConfiguration | undefined): boolean =>
+    value !== undefined && value !== false;
+
 // Positive safe integer (or Infinity). `createToolboxHarness` forwards the value to the
 // kernel, but a boot declaration is compiled BEFORE a harness exists, so an invalid budget
 // would otherwise surface only on the first session — after the listener is already up.
@@ -340,6 +389,15 @@ const resolveToolbox = (value: unknown): HarnessToolboxDefaults => {
     const sharedToolbox = optionalBoolean(source.sharedToolbox, 'toolbox.sharedToolbox') ?? false;
     const websearch = optionalBoolean(source.websearch, 'toolbox.websearch');
     const webfetch = optionalBoolean(source.webfetch, 'toolbox.webfetch');
+    // THE BROWSER ROW IS READ HERE OR IT IS LOST. Every other member is pulled out by
+    // name, so an unhandled `toolbox.browser` would validate as "unknown", disappear into
+    // the returned object, and the deployment would boot with the row off while its
+    // configuration says otherwise — the silent-drop class of bug this resolver exists to
+    // prevent. It is NOT materialized to a boolean the way `sharedToolbox` is: the row's
+    // own default is already false, so leaving it absent means "the host stated nothing"
+    // and a card that later states `sharedToolbox: true` must not inherit an invented
+    // `browser: false` that outranks its own statement.
+    const browser = optionalBrowser(source.browser, 'toolbox.browser');
     const maxIterations = optionalMaxIterations(source.maxIterations, 'toolbox.maxIterations');
     const extraToolSources = optionalStringMap(source.extraToolSources, 'toolbox.extraToolSources');
     const extraTools = optionalToolMap(source.extraTools, 'toolbox.extraTools');
@@ -349,6 +407,7 @@ const resolveToolbox = (value: unknown): HarnessToolboxDefaults => {
         sharedToolbox,
         ...(websearch === undefined ? {} : { websearch }),
         ...(webfetch === undefined ? {} : { webfetch }),
+        ...(browser === undefined ? {} : { browser }),
         ...(maxIterations === undefined ? {} : { maxIterations }),
         ...(extraToolSources === undefined ? {} : { extraToolSources }),
         ...(extraTools === undefined ? {} : { extraTools }),
@@ -360,7 +419,8 @@ const resolveToolbox = (value: unknown): HarnessToolboxDefaults => {
 // signature, so "what the card declares" and "what the signature compares" can never
 // drift. Everything it returns is fully materialized: `sharedToolbox`, `websearch` and
 // `webfetch` are explicit booleans (no consumer has to re-apply the `?? shared` rule),
-// and an explicitly empty map/list stays empty.
+// `browser` is always stated (a boolean OR the launch-posture object it inherited — its
+// fallback is false, not `sharedToolbox`), and an explicitly empty map/list stays empty.
 type ResolvedPresetDeclaration = {
     // A host-supplied factory replaced the profiled one.
     advanced: boolean;
@@ -397,6 +457,7 @@ const resolvePresetDeclaration = (
     const statedShared = optionalBoolean(source.sharedToolbox, `${where}.sharedToolbox`);
     const statedWebsearch = optionalBoolean(source.websearch, `${where}.websearch`);
     const statedWebfetch = optionalBoolean(source.webfetch, `${where}.webfetch`);
+    const statedBrowser = optionalBrowser(source.browser, `${where}.browser`);
     // THE REGISTRATION KNOBS FOLLOW THE SAME OMITTED/STATED RULE (empty-vs-omitted above):
     // a stated map/list replaces the deployment's (an EMPTY one clears it), an omitted one
     // inherits it. Resolving the inheritance HERE is what keeps the recorded card posture
@@ -432,6 +493,11 @@ const resolvePresetDeclaration = (
         statedEnvironment === undefined ? undefined : statedEnvironment.includes(WEB_SEARCH_TOOL_NAME);
     const wantsFetch =
         statedEnvironment === undefined ? undefined : statedEnvironment.includes(WEB_FETCH_TOOL_NAME);
+    // The browser row (2026-11-28 screenshot spec). Same authoritative-list rule; the
+    // comparison below is the only place it differs, because `browser` has three states and
+    // `true`/an object are both "this row is on".
+    const wantsScreenshot =
+        statedEnvironment === undefined ? undefined : statedEnvironment.includes(SCREENSHOT_TOOL_NAME);
 
     // A contradictory pair is a configuration bug with two possible "winners"; refuse it
     // rather than persist a card whose declaration and factory disagree.
@@ -451,17 +517,56 @@ const resolvePresetDeclaration = (
         );
     }
 
+    // THE SAME CONTRADICTION RULE FOR THE BROWSER ROW, with the three-state comparison it
+    // needs: `browser: { allowedHosts: [...] }` ENABLES the row, so pairing it with an
+    // `environmentTools` that omits `screenshot` is the same contradiction as
+    // `webfetch: true` with a list that omits `fetch`, and `browser: false` beside a list
+    // that NAMES it is the other way round. A boolean compare would call the object form a
+    // contradiction and refuse a valid card.
+    if (
+        wantsScreenshot !== undefined &&
+        statedBrowser !== undefined &&
+        browserEnabled(statedBrowser) !== wantsScreenshot
+    ) {
+        throw new Error(
+            `The harness boot configuration ${where} ("${name}") sets browser to ${browserStateOf(statedBrowser)} but its environmentTools ${
+                wantsScreenshot ? 'lists' : 'does not list'
+            } "${SCREENSHOT_TOOL_NAME}". State the row once: list "${SCREENSHOT_TOOL_NAME}" in environmentTools when browser is enabled, or omit the browser override.`
+        );
+    }
+
     // THE INHERITANCE CHAIN, resolved once and materialized. A stated row list wins, then a
     // stated per-card boolean, then the deployment's explicit boolean, then the card's OWN
     // effective shared flag — which is why `sharedToolbox: false` with no row statement
     // registers neither environment row, exactly like `createToolboxHarness` would.
     const websearch = wantsSearch ?? statedWebsearch ?? bootToolbox.websearch ?? sharedToolbox;
     const webfetch = wantsFetch ?? statedWebfetch ?? bootToolbox.webfetch ?? sharedToolbox;
+    // THE BROWSER CHAIN, same stated-wins order and a FALSE floor. Three differences from
+    // the two lines above, all of them the row's documented semantics:
+    //   1. the last resort is `false`, never `sharedToolbox` — a shared toolbox does not
+    //      imply a Chromium binary (./toolbox.ts `createToolboxHarness`, spec §11);
+    //   2. an inherited OBJECT is kept as the card's value, so a deployment posture of
+    //      `browser: { allowedHosts: [...] }` reaches the compiled factory instead of
+    //      collapsing to `true` — `environmentTools` states WHICH rows are on, not how a
+    //      row launches;
+    //   3. an explicit list that omits `screenshot` forces `false` even when the deployment
+    //      enabled the row, exactly as `[]` clears the web pair.
+    // With `wantsScreenshot === false` handled first, the chain below only ever sees
+    // `true` or `undefined`, so it resolves to the stated posture, the deployment's, or off.
+    const browser: boolean | BrowserToolConfiguration =
+        wantsScreenshot === false
+            ? false
+            : statedBrowser ?? bootToolbox.browser ?? wantsScreenshot ?? false;
 
     const toolbox: HarnessToolboxDefaults = {
         sharedToolbox,
         websearch,
         webfetch,
+        // MATERIALIZED like the two above (never `undefined`), so no consumer re-applies a
+        // fallback rule to a posture field. It may hold a launch-posture OBJECT; the two
+        // places that need a boolean (the lane wire and the boot signature's advanced
+        // branch) ask `browserEnabled` rather than comparing to `true`.
+        browser,
         ...(maxIterations === undefined ? {} : { maxIterations }),
         // PROVIDED (EVEN EMPTY) REPLACES; OMITTED INHERITS. A spread of the boot map here
         // would make an explicit `{}` a no-op, which is the same empty-vs-omitted ambiguity.
@@ -807,8 +912,9 @@ export const resolveHarnessBootConfiguration = (
 // therefore hashes the RESOLUTION facts, through the same helpers the compiler uses:
 //   - an omitted list and an empty list for `presets`/`plugins`/`commands` are one empty list;
 //   - `toolbox` is materialized (sharedToolbox/websearch/webfetch are explicit booleans,
-//     so `{}`, `{sharedToolbox:false}` and `{sharedToolbox:false, websearch:false,
-//     webfetch:false}` are one posture, while `{sharedToolbox:true}` still differs);
+//     `browser` is stated as enabled-or-posture, so `{}`, `{sharedToolbox:false}` and
+//     `{sharedToolbox:false, websearch:false, webfetch:false}` are one posture, while
+//     `{sharedToolbox:true}` still differs);
 //   - a preset hashes its effective declaration (so `environmentTools: ['search']` and
 //     `websearch: true` agree) — and an ADVANCED `create` factory hashes only what the
 //     host stated, because nothing can infer a closure's behaviour;
@@ -875,6 +981,24 @@ const canonicalOf = (value: unknown, seen: WeakSet<object>): unknown => {
 
 const canonical = (value: unknown): unknown => canonicalOf(value, new WeakSet<object>());
 
+// The browser row in canonical form, so the two spellings of "off" (`absent`, `false`) and
+// the two spellings of "on with defaults" (`true`, `{}`) each hash ONCE — B7's rule that a
+// host restating the same runtime must not be told it conflicts. A populated posture keeps
+// its sorted-key form, because a different binary, endpoint or SSRF allowlist genuinely is
+// a different deployment. A function member (`capture`, `dns.lookup`) drops out of the JSON
+// form exactly as a callable `extraTools` definition does today: the cache guard compares
+// the posture's DATA, and an in-process capture seam is as invisible to it as a plugin's
+// `setup` closure is to the plugin half of the signature (which names the function by
+// identity only when the host passed it as a top-level entry).
+const canonicalBrowserOf = (value: boolean | BrowserToolConfiguration | undefined): unknown => {
+    if (value === undefined || value === false) return false;
+    if (value === true) return true;
+
+    const posture = canonical(value);
+
+    return isPlainObject(posture) && Object.keys(posture).length === 0 ? true : posture;
+};
+
 // One canonical toolbox: the ZERO-FLOOR-normalized form. `resolveToolbox` is the same
 // function the resolver uses, so a spelling it accepts and normalizes hashes identically.
 const canonicalToolboxOf = (toolbox: HarnessToolboxDefaults): Record<string, unknown> => {
@@ -886,6 +1010,10 @@ const canonicalToolboxOf = (toolbox: HarnessToolboxDefaults): Record<string, unk
         // and `{sharedToolbox:false, websearch:false, webfetch:false}` are one posture.
         websearch: toolbox.websearch ?? shared,
         webfetch: toolbox.webfetch ?? shared,
+        // Materialized the same way, but against its OWN floor (off): `{}`,
+        // `{sharedToolbox:false}` and `{sharedToolbox:false, browser:false}` are one
+        // posture, while `{browser:true}` and a launch posture each differ.
+        browser: canonicalBrowserOf(toolbox.browser),
         // `null` is the absent tag; a number (or the `[Infinity]` tag) is a real budget.
         maxIterations: toolbox.maxIterations === undefined ? null : canonical(toolbox.maxIterations),
         extraToolSources: canonical(toolbox.extraToolSources ?? {}),
@@ -930,6 +1058,10 @@ const canonicalPresetDeclarationOf = (
                   sharedToolbox: declaration.toolbox.sharedToolbox === true,
                   websearch: declaration.toolbox.websearch === true,
                   webfetch: declaration.toolbox.webfetch === true,
+                  // The browser row participates through the same enabled-or-posture form
+                  // as the deployment toolbox, so a card that inherited, stated or cleared
+                  // the row hashes consistently with what its factory registers.
+                  browser: canonicalBrowserOf(declaration.toolbox.browser),
                   maxIterations:
                       declaration.toolbox.maxIterations === undefined
                           ? null

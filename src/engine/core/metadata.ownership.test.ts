@@ -305,7 +305,17 @@ const unprojectedRuntimeEntries: Record<string, string> = {
     // `harness().tools` in `src/harness.metadata.test.ts`, the entry bounds in
     // `src/tools/runtime/sleep.test.ts`, and the registration row (`mode: 'sync'`,
     // `order: 145`) in `src/core/tool-discovery.test.ts:130-138` / `:304-312`.
-    sleep: 'entry exports only `metadata`; no SLEEP_METADATA projection in core/metadata.ts'
+    sleep: 'entry exports only `metadata`; no SLEEP_METADATA projection in core/metadata.ts',
+    // THE 2026-11-28 ADDITION (order 255, activation `browser`). Same shape as `sleep`
+    // immediately above: `src/engine/tools/runtime/screenshot.tool.ts` exports `metadata`
+    // and `registration` only, with no `SCREENSHOT_METADATA` alias in the entry and no
+    // projection in `core/metadata.ts` (grep for `screenshot` there is empty), so legs
+    // 1+2 collapse and leg 3 does not exist. Its contract is pinned elsewhere: the
+    // registration row (`mode: 'sync'`, `order: 255`, `activation: 'browser'`) in
+    // `src/engine/core/tool-discovery.test.ts`, the model-facing metadata in
+    // `src/engine/tools/browser/screenshot.test.ts`, and the server row in
+    // `src/server/harnesses/browser.test.ts`.
+    screenshot: 'entry exports only `metadata`; no SCREENSHOT_METADATA projection in core/metadata.ts'
 };
 
 type PresetEntry = {

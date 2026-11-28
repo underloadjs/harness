@@ -180,8 +180,12 @@ const AGENT_NAMES = [
     'summarizer'
 ];
 
-// The whole catalogue, in the order the route emits it: the fourteen harness-owned core rows,
-// then the package/app tools, then the two environment-backed rows (search, fetch).
+// The whole catalogue, in the order the route emits it: the harness-owned core rows,
+// then the package/app tools, then the environment-backed rows (search, fetch, then the
+// catalogue's Browser row). Each of those three appears EXACTLY ONCE: `createCoreToolEntries()`
+// drops the activations that already have their own catalogue row
+// (./harnesses/core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`), so the core/collection split
+// for `screenshot` is the same one `search` and `fetch` already use.
 const TOOL_NAMES = [
     'toolRegistry',
     'toolRequest',
@@ -203,6 +207,11 @@ const TOOL_NAMES = [
     'delegate',
     'actionRequest',
     'threadFork',
+    // The browser render (2026-11-28 spec) is NOT part of the core block: `screenshot`
+    // is one of the activations `createCoreToolEntries()` filters out
+    // (./harnesses/core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`), exactly like the
+    // `websearch`/`webfetch` rows above, because the catalogue's Browser row below is
+    // its single representation. A second (core) row here would be a duplicate.
     'syntax',
     'read',
     'write',
@@ -219,7 +228,14 @@ const TOOL_NAMES = [
     'noteSearch',
     'textSummarize',
     'search',
-    'fetch'
+    'fetch',
+    // The catalogue's third environment-backed row is appended LAST by
+    // `createToolCatalogue` (./harnesses/index.ts:283-300) — listed in both states,
+    // callable only with the `browser` opt-in plus an installed `playwright`
+    // (./harnesses/browser.ts). This is the ONE `screenshot` row in the list: the core
+    // block filters the `browser` activation (./harnesses/core.ts), exactly as the
+    // `search`/`fetch` rows above are represented only by their catalogue rows.
+    'screenshot'
 ];
 
 // The shared toolbox every real card registers, and the two rows the environment decides. On a

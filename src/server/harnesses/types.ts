@@ -6,6 +6,7 @@
 // published package nor the browser UI knows about them.
 
 import type {
+    BrowserToolConfiguration,
     Harness,
     HarnessCommandConfiguration,
     HarnessDiagnosticEvent,
@@ -87,7 +88,10 @@ export type RunnerSettings = {
 // SERIALIZABLE BY CONSTRUCTION except `extraTools`: every member is a boolean, number,
 // string, path map, or constructed `Tool` definition. That boundary is deliberate — a
 // lane worker can receive everything except the constructed definitions (see the
-// worker note in ../sessions.ts `blueprintFor`).
+// worker note in ../sessions.ts `blueprintFor`). `browser` joins as a BOOLEAN on the wire
+// for the same reason: its OBJECT form may carry a `capture`/`dns.lookup` function, which
+// is a closure, so the lane projection collapses it to "the row is on" (../workers/
+// protocol.ts `LaneToolboxPosture`).
 export type HarnessToolboxDefaults = {
     // Whether the shared toolbox (package presets + app tools + environment rows) is
     // registered. Absent means the CALLER's default: `true` for direct factory callers
@@ -99,6 +103,22 @@ export type HarnessToolboxDefaults = {
     // toolbox that keeps only the shared file tools can still disable `fetch`/`search`.
     websearch?: boolean;
     webfetch?: boolean;
+    // THE BROWSER RENDER OPT-IN (2026-11-28 screenshot spec) — and the ONE environment row
+    // that does NOT follow `sharedToolbox`. `websearch`/`webfetch` fall back to the shared
+    // flag because neither needs a deployment dependency (search skips itself without a
+    // key, the native `fetch` needs no credential); `browser` defaults to FALSE because
+    // Chromium is a binary this machine may not have, so a shared toolbox must not
+    // advertise a capability it cannot run (spec §11). `true` = Chromium defaults; an
+    // OBJECT is the launch posture (binary/CDP endpoint/SSRF allowlist/`maxBytes`), and
+    // `false`/absent registers nothing. See ./toolbox.ts `createToolboxHarness`.
+    //
+    // NOT EVERY OBJECT CROSSES A THREAD: `BrowserToolConfiguration` is plain data except
+    // `capture` and `dns.lookup`, which are functions. That is why the lane posture
+    // (../workers/protocol.ts `LaneToolboxPosture.browser`) carries a BOOLEAN, and why a
+    // restored card (./registry.ts `recordToolbox`) rebuilds a boolean: a lane replica
+    // re-enables `screenshot` on Chromium defaults rather than guessing a launch posture
+    // it cannot receive.
+    browser?: boolean | BrowserToolConfiguration;
     // Extra EDITABLE tool sources, merged after the shared source map (or used alone
     // with `sharedToolbox: false`). Keys are tool names, values package-relative paths.
     extraToolSources?: Readonly<Record<string, string>>;
@@ -472,11 +492,18 @@ export type HarnessPreset = {
 // which are listed for review and manual execution but only ever run inside a
 // session. R18: the core FILE tools stay in 'Package presets' and are directly
 // callable, because 'core' visibility does not imply a session binding.
+//
+// 'Browser' (2026-11-28 screenshot spec) is the third environment-backed group, and it
+// is deliberately NOT folded in with the web pair: `screenshot` is SEARCHABLE rather
+// than core (a browser binary and seconds per call), and its gate is a deployment
+// dependency instead of a credential, so its availability story is different in both
+// directions. It is also the only group whose entry DEFAULTS to disabled.
 export type ToolGroup =
     | 'Package presets'
     | 'Harness tools'
     | 'Web search'
     | 'Web fetch'
+    | 'Browser'
     | 'Core tools';
 
 // Whether a catalogue entry can actually run on this host.

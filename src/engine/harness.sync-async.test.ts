@@ -262,6 +262,10 @@ describe('tool turn policy (R2)', () => {
             'edit:sync',
             'fetch:sync',
             'read:sync',
+            // The browser render STATES 'sync' (src/engine/tools/runtime/screenshot.tool.ts
+            // `registration.mode`): the pixels ARE the input to the next turn, the same
+            // reasoning the pin states for `download`/`fetch` above.
+            'screenshot:sync',
             'search:sync',
             'shell:async',
             // `sleep` STATES 'sync' instead of inheriting the default, and the

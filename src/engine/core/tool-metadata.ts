@@ -72,6 +72,7 @@ export type ToolOrigin = 'package' | 'folder';
 //   threads      — registered once the session owns an independent thread
 //   websearch    — registered only when a search provider key resolved
 //   webfetch     — registered only when `webfetch` is configured
+//   browser      — registered only when `browser` is configured (the `screenshot` tool)
 export type ToolActivation =
     | 'always'
     | 'creation'
@@ -80,7 +81,8 @@ export type ToolActivation =
     | 'forks'
     | 'threads'
     | 'websearch'
-    | 'webfetch';
+    | 'webfetch'
+    | 'browser';
 
 // The runtime-only controls the harness dispatches to a special handler instead
 // of an ordinary tool invocation. A replacement definition drops the marker.

@@ -1546,6 +1546,12 @@ export type HarnessToolRuntime = {
     // use the configured provider can ignore them.
     search: (context: ToolContext) => Promise<unknown>;
     fetch: (context: ToolContext) => Promise<unknown>;
+    // The browser render, same delegation rule as `fetch`: the per-harness engine
+    // closure (launch mode, SSRF posture, capture seam) lives in the harness and the
+    // independently compiled `screenshot` source entry only names the operation. It
+    // resolves to a `toolMedia()` envelope whose content is the empty string, hence
+    // `unknown` — the entry has no type-level knowledge of the image (§4).
+    screenshot: (context: ToolContext) => Promise<unknown>;
     // The unified session store (records-engine Decision A). Every record-tool
     // source entry — `records` itself plus the four wrappers `tasks`, `chapters`,
     // `profiles`, `locations` — ends with exactly this call, so the store lives in
@@ -3810,6 +3816,168 @@ export type WebFetchResult = {
 };
 
 // ---------------------------------------------------------------------------
+// screenshot — one-shot browser render (2026-11-28 browser-tool spec).
+//
+// The tool is a SENSOR: it renders a URL, raw HTML, or a local `.html` file and
+// returns the PIXELS as `toolMedia()` attachments, so there is no `*Result` JSON
+// type here (the envelope's content is the empty string — `docs/tasks/
+// 2026-11-28-screenshot-tool.md` §4). The types below are therefore the request
+// surface, the size-policy plumbing, and the capture seam — not a result shape.
+//
+// Cross-references:
+//   - tools/browser/index.ts     — createScreenshotTool, the per-harness factory
+//   - tools/browser/fit.ts       — the §7 size ladder and the tile planner
+//   - tools/browser/playwright.ts— the lazy Chromium engine, pool, and route gate
+//   - harness.ts                 — the `browser` configuration field wiring
+// ---------------------------------------------------------------------------
+
+// The capture surface, in CSS pixels. `deviceScaleFactor` is the DPR the page is
+// rendered at; the fitter may ask the engine to re-encode at 1× (`scale: 'css'`)
+// without changing this value, which is why the request keeps them separate.
+export type ScreenshotViewport = {
+    width: number;
+    height: number;
+    deviceScaleFactor?: number;
+};
+
+// The model-facing argument shape. Exactly one of `url`/`html`/`file` is required,
+// expressed as a root `oneOf` so the runtime validator (`core/schema-validation.ts`
+// honours `oneOf` and `additionalProperties: false`) refuses 0 or 2 sources on the
+// model and direct doors. The tool body repeats the check for a raw Tool-object
+// call, which bypasses schema validation entirely (§3).
+export type ScreenshotParameters = {
+    url?: string;
+    html?: string;
+    file?: string;
+    // Only legal with `html`; a `file` derives its own base from its `file://` URL.
+    baseUrl?: string;
+    viewport?: ScreenshotViewport;
+    fullPage?: boolean;
+    waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    waitForSelector?: string;
+    delayMs?: number;
+    timeoutMs?: number;
+    colorScheme?: 'light' | 'dark';
+    // An encoding TARGET, not a truncation: 0 means "no tool target beyond the
+    // harness media profile". Clamped to the profile's per-attachment ceiling by
+    // `clampTarget` (tools/browser/fit.ts) before the ladder runs (§7).
+    maxBytes?: number;
+};
+
+// One rung of the fitter's ladder: what to encode, and at which of the two
+// Playwright scales. `quality` is a JPEG-only 1-100 figure, and `clip` is a
+// document-relative CSS-pixel rectangle for a tile (absent = the whole capture,
+// which is `fullPage` when the request asked for it and the page fits one image).
+export type ScreenshotCaptureSpec = {
+    type: 'png' | 'jpeg';
+    scale: 'device' | 'css';
+    quality?: number;
+    clip?: { x: number; y: number; width: number; height: number };
+};
+
+// One encoded image, exactly as the capture produced it. `mime` must agree with
+// `spec.type` (and with the magic bytes `shared/attachments.ts` verifies), because
+// the attachment's MIME is taken from it and a mismatch is a rejected attachment.
+export type ScreenshotCapturedImage = {
+    data: Uint8Array;
+    mime: 'image/png' | 'image/jpeg';
+};
+
+// A vertical band of the page the fitter planned to capture separately (§7 step 4).
+// Tiles are always full-width and stacked from y=0, because a tall page — not a
+// wide one — is what the 16,384 px capture ceiling actually refuses.
+export type ScreenshotTile = {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
+
+// The validated request the engine actually runs: every default from §3 applied,
+// the source discriminated, and `file` already resolved against `process.cwd()`
+// with its `file://` URL derived. The capture seam receives this, so an injected
+// engine sees the same facts the Chromium one does — including `source.directory`,
+// which is the containment boundary the route gate enforces for `file:`.
+export type ScreenshotResolvedRequest = {
+    source:
+        | { mode: 'url'; url: string }
+        | { mode: 'html'; html: string; baseUrl?: string }
+        // `path` is absolute and resolved; `url` is its `file://` form; `directory`
+        // is `dirname(path)`, the only folder `file:` subresources may read.
+        | { mode: 'file'; path: string; url: string; directory: string };
+    // DPR is always resolved here (default 1), unlike `ScreenshotViewport`, where it
+    // is optional because the model may omit it.
+    viewport: { width: number; height: number; deviceScaleFactor: number };
+    fullPage: boolean;
+    waitUntil: 'load' | 'domcontentloaded' | 'networkidle';
+    waitForSelector?: string;
+    delayMs: number;
+    timeoutMs: number;
+    colorScheme: 'light' | 'dark';
+    maxBytes: number;
+};
+
+// THE CAPTURE SEAM. A deployment (or a test) supplies this and it REPLACES the
+// Playwright engine entirely: no module import, no pool, no browser, no route gate.
+// The fitter still runs against whatever it returns, so the size ladder, the tile
+// planner, and the attachment rules are identical either way — which is what makes
+// the offline suite able to pin §7 behaviour without a browser (spec §9).
+//
+// Same injection-seam precedent as `WebFetchConfiguration.dns.lookup`: a hole in
+// the security posture that a trusted host may close by hand, declared as
+// configuration rather than as a subclass.
+export type ScreenshotCapture = (
+    request: ScreenshotResolvedRequest,
+    spec: ScreenshotCaptureSpec
+) => Promise<ScreenshotCapturedImage>;
+
+// Opt-in browser render. `true` registers the `screenshot` tool with Chromium
+// defaults; an object does the same with launch/limiter overrides. Off when absent
+// or false — a browser binary is a DEPLOYMENT dependency, so a default harness must
+// not advertise a tool it cannot run (spec §11). A configured tool named
+// `screenshot` wins over this field, exactly as `webfetch` behaves for `fetch`.
+export type BrowserToolConfiguration = {
+    // Chromium binary to launch. Omit to use whatever `playwright` resolves; the
+    // package never bundles a browser (spec §5).
+    executablePath?: string;
+    // Attach to an ALREADY-RUNNING Chromium over CDP (`connectOverCDP`). If BOTH
+    // this and `executablePath` are set, `endpoint` WINS and `executablePath` is
+    // ignored — connecting is the deliberate "share the one browser this host owns"
+    // posture, and silently launching instead of connecting would leak a process.
+    endpoint?: string;
+    // Default true. `false` is a development affordance (watching the render); it
+    // changes the pool key, so a headed and a headless harness never share one
+    // browser.
+    headless?: boolean;
+    // Captures in flight per launch key. Default 2.
+    maxConcurrency?: number;
+    // Idle time before the pooled browser is closed. Default 60 000 ms, and the
+    // timer is `unref()`ed so an idle browser never holds a CLI process open.
+    idleTimeoutMs?: number;
+    // SSRF posture (spec §6). Private/loopback/link-local/metadata targets are
+    // refused by DEFAULT; this is the blunt override that allows them anyway.
+    allowPrivateHosts?: boolean;
+    // The targeted escape hatch, and the one that keeps a local dev server a
+    // DECISION: an exact host (`localhost`), or `*.suffix` for subdomains.
+    // `*.example.com` matches `dev.example.com` but NOT the apex `example.com`,
+    // which has to be listed on its own — see `isHostAllowed` in
+    // tools/browser/playwright.ts for the rule and the reason.
+    allowedHosts?: readonly string[];
+    // Harness-wide encoding target, the middle clause of the §7 target formula.
+    // 0/absent means "no tool target beyond the media profile".
+    maxBytes?: number;
+    // Resolved-address SSRF gate, mirrored EXACTLY from `WebFetchConfiguration.dns`
+    // (:3691-3694): `lookup` injects a resolver, `off: true` skips the second gate
+    // and keeps address-FORM checking only, and the gate is fail-open.
+    dns?: {
+        lookup?: (hostname: string) => Promise<string[]>;
+        off?: boolean;
+    };
+    // The capture seam above: replaces the Chromium engine entirely.
+    capture?: ScreenshotCapture;
+};
+
+// ---------------------------------------------------------------------------
 // download — core file retrieval with multimodal hand-off (R3/R4)
 //
 // One model-facing tool, `download`. It fetches ANY http(s) resource as BYTES
@@ -5457,6 +5625,16 @@ export type HarnessConfiguration = {
     // because its default provider is keyless. Off when absent or false. A
     // configured tool named `fetch` wins over this field.
     webfetch?: boolean | WebFetchConfiguration;
+    // Opt-in browser render (2026-11-28 browser-tool spec). `true` (or a
+    // configuration object) registers the `screenshot` tool: a one-shot Chromium
+    // render of a URL, raw HTML, or a local `.html` file, returned as image
+    // ATTACHMENTS with no text summary. Like `webfetch` this is registered without
+    // any credential, but unlike it the capability needs a browser on the machine —
+    // `playwright` installed and `yarn playwright install chromium` run — so it is
+    // off by default and a missing browser fails the CALL, not the construction.
+    // Off when absent or false. A configured tool named `screenshot` wins over this
+    // field.
+    browser?: boolean | BrowserToolConfiguration;
     // N3 fork/branch bounds and the threadFork capability. Omitted = threadFork
     // is not registered and no branch may be created. Values are validated at
     // construction against the frozen defaults in core/branch.ts.

@@ -860,14 +860,39 @@ describe('tool description discovery contract', () => {
             .sort();
     };
 
+    // Vocabulary words that joined the registry AFTER the pre-F2 sentences were pinned as
+    // the routing baseline — tags a NEW descriptor advertises, never wording these two
+    // rows changed. `page` comes from the spec-mandated `screenshot` tag list
+    // (docs/tasks/2026-11-28-screenshot-tool.md §3: `browser, screenshot, snapshot,
+    // render, visual, page, html, url, image, eyes`). It is the only new word that the two
+    // pinned rows answer, and it is not drift: the F2 paging wording ("a PAGE at a time",
+    // "`page.hasMore`") has been in both live sentences since F2 — the word simply was not
+    // a needle until the 35th descriptor advertised the tag, which is also why the pre-F2
+    // sentences, which predate the paging wording, still never answer it.
+    const POST_BASELINE_VOCABULARY: readonly string[] = ['page'];
+
+    // The pre-F2 cross-check, restated for the grown needle set (T9). Its purpose is to
+    // catch an ACCIDENTAL reword of a pinned row, and a spec-mandated tag on a DIFFERENT
+    // row is not drift: the sentence did not change, only the vocabulary it is scored
+    // against. Subtracting exactly POST_BASELINE_VOCABULARY from BOTH sides keeps the
+    // check narrow and two-directional — any other tag a reword adds or drops still
+    // fails here — while the exact-set assertions below keep every word of the live
+    // answer set (including `page`) pinned verbatim.
+    const baselineAnsweredTags = (name: string, text: string): string[] =>
+        answeredTags(name, text).filter((tag) => !POST_BASELINE_VOCABULARY.includes(tag));
+
     it('answers exactly the capability tags the pre-paging sentences answered', () => {
         const writer = harness({ agents: { writer: brain() } });
 
         // MEASURED on this registry — the full list, so the tag that breaks the rule is
-        // named by the diff rather than hidden behind a boolean.
+        // named by the diff rather than hidden behind a boolean. `page` is here because
+        // the capability-tag vocabulary is derived from every descriptor's tags, and the
+        // spec-mandated `screenshot` tag list contributes it (see PRE_F2 note below); the
+        // `toolList` sentence itself is unchanged.
         expect(answeredTags('toolList', writer.tools.toolList.description)).toEqual([
             'edit',
             'manage',
+            'page',
             'search',
             'source',
             'tool'
@@ -880,6 +905,9 @@ describe('tool description discovery contract', () => {
             'folder',
             'inspect',
             'list',
+            // Same reason as in `toolList`: the F2 paging wording of this row answers the
+            // `page` tag the spec-mandated `screenshot` tag list put in the vocabulary.
+            'page',
             'process',
             'registry',
             'time',
@@ -889,10 +917,12 @@ describe('tool description discovery contract', () => {
 
         // And the same sets the pre-F2 sentences produced: the paging wording added
         // NOTHING (this is also why `time` is absent from `toolList` — the row must not
-        // answer the recorded `{tags:["time"]}` round in ../server/api.test.ts:2807).
+        // answer the recorded `{tags:["time"]}` round in ../server/api.test.ts:2807). The
+        // comparison is `baselineAnsweredTags`, i.e. both sides minus the words that only
+        // entered the vocabulary after the baseline was pinned (T9).
         for (const name of ['toolList', 'toolManage'] as const) {
-            expect(answeredTags(name, writer.tools[name].description)).toEqual(
-                answeredTags(name, PRE_F2_DESCRIPTIONS[name])
+            expect(baselineAnsweredTags(name, writer.tools[name].description)).toEqual(
+                baselineAnsweredTags(name, PRE_F2_DESCRIPTIONS[name])
             );
         }
     });

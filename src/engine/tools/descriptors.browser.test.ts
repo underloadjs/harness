@@ -58,11 +58,12 @@ describe('browser catalogue fallback (T24)', () => {
         // Field for field: no live row may sneak in, and no generated row may be
         // rewritten by the projection.
         expect(TOOL_DESCRIPTORS).toEqual([...BUILTIN_TOOL_DESCRIPTORS]);
-        // 34 rows: the browser bundle carries the same generated inventory as the
+        // 35 rows: the browser bundle carries the same generated inventory as the
         // Node build, including the new `download` preset, the `threadRead` runtime
         // entry, the `threadDelete` release door (issue 0027), the `knowledge`
-        // runtime entry (order 95) and the `sleep` pause (order 145).
-        expect(TOOL_DESCRIPTORS).toHaveLength(34);
+        // runtime entry (order 95), the `sleep` pause (order 145), and the
+        // `screenshot` browser render (order 255, activation `browser`).
+        expect(TOOL_DESCRIPTORS).toHaveLength(35);
     });
 
     it('derives the preset and runtime groups from the generated data', () => {
@@ -107,6 +108,10 @@ describe('browser catalogue fallback (T24)', () => {
         'delegate',
         'actionRequest',
         'threadFork',
+        // The browser render is listable (`listed: true`) with the NEW `browser`
+        // activation, which is the LAST entry of `ACTIVATION_ORDER`
+        // (descriptors.ts:305-315), so it sorts after every other capability row.
+        'screenshot',
         ]);
     });
 

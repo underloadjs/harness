@@ -84,6 +84,9 @@ describe('tools folder consolidation (R7)', () => {
             'locations.tool.ts',
             'profiles.tool.ts',
             'records.tool.ts',
+            // The browser render (2026-11-28). Sorted with the rest of the folder
+            // listing: `records` < `screenshot` < `search` (`c` sorts before `e`).
+            'screenshot.tool.ts',
             'search.tool.ts',
             // The wall-clock pause (2026-11-19). Sorted with the rest of the folder
             // listing (search < sleep < tasks).
@@ -145,6 +148,10 @@ describe('discoverToolMetadata (R8/R9)', () => {
             'download',
             'search',
             'fetch',
+            // The browser render (2026-11-28): `order: 255` with the new `browser`
+            // activation, so it registers immediately after `fetch` (250) — the two
+            // web-reading tools stay neighbours, and the costlier door sorts second.
+            'screenshot',
             // Issue 0027: registered inside the 'threads' group at order 255, i.e.
             // AFTER fetch and BEFORE threadSend in registration order, while the
             // group itself declares DESCENDING order (threadList, threadRead,
@@ -309,6 +316,9 @@ describe('discoverToolMetadata (R8/R9)', () => {
             'toolCancel',
             'search',
             'fetch',
+            // The browser render (2026-11-28): `order: 255`, activation `browser`, so
+            // it registers right after `fetch` (250) and before the 'threads' rows.
+            'screenshot',
             // Issue 0027: registered inside the 'threads' group at order 255, i.e.
             // AFTER fetch and BEFORE threadSend in registration order, while the
             // group itself declares DESCENDING order (threadList, threadRead,
@@ -499,13 +509,15 @@ describe('generated manifest parity (R9)', () => {
     });
 
     it('describes every package entry, and no folder entry', () => {
-        // 34 generated rows: the 33 rows that shipped before the pause tool (the 29
+        // 35 generated rows: the 34 that shipped before the browser tool (the 29
         // historical rows including the `download` preset at order 235, plus the
-        // `threadRead` runtime entry at order 265) plus the `threadDelete` runtime
-        // entry (order 255) that releases a finished conversation (issue 0027), plus
-        // the `knowledge` runtime entry (order 95, src/tools/runtime/knowledge.tool.ts),
-        // plus the `sleep` runtime entry (order 145, src/tools/runtime/sleep.tool.ts).
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(34);
+        // `threadRead` runtime entry at order 265, the `threadDelete` runtime entry
+        // (order 255) that releases a finished conversation (issue 0027), the
+        // `knowledge` runtime entry (order 95, src/tools/runtime/knowledge.tool.ts),
+        // and the `sleep` runtime entry (order 145, src/tools/runtime/sleep.tool.ts))
+        // plus the `screenshot` runtime entry (order 255, activation `browser`,
+        // src/engine/tools/runtime/screenshot.tool.ts).
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(35);
 
         for (const descriptor of BUILTIN_TOOL_DESCRIPTORS) {
             expect(descriptor.origin).toBe('package');
