@@ -34,21 +34,19 @@
 // Cross-references:
 //   - ../../engine/tools/browser/index.ts — createScreenshotTool + SCREENSHOT_METADATA
 //   - ../../engine/tools/browser/playwright.ts — the lazy engine and its install error
+//   - ./playwright-probe.ts — the `playwright` resolve probe (and the test seam it gives)
 //   - ../harnesses                             — createToolCatalogue, the runtime builder
 //   - ./toolbox.ts                             — `browser` resolution (default false)
 //   - ../../engine/harness.ts                  — `HarnessConfiguration.browser`
 //   - ../api-reads.ts                          — availability projection on the wire
 
-import { createRequire } from 'node:module';
 import { createScreenshotTool, SCREENSHOT_METADATA, SCREENSHOT_TOOL_NAME } from '../../engine/harness';
 import type { BrowserToolConfiguration, Tool } from '../../engine/harness';
+// The probe lives in its own module — ./playwright-probe.ts explains why (a `vi.mock`
+// target for the arm this host cannot reach naturally). Imported as a binding, and
+// re-exported unchanged below, so the row's behaviour is the same call it always made.
+import { isPlaywrightInstalled } from './playwright-probe';
 import type { CatalogueEntry, ToolAvailability } from './types';
-
-// The optional dependency the render needs. It is an optional PEER (package.json
-// `peerDependenciesMeta.playwright.optional`), so a published consumer that never turns
-// `browser` on never installs it — and the probe below, not an import, is what keeps that
-// posture honest in both directions.
-const PLAYWRIGHT_MODULE = 'playwright';
 
 // Not enabled on this server: the row is listed, and the fix is a configuration edit.
 // Same voice as WEBFETCH_UNCONFIGURED_HINT (./webfetch.ts:45) — name the setting, never a
@@ -80,37 +78,10 @@ export type BrowserCatalogueEntry = {
     tool?: Tool;
 };
 
-// Whether the optional engine module can be resolved from THIS file's location.
-//
-// `createRequire(import.meta.url).resolve()` is the mechanism: it is synchronous (the
-// catalogue is built synchronously — ./index.ts `createToolCatalogue`), it asks Node's own
-// resolver rather than guessing a path, and a miss throws ERR_MODULE_NOT_FOUND, which is
-// the answer we want as a boolean. Verified under both runners this package uses
-// (`yarn vite-node` and `yarn vitest run`): it resolves
-// `<repo>/node_modules/playwright/index.js` here and throws on a host without it.
-//
-// WHY THIS IS THE WHOLE PROBE, and the binary check is not. Playwright's
-// `chromium.executablePath()` needs the module's async initializer, so checking the binary
-// synchronously means loading the entire engine (measured ~120 ms here, and it throws under
-// a transformed runner). Worse, "no local binary" is not "cannot render": a deployment
-// pointed at a running Chromium (`browser: { endpoint }`, spec §5's connectOverCDP mode)
-// needs no local browser at all, so a binary check on the catalogue path would report
-// `unconfigured` for a host whose tool works. A missing binary is therefore left to the
-// call, where it fails with the install command (spec §5) — and the row's hint says the
-// same sentence in advance.
-export const isPlaywrightInstalled = (): boolean => {
-    try {
-        createRequire(import.meta.url).resolve(PLAYWRIGHT_MODULE);
-
-        return true;
-    } catch {
-        // Any resolution failure — ERR_MODULE_NOT_FOUND, a malformed `exports` map, a
-        // runner that cannot answer — is "this host cannot render today". Degrading to
-        // `unconfigured` is the safe direction: the tool is still LISTED, the hint names
-        // the fix, and nothing calls a capability the machine does not have.
-        return false;
-    }
-};
+// The probe, re-exported unchanged (../harnesses/index.ts and ./browser.test.ts import it
+// from here). `browserAvailabilityFor` below calls the same binding, so a test that mocks
+// ./playwright-probe changes the row and nothing else.
+export { isPlaywrightInstalled };
 
 // The availability verdict for one opt-in state. Exported because the probe is a host
 // fact a caller (or a test) may want without building a tool: the two `unconfigured` hints

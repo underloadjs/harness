@@ -4532,7 +4532,11 @@ host that must exit promptly. Launch modes: `chromium.launch()`,
 `launch({ executablePath })`, or `connectOverCDP(endpoint)` for a browser this host already
 owns. Deployment: `yarn playwright install chromium`; a missing module or binary fails the
 **first call** with a sentence naming that command
-(`PLAYWRIGHT_INSTALL_MESSAGE`, `playwright.ts:69`) — not construction.
+(`PLAYWRIGHT_INSTALL_MESSAGE`, `playwright.ts:69`) — not construction. A REJECTED launch or
+`connectOverCDP` keeps that sentence and appends the browser's own reason, whitespace-collapsed
+and cut at 200 characters (`… (the browser said: …)`), because "the binary is there and cannot
+start here" needs the diagnosis while the remedy stays the same; the module-missing path stays
+the bare sentence.
 
 **Security: every request is gated, not only the top-level URL.** A browser is a wider
 SSRF surface than `fetch` — it loads subresources, follows redirects and runs page script —

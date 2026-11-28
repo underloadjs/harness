@@ -182,6 +182,34 @@ const expectPng = (attachment: Record<string, unknown>, index: number): void => 
 const mediaOf = (value: unknown): Array<Record<string, unknown>> =>
     (value as { __toolMedia: Array<Record<string, unknown>> }).__toolMedia;
 
+// The other half of spec §9's "assert PNG/JPEG magic bytes". Every other image in this file
+// is a PNG, because a PNG is what the first rung of §7's ladder always answers, so Playwright's
+// JPEG encoder was otherwise never exercised for real.
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
+
+// `expectPng`'s twin, asserted the same way: identity fields exactly, `size` against the
+// bytes it claims, the canonical base64 round trip, and the JPEG SOI where the PNG signature
+// would be. The name keeps the `jpeg` spelling because that is what `attachmentFor` derives
+// from the MIME the RUNG produced (./index.ts:411-412), so the file name and the MIME the
+// model reads agree character for character.
+const expectJpeg = (attachment: Record<string, unknown>, index: number): void => {
+    const bytes = Buffer.from(String(attachment.data), 'base64');
+
+    expect(attachment).toEqual({
+        id: `shot-${index}`,
+        kind: 'image',
+        marker: `[Image ${index}]`,
+        name: index === 1 ? 'screenshot.jpeg' : `screenshot-${index}.jpeg`,
+        mime: 'image/jpeg',
+        size: bytes.byteLength,
+        data: Buffer.from(bytes).toString('base64')
+    });
+    expect([...bytes.subarray(0, 3)]).toEqual(JPEG_SIGNATURE);
+    // Non-empty. The `size: bytes.byteLength` above is what makes this a real image rather
+    // than a three-byte stub.
+    expect(bytes.byteLength).toBeGreaterThan(0);
+};
+
 // ---------------------------------------------------------------------------
 // The instrumented launch
 // ---------------------------------------------------------------------------
@@ -716,5 +744,83 @@ describe.skipIf(!browserUp)('real Chromium: the full-page ladder (§10 R7, R8, R
         expect(mediaOf(await tool({ url: pageUrl('/page.html') }))).toHaveLength(1);
 
         await closeScreenshotBrowsers();
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 3. The format ladder, on the encoder no fake can stand in for (spec §9)
+// ---------------------------------------------------------------------------
+
+// A deterministic, high-entropy page: 921 600 pixels of seeded noise from a xorshift32, drawn
+// into a canvas. Noise is the shape that makes §7's ladder MOVE — a flat fixture like the ones
+// the tall-page pins use encodes to 4.6 kB and never leaves the PNG rung, whatever the target —
+// and it is the same picture on every run and on every rung of one ladder, because the PRNG is
+// seeded and the document is static. No fonts, no network, no layout: the byte sizes below are
+// a fact about the encoders, which is exactly what §9 wants asserted.
+const NOISE_PAGE = `
+<html><body style="margin:0">
+<canvas id="noise" width="1280" height="720"></canvas>
+<script>
+var state = 2519;
+function random() {
+    state ^= state << 13; state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5; state >>>= 0;
+    return state / 4294967296;
+}
+var canvas = document.getElementById('noise');
+var context = canvas.getContext('2d');
+var pixels = context.createImageData(1280, 720);
+for (var i = 0; i < pixels.data.length; i += 4) {
+    pixels.data[i] = Math.floor(random() * 256);
+    pixels.data[i + 1] = Math.floor(random() * 256);
+    pixels.data[i + 2] = Math.floor(random() * 256);
+    pixels.data[i + 3] = 255;
+}
+context.putImageData(pixels, 0, 0);
+</script>
+</body></html>`;
+
+// The target that forces the ladder off PNG, taken from what THIS build answers for the page
+// above (measured through the real tool, Playwright 1.65.1 with chromium_headless_shell-1255):
+//
+//   PNG, both the `device` and the `css` rung (DPR 1 makes them alike)  2,774,142 bytes
+//   JPEG q90                                                              760,190 bytes
+//
+// 1,400,000 is the geometric mean of the two, i.e. the PNG rungs miss the target by 1.98x and
+// the JPEG rung meets it with 1.84x to spare. Sitting in the middle is deliberate: an encoder
+// that drifts by nearly 2x in EITHER direction — a different Chromium build, a different OS
+// scaler — still lands on the rung this test claims, and the assertions never compare pixels.
+// `delayMs` keeps its §3 default (300 ms), which is also how the numbers above were measured.
+const NOISE_TARGET_BYTES = 1_400_000;
+
+describe.skipIf(!browserUp)('real Chromium: the JPEG rung (spec §9)', () => {
+    it('drops the PNG rungs for JPEG when the PNG cannot meet the target, and answers real JPEG bytes under it', { timeout: 60_000 }, async () => {
+        // §7's order, answered by Playwright's own encoders: PNG at the requested scale, PNG
+        // forced to 1x, THEN JPEG at q90. `maxBytes` is the harness-level target the same
+        // formula reads, and the profile ceiling (20 MiB) is far above it, so the ladder — not
+        // the clamp — is what decides the format here.
+        const envelope = await createScreenshotTool({ maxBytes: NOISE_TARGET_BYTES })({ html: NOISE_PAGE });
+        const media = mediaOf(envelope);
+
+        // §4 is format-blind: the envelope is still empty content plus attachments, and the
+        // tile count stays 1 because the target is met before tiling is ever considered.
+        expect((envelope as unknown as { content: string }).content).toBe('');
+        expect(media).toHaveLength(1);
+
+        // The attachment names the format the RUNG produced (`screenshot.jpeg`,
+        // ./index.ts:411-412), and the bytes are a real Playwright JPEG — SOI `FF D8 FF`, not
+        // a stub with a declared MIME.
+        expectJpeg(media[0]!, 1);
+
+        // THE TARGET PROMISE, which is the whole reason the ladder leaves PNG: the image that
+        // comes back is at or under the `maxBytes` the call asked for (measured on this build:
+        // ~760 kB against 1 400 000, where the PNG rungs answer ~2 774 142 and miss by 1.98x).
+        // What is NOT claimed here is the quality value itself — the envelope carries the MIME
+        // the rung chose, never the `quality` it encoded with, so `q90` is not observable
+        // through this door without adding a seam, and the name says only what is asserted.
+        const bytes = Buffer.from(String(media[0]!.data), 'base64');
+
+        expect(bytes.byteLength).toBeLessThanOrEqual(NOISE_TARGET_BYTES);
     });
 });

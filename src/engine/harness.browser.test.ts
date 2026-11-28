@@ -24,6 +24,10 @@
 // be seen from the transcript alone.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+// Only for the `file` leg's fixture: the renderer is still the seam, so no browser reads
+// this file — the point of writing it is a path that really exists on disk.
+import { mkdir, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { agent, harness, tool } from './index';
 import { SCREENSHOT_METADATA } from './tools/browser';
 import type { HarnessEvent, HarnessMessage, HarnessStream, HarnessStreamEvent, HarnessStreamRequest } from './index';
@@ -363,6 +367,57 @@ describe('the transcript and the wire (R3, R4)', () => {
         expect((seam.requests[0] as { source: { mode: string; url: string } }).source).toEqual({
             mode: 'url',
             url: 'https://example.com/report'
+        });
+    });
+
+    it('commits the same empty-content tool message for a `file` source (R3, the third leg)', async () => {
+        // §4's rule is about the RESULT, not the source: `url`, `html` and `file` all end at
+        // the same `toolMedia('', attachments)`. The `url` leg is pinned above and the
+        // `html` leg in the wire test below; this is the third one, through the harness with
+        // a real fixture on disk. The renderer stays the seam (§9's offline rule), so the
+        // file is never READ here — what this pins is that a `file` argument still reaches
+        // the tool as the resolved `{mode, path, url, directory}` source, and that the
+        // transcript is byte-identical in shape to the other two legs: EMPTY content plus the
+        // attachment, no summary.
+        //
+        // The fixture lives in repo-root `Temp/` (the scratch rule, never OS temp) and is
+        // addressed through `import.meta.url` so the expected values do not depend on the
+        // cwd the suite runs from. The specifier climbs all five levels (`src/engine/` →
+        // `src/` → package → `underload/` → `packages/` → repo root); four would land in
+        // `packages/Temp/`, which is not the scratch root. The directory is created here,
+        // recursively, so a clean checkout with an absent `Temp/` still passes.
+        const directory = fileURLToPath(new URL('../../../../../Temp/harness-browser-tests/screenshot-file', import.meta.url));
+        const source = `${directory}/page.html`;
+
+        await mkdir(directory, { recursive: true });
+        await writeFile(source, '<html><body><p>file render</p></body></html>', 'utf8');
+
+        const seam = createSeam();
+        const brain = agent({ model: 'm', stream: scripted(discoverAndCall(`{"file":${JSON.stringify(source)}}`)) });
+        const writer = harness({ agents: { writer: brain }, presets: false, browser: { capture: seam.capture } });
+
+        await writer('render the file');
+
+        const committed = toolMessages(brain.messages)[1];
+
+        // The SAME exact object the `url` leg asserts — `content: ''` is the whole criterion.
+        expect(withoutIds(committed)).toEqual({
+            role: 'tool',
+            content: '',
+            toolCallId: 'c2',
+            name: 'screenshot',
+            attachments: [SHOT]
+        });
+        expect(committed.content).not.toContain(PNG_DATA);
+        expect(seam.requests).toHaveLength(1);
+        // `path`, the `file://` navigation URL and the gate's containment directory all come
+        // from the one resolution (./tools/browser/playwright.ts:348-364), which is what
+        // keeps the boundary from disagreeing with the document that was navigated to.
+        expect(seam.requests[0]?.source).toEqual({
+            mode: 'file',
+            path: source,
+            url: `file://${source}`,
+            directory
         });
     });
 

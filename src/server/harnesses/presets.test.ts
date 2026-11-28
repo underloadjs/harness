@@ -252,7 +252,9 @@ const card = (name: string, team: readonly string[]) => ({
     ranks: { [name]: 'A', ...Object.fromEntries(team.map((member) => [member, 'B'])) },
     agents: [name, ...team],
     tools: TOOLBOX,
-    environmentTools: ['search', 'fetch']
+    // All three environment rows: the two web rows plus the browser row the live cards
+    // state on their factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`).
+    environmentTools: ['search', 'fetch', 'screenshot']
 });
 
 // The agents one caller may delegate to, derived from the RANKS the RUNNING harness publishes
@@ -650,7 +652,9 @@ describe('one toolbox, different agents', () => {
         // two distinct ranks (so `delegate` exists), and the only other difference is the
         // example's testFlaky. W4: the toolbox factory also opts into webfetch, so fetch
         // is registered right after the configured search and stays SEARCHABLE (it is not
-        // in CORE).
+        // in CORE). The browser row joins the same tail since 2026-11-29: the shipped live
+        // factories state `browser: true` (./presets.ts `LIVE_CARD_TOOLBOX`), and it stays
+        // searchable too — the row is discovered by `toolRequest`, never declared per request.
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -660,7 +664,8 @@ describe('one toolbox, different agents', () => {
                 'toolCancel',
                 ...TOOLBOX,
                 'search',
-                'fetch'
+                'fetch',
+                'screenshot'
             ]);
         }
 
@@ -709,7 +714,8 @@ describe('one toolbox, different agents', () => {
             'toolCancel',
             ...TOOLBOX,
             'search',
-            'fetch'
+            'fetch',
+            'screenshot'
         ]);
 
         vi.stubEnv('EXA_API_KEY', '');
@@ -722,7 +728,11 @@ describe('one toolbox, different agents', () => {
             'sleep',
             'toolCancel',
             ...TOOLBOX,
-            'fetch'
+            'fetch',
+            // The browser row needs no credential either — its cost is a Chromium binary,
+            // and the shipped live factories state the opt-in (./presets.ts
+            // `LIVE_CARD_TOOLBOX`), so a keyless host still registers it.
+            'screenshot'
         ]);
 
         // One agent at one rank — so there is nobody strictly below it, and the kernel registers
@@ -922,7 +932,9 @@ describe('one toolbox, different agents', () => {
         vi.stubEnv('TAVILY_API_KEY', '');
 
         // W4: fetch needs no credential, so unlike search it is still here on
-        // a keyless host; it lands after the shared table and before the core set.
+        // a keyless host; it lands after the shared table and before the core set. The
+        // browser row follows the same rule (no credential, a binary instead), stated on
+        // every live factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`).
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -931,7 +943,8 @@ describe('one toolbox, different agents', () => {
                 'sleep',
                 'toolCancel',
                 ...TOOLBOX,
-                'fetch'
+                'fetch',
+                'screenshot'
             ]);
         }
 

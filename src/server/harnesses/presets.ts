@@ -168,6 +168,29 @@ const MANAGER_AGENT_NAME = 'planner';
 const ENTRY_RANK: AgentRank = 'A';
 const TEAM_RANK: AgentRank = 'B';
 
+// THE BROWSER ROW, STATED ON THE FACTORY (2026-11-29, the gateway screenshot enablement).
+//
+// WHY A CARD CANNOT DECLARE `screenshot` AND STOP THERE. `boot.ts` uses a shipped card's
+// `create` closure VERBATIM (`compilePreset`, boot.ts:665-692 — the host's exact factory is
+// preserved on purpose), and `createToolboxHarness` treats "THE FACTORY'S OWN TOOLBOX AS THE
+// AUTHORITY" (toolbox.ts:861-867): the deployment's `toolbox.browser` reaches a factory ONLY
+// through a rebuilt posture (a registry `create()`/PATCH, or a frozen-record rebuild), never
+// by overriding the shipped closure. So the seventh row lives here, on the factory argument,
+// exactly as the `chat` card's tool-less `{ sharedToolbox: false }` does — and the card's
+// `environmentTools` list must state `screenshot` beside it, because boot's cross-check
+// ("state the row once", boot.ts:526-536) refuses a card whose declared row set and stated
+// posture disagree, and because `environmentTools` is what `declaredToolboxNames` projects
+// for every OTHER consumer.
+//
+// WHY THIS DOES NOT WEAKEN THE LIBRARY DEFAULT. `createToolboxHarness`'s fallback stays
+// FALSE (toolbox.ts:871-885 — the recorded decision; a Chromium binary is a deployment
+// dependency): a factory that states nothing — the zero-floor boot, a host-built card, an
+// advanced closure, a fixture — still registers no browser row. The seven shipped cards are
+// the PRODUCT declaring the capability, and the deployment that turns the row on for
+// everything else (registry-created harnesses, PATCH rebuilds, restored rows) states it in
+// its boot literal — `packages/underload/service/server.ts` does.
+const LIVE_CARD_TOOLBOX = { browser: true } as const;
+
 // ---------------------------------------------------------------------------
 // Live harnesses: same toolbox, different selected agents
 // ---------------------------------------------------------------------------
@@ -182,7 +205,10 @@ const TEAM_RANK: AgentRank = 'B';
 // inferred from an empty array. Its `environmentTools` line is the same reasoning as
 // every other live preset below: the shared factory opts into `websearch` AND
 // `webfetch`, `search` appears only when a key resolves, and `fetch` registers either
-// way because its native provider needs no key.
+// way because its native provider needs no key. `screenshot` is the third row, and it
+// is the one that has to be stated TWICE — in this list AND on the factory
+// (`LIVE_CARD_TOOLBOX` above): the row's fallback is false, not `sharedToolbox`, and
+// the deployment's posture cannot reach a factory this file ships with a closure.
 const general: HarnessPreset = {
     name: 'general',
     title: 'General',
@@ -196,11 +222,11 @@ const general: HarnessPreset = {
     ranks: { general: ENTRY_RANK },
     agents: ['general'],
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('general', ['general'], { general: ENTRY_RANK })
+    create: createProfiledHarness('general', ['general'], { general: ENTRY_RANK }, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Instruct: the worker posture between General and the Manager. Same toolbox; the profile
@@ -229,11 +255,11 @@ const instruct: HarnessPreset = {
     ranks: instructRanks,
     agents: instructRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('instruct', instructRoster, instructRanks)
+    create: createProfiledHarness('instruct', instructRoster, instructRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Research (visible title "Explore"): the read-only investigator. Same toolbox as every
@@ -261,11 +287,11 @@ const research: HarnessPreset = {
     ranks: researchRanks,
     agents: researchRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('research', researchRoster, researchRanks)
+    create: createProfiledHarness('research', researchRoster, researchRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Workspace (visible title "Analyst"): the implementor. The id stays `workspace` for every
@@ -293,11 +319,11 @@ const workspace: HarnessPreset = {
     ranks: workspaceRanks,
     agents: workspaceRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('workspace', workspaceRoster, workspaceRanks)
+    create: createProfiledHarness('workspace', workspaceRoster, workspaceRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Reviewer: a strict pass over a change, a plan, a document, or a claim. Its roster is the
@@ -325,11 +351,11 @@ const reviewer: HarnessPreset = {
     ranks: reviewerRanks,
     agents: reviewerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('reviewer', reviewerRoster, reviewerRanks)
+    create: createProfiledHarness('reviewer', reviewerRoster, reviewerRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Planner (visible title "Manager"): the orchestrator, the preset that exists FOR
@@ -360,11 +386,11 @@ const planner: HarnessPreset = {
     ranks: plannerRanks,
     agents: plannerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness(MANAGER_AGENT_NAME, plannerRoster, plannerRanks)
+    create: createProfiledHarness(MANAGER_AGENT_NAME, plannerRoster, plannerRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Debugger: the stress-test harness. Same toolbox as every live preset (no profile can add
@@ -392,11 +418,11 @@ const debuggerPreset: HarnessPreset = {
     ranks: debuggerRanks,
     agents: debuggerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch'],
+    environmentTools: ['search', 'fetch', 'screenshot'],
     builtin: true,
     editable: true,
     template: 'live',
-    create: createProfiledHarness('debugger', debuggerRoster, debuggerRanks)
+    create: createProfiledHarness('debugger', debuggerRoster, debuggerRanks, {}, {}, {}, {}, {}, LIVE_CARD_TOOLBOX)
 };
 
 // Chat: THE TOOL-LESS CARD (issue 0005-D). Every other card here answers "what can an agent do with
@@ -455,17 +481,33 @@ const chat: HarnessPreset = {
     // than only on the card.
     tools: [],
     // No `environmentTools`: `fetch` registers WITHOUT a credential, so a card that declared the flag
-    // would advertise a core declaration this harness no longer makes.
+    // would advertise a core declaration this harness no longer makes. The browser row needs the
+    // SAME explicit statement even though its library fallback is already false: boot's per-card
+    // resolution INHERITS an unlisted row from the deployment floor (boot.ts:556-559), so a host
+    // that boots `toolbox: { browser: true }` — the service gateway — would otherwise derive
+    // `environmentTools: ['screenshot']` for THIS card and advertise a row its factory never
+    // registers (the "state the row once" cross-check, boot.ts:526-536, only fires when the card
+    // states `browser` itself, so stating `browser: false` here is the one honest spelling).
     builtin: true,
     editable: true,
     template: 'live',
     // B4: the posture this factory is built with, recorded so a registry PATCH (team/ranks/maps)
     // and a frozen-session restore rebuild the SAME tool-less card. Without it, the registry's
     // deployment-wide creation default applied and `chat` regained the shared toolbox on any
-    // executable edit — the exact widening this card exists to prevent.
-    creation: { factory: 'profiled', toolbox: { sharedToolbox: false, websearch: false, webfetch: false } },
+    // executable edit — the exact widening this card exists to prevent. `browser: false` joins the
+    // three because the recorded posture must survive a browser-on deployment exactly like the
+    // other three do (./registry.ts `rebuildToolboxOf` prefers THIS map over the floor).
+    creation: {
+        factory: 'profiled',
+        toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false }
+    },
+    // The trailing map is the factory's OWN toolbox argument (`createProfiledHarness`'s last
+    // parameter, after the U6 band map at ../harnesses/boot.ts:682-691): it states the tool-less
+    // posture the card declares, and `browser: false` rides it so a rebuilt factory and a boot
+    // that enabled the row still cannot widen this card.
     create: createProfiledHarness('general', ['general'], { general: ENTRY_RANK }, {}, {}, {}, {}, {}, {
-        sharedToolbox: false
+        sharedToolbox: false,
+        browser: false
     })
 };
 

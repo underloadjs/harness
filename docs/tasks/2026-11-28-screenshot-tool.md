@@ -1,6 +1,14 @@
 # 2026-11-28 — `screenshot`: visual input for agents
 
-**Status:** Ready for implementation. Nothing in this file is implemented yet.
+**Status:** **Implemented 2026-11-28, in the working tree alongside this brief** — §3–§9 all landed,
+nothing was left unimplemented; this file is now the record of that work, not an open brief.
+**Verified 2026-11-29:** typecheck, the tool/plugin manifest checks, the focused and full vitest suites
+(real-Chromium smoke included) and the package tools gate are all green. **Hardened in the same pass:**
+launch/CDP-connect failures surface the install-command sentence; the browser pool re-registers a
+replacement after a disconnect beside queued captures, so no orphan survives `closeScreenshotBrowsers()`;
+the settle delay is abort-aware; the engine-missing catalogue posture is seam-tested; and the `file`
+transcript leg plus a real-Chromium JPEG rung are pinned. (No commit hashes cited: this package
+directory is untracked.)
 **Scope:** `packages/underload/harness` only. The Rust port is specified separately in
 `packages/typecrate/harness/docs/tasks/2026-11-28-screenshot-tool.md`.
 **Method:** read against the current TypeScript tool/media/transport graph
@@ -301,7 +309,7 @@ unique-name rules as `download`; do not invent a folder.
   fallback, JPEG quality ladder, tile planner, target clamping.
 - **`src/engine/tools/browser/route-gate.test.ts`** — private/loopback/metadata URLs, subresource
   requests, redirects, `file:` in URL vs file mode, `allowedHosts`.
-- **`src/harness.browser.test.ts`** — `harness({ browser: true })` registers `screenshot`;
+- **`src/engine/harness.browser.test.ts`** — `harness({ browser: true })` registers `screenshot`;
   `harness({})` does not; `toolRequest('screenshot')` finds it; a stub engine's image reaches the
   committed `tool` message and `wireToolMediaMessages` emits `image_url`.
 - **`src/server/harnesses/browser.test.ts`** — catalogue row is always listed; enabled/disabled

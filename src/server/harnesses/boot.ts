@@ -458,6 +458,26 @@ const resolvePresetDeclaration = (
     const statedWebsearch = optionalBoolean(source.websearch, `${where}.websearch`);
     const statedWebfetch = optionalBoolean(source.webfetch, `${where}.webfetch`);
     const statedBrowser = optionalBrowser(source.browser, `${where}.browser`);
+    // THE CARD'S RECORDED POSTURE IS A CARD STATEMENT TOO (2026-11-29, gateway screenshot).
+    // A shipped `HarnessPreset` has no top-level `browser` member (./types.ts); where such a
+    // card states a launch posture at all is its own B4 `creation.toolbox` — the same map the
+    // registry's rebuild paths prefer over the deployment floor (./registry.ts
+    // `rebuildToolboxOf`). Reading it here is what keeps boot's projection honest: without
+    // this, a deployment that boots `toolbox.browser: true` would INHERIT the row onto the
+    // tool-less `chat` card (the chain below falls through to `bootToolbox.browser` whenever
+    // the card states nothing), advertising `screenshot` on a card whose factory does not
+    // register it — the exact declaration/registration split this resolver exists to prevent.
+    // Only a PROFILED creation counts: an `advanced` closure's posture is unknowable here,
+    // and inferring one is what B1 forbids. The value goes through the SAME validator, so an
+    // OBJECT posture keeps its launch members instead of collapsing to a boolean.
+    const recordedBrowser =
+        source.creation !== undefined && isPlainObject(source.creation) && source.creation.factory === 'profiled'
+            ? optionalBrowser(
+                  isPlainObject(source.creation.toolbox) ? source.creation.toolbox.browser : undefined,
+                  `${where}.creation.toolbox.browser`
+              )
+        : undefined;
+    const cardBrowser = statedBrowser ?? recordedBrowser;
     // THE REGISTRATION KNOBS FOLLOW THE SAME OMITTED/STATED RULE (empty-vs-omitted above):
     // a stated map/list replaces the deployment's (an EMPTY one clears it), an omitted one
     // inherits it. Resolving the inheritance HERE is what keeps the recorded card posture
@@ -522,14 +542,17 @@ const resolvePresetDeclaration = (
     // `environmentTools` that omits `screenshot` is the same contradiction as
     // `webfetch: true` with a list that omits `fetch`, and `browser: false` beside a list
     // that NAMES it is the other way round. A boolean compare would call the object form a
-    // contradiction and refuse a valid card.
+    // contradiction and refuse a valid card. The compared value is `cardBrowser`, i.e. the
+    // top-level statement OR the card's own recorded `creation.toolbox` posture (see above):
+    // a card that rebuilds through a recorded map must not be allowed to declare a row that
+    // map turns off.
     if (
         wantsScreenshot !== undefined &&
-        statedBrowser !== undefined &&
-        browserEnabled(statedBrowser) !== wantsScreenshot
+        cardBrowser !== undefined &&
+        browserEnabled(cardBrowser) !== wantsScreenshot
     ) {
         throw new Error(
-            `The harness boot configuration ${where} ("${name}") sets browser to ${browserStateOf(statedBrowser)} but its environmentTools ${
+            `The harness boot configuration ${where} ("${name}") sets browser to ${browserStateOf(cardBrowser)} but its environmentTools ${
                 wantsScreenshot ? 'lists' : 'does not list'
             } "${SCREENSHOT_TOOL_NAME}". State the row once: list "${SCREENSHOT_TOOL_NAME}" in environmentTools when browser is enabled, or omit the browser override.`
         );
@@ -553,10 +576,14 @@ const resolvePresetDeclaration = (
     //      enabled the row, exactly as `[]` clears the web pair.
     // With `wantsScreenshot === false` handled first, the chain below only ever sees
     // `true` or `undefined`, so it resolves to the stated posture, the deployment's, or off.
+    // `cardBrowser` (not `statedBrowser`) is the second link so a SHIPPED card's own recorded
+    // `creation.toolbox` outranks the deployment floor — that is what keeps `chat` off a
+    // browser-on deployment while a card that records `browser: true` (the seven live cards)
+    // keeps its row whatever the floor says.
     const browser: boolean | BrowserToolConfiguration =
         wantsScreenshot === false
             ? false
-            : statedBrowser ?? bootToolbox.browser ?? wantsScreenshot ?? false;
+            : cardBrowser ?? bootToolbox.browser ?? wantsScreenshot ?? false;
 
     const toolbox: HarnessToolboxDefaults = {
         sharedToolbox,

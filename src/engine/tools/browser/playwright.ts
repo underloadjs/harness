@@ -69,6 +69,40 @@ import { FIT_FAILURE_MESSAGE } from './fit';
 export const PLAYWRIGHT_INSTALL_MESSAGE =
     'screenshot needs the optional "playwright" package and a Chromium build: install the package and run `yarn playwright install chromium`.';
 
+// The same sentence has to reach the reader when the PACKAGE is there and the BINARY is
+// not (a launch that Chromium refuses because nothing is installed at that path), and when
+// the operator pointed `endpoint` at a Chromium that is not listening. Both are the §5
+// deployment fact, and both used to escape as Playwright's own text: `launch` and
+// `connectOverCDP` reject inside the POOL (`openBrowser` -> `entry.launch`), outside the
+// mapping `try` a capture runs in, and the generic wrap in ./index.ts:444-451 then sliced
+// the message to 200 characters — which is exactly where Chromium's install-command box
+// got cut off. Mapping them HERE (a `HarnessError`) is the minimal fix, because
+// `asHarnessError` passes a `HarnessError` through untouched.
+
+// Playwright's own rejection, reduced to the part a reader can act on. Both launch modes
+// answer a MULTI-LINE call log, and collapsed and bounded it is still the most useful word
+// in the sentence (`ECONNREFUSED` and a `/json/version` 404 are different mistakes;
+// `libnspr4.so` and a sandbox refusal name different fixes). 200 is the bound
+// ./index.ts:444-451 already applies to an unmapped error, applied HERE on purpose so one
+// actionable sentence survives whoever wraps it.
+// `' '` rather than `SPACE_STRING`: this module is the `browser` export condition's
+// graph, and ./playwright.ts imports nothing but `../../util`, `./fit` and
+// `../webfetch/request` (the header above), which is how that graph stays bundle-safe.
+const errorDetail = (error: unknown): string =>
+    (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, ' ').trim().slice(0, 200);
+
+const endpointConnectMessage = (endpoint: string, error: unknown): string =>
+    `screenshot could not connect to the Chromium at "${endpoint}": make sure a browser is really listening there with a remote debugging port, or drop \`browser.endpoint\` to launch one here instead; this host also needs the optional "playwright" package and a Chromium build, so install the package and run \`yarn playwright install chromium\` if they are missing (the browser said: ${errorDetail(error)}).`;
+
+// A rejected `chromium.launch` keeps the §5 deployment sentence AND the reason, for the same
+// reason the endpoint branch above carries its own: "the binary exists but cannot start
+// here" (a missing shared library, a sandbox refusal, no DISPLAY) is the SAME command with a
+// DIFFERENT diagnosis, and dropping the reason left the reader with a remedy they had
+// already run. The module-missing path (the failed `import` in `loadPlaywrightModule`) stays
+// the exact bare sentence — there is no browser to quote an answer from there.
+const launchFailureMessage = (error: unknown): string =>
+    `${PLAYWRIGHT_INSTALL_MESSAGE} (the browser said: ${errorDetail(error)}).`;
+
 // The pool defaults (§5). Exported because ./index and the tests quote them, and a
 // silent change to either is a change in how many browsers a harness may hold open.
 export const DEFAULT_BROWSER_MAX_CONCURRENCY = 2;
@@ -648,7 +682,11 @@ export type BrowserPool = {
         options?: BrowserPoolAcquireOptions
     ): Promise<BrowserLease>;
     closeAll(): Promise<void>;
-    // Pooled browsers, for a host that wants to assert it is not leaking one.
+    // Pooled browsers, for a host that wants to assert it is not leaking one. Registered
+    // ENTRIES, so an entry whose launch REJECTED is counted until its idle close reaps it
+    // (a failed launch releases the slot and arms the idle timer with no browser on the
+    // entry) — i.e. `size()` is never below the number of live browsers, and can be one
+    // above it for a key that just failed to start, for the length of `idleTimeoutMs`.
     size(): number;
 };
 
@@ -658,12 +696,16 @@ type PoolEntry = {
     opening?: Promise<PlaywrightBrowserLike>;
     browser?: PlaywrightBrowserLike;
     active: number;
-    // FIXED by the first acquirer of this key. Two harnesses that share a launch key
-    // share a browser, and a browser has no meaningful per-owner concurrency limit;
-    // the first posture to open the key therefore decides it, and a later harness with
-    // a different number gets the shared browser plus its own queue semantics on top.
-    // Documented here because it is the one pool behaviour a caller can otherwise
-    // misread as a bug.
+    // FIXED by the first acquirer of this ENTRY. Two harnesses that share a launch key
+    // share a browser, and a browser has no meaningful per-owner concurrency limit, so the
+    // first posture to open an entry decides ITS cap and a later harness with a different
+    // number gets the shared browser plus its own queue semantics on top. It is a PER-ENTRY
+    // cap, not a per-key one: when the entry drops (an idle close, a `disconnected` event),
+    // the entry that re-opens the key is the first acquirer of the NEW one and re-fixes the
+    // cap from ITS own options. A waiter that `dropEntry` woke can therefore take a slot on
+    // the new entry while a holder of the dead one is still running, transiently exceeding
+    // the per-key number by the difference — bounded, self-closing, and the one pool
+    // behaviour a caller can otherwise misread as a bug.
     limit: number;
     idleTimeoutMs: number;
     waiters: Array<() => void>;
@@ -718,8 +760,11 @@ export const createBrowserPool = (options: {
 
         if (entries.get(entry.key) === entry) entries.delete(entry.key);
 
-        // Whatever was queued for a browser that no longer exists gets its slot back;
-        // each waiter then re-opens through `openBrowser`.
+        // Whatever was queued for a browser that no longer exists gets its slot back. Each
+        // waiter then re-enters `acquire`'s loop (it checks `closed` when it wakes) and
+        // re-opens the key through a FRESH entry — opening one into THIS entry would leave
+        // the new browser outside `entries`, where neither `armIdleClose` nor `closeAll`
+        // could ever reach it.
         while (entry.waiters.length > 0) {
             entry.active = Math.max(0, entry.active - 1);
             entry.waiters.shift()?.();
@@ -730,6 +775,13 @@ export const createBrowserPool = (options: {
         const browser = entry.browser;
 
         dropEntry(entry);
+
+        // Nothing is open YET. A launch may still be in flight on this entry, and the pairing
+        // lives in `openBrowser`: that launch re-checks `entry.closed` when it resolves,
+        // closes the browser it just made, and fails its acquire with "screenshot is closing".
+        // Awaiting `entry.opening` HERE instead would make every `closeAll()` block on a
+        // launch it has no use for, and an idle close wait for a browser it will never hand
+        // to anybody.
         if (browser === undefined) return;
 
         try {
@@ -762,6 +814,26 @@ export const createBrowserPool = (options: {
             const module = await loadModule();
             const browser = await entry.launch(module);
 
+            // THE CLOSE RACE, LAUNCH SIDE. `closeEntry` returns early while a launch is
+            // still in flight (`entry.browser` is undefined, so there is nothing to close),
+            // and `dropEntry` has already removed the entry from `entries` — so the browser
+            // that resolves NOW would be parked on a dead entry forever: `armIdleClose` bails
+            // on `entry.closed`, `closeAll()` walks a map it is no longer in, and a Chromium
+            // outlives `closeScreenshotBrowsers()` with `pool.size()` at 0. Re-checking here
+            // is the only place that can still reach it, so the just-launched browser is
+            // closed and the caller is told to retry against a pool that is not closing.
+            if (entry.closed) {
+                try {
+                    await browser.close();
+                } catch {
+                    // The local convention (see `closeEntry`): a browser that refuses to
+                    // close while the pool is shutting down is already gone, and the caller
+                    // is failing anyway.
+                }
+
+                throw new HarnessError('screenshot is closing; retry the capture.');
+            }
+
             entry.browser = browser;
 
             // A browser that dies under us (a CLI killed it, a CDP peer closed) must
@@ -784,63 +856,105 @@ export const createBrowserPool = (options: {
 
     return {
         acquire: async (key, launch, acquireOptions) => {
-            let entry = entries.get(key);
+            // THE DROP RACE. A browser can die (or be idle-closed) while this acquire is
+            // queued, and `dropEntry` then deletes the entry and wakes every waiter. A
+            // waiter that opened a browser INTO that dropped entry produced an orphan: the
+            // new browser was never in `entries`, so `armIdleClose` bailed on
+            // `entry.closed` and `closeAll()` walked a map it was not in — a Chromium that
+            // survived `closeScreenshotBrowsers()`. So the slot step is a LOOP: a woken
+            // waiter whose entry was dropped takes no slot on it (see below) and re-queues
+            // against whatever owns the key now, which is the single-flight discipline the
+            // pool already has — the entry is published in `entries` and its `opening` is
+            // published before the first `await`, so exactly one acquirer creates a key and
+            // the rest join its launch.
+            for (;;) {
+                let entry = entries.get(key);
 
-            if (entry === undefined) {
-                entry = {
-                    key,
-                    launch,
-                    active: 0,
-                    limit: Math.max(1, acquireOptions?.maxConcurrency ?? defaultLimit),
-                    idleTimeoutMs: Math.max(
-                        0,
-                        acquireOptions?.idleTimeoutMs ?? defaultIdle
-                    ),
-                    waiters: [],
-                    closed: false
+                // `entry.closed` is defensive: `dropEntry` removes the entry it owns, so a
+                // closed entry is normally not reachable through the map at all.
+                if (entry === undefined || entry.closed) {
+                    entry = {
+                        key,
+                        launch,
+                        active: 0,
+                        // The per-entry cap `PoolEntry.limit` documents: this acquirer is the
+                        // first to open THIS entry, so it fixes the number — including after a
+                        // drop, where the entry re-opening the key is a new one and a later
+                        // harness's `maxConcurrency` may differ from the dead entry's.
+                        limit: Math.max(1, acquireOptions?.maxConcurrency ?? defaultLimit),
+                        idleTimeoutMs: Math.max(
+                            0,
+                            acquireOptions?.idleTimeoutMs ?? defaultIdle
+                        ),
+                        waiters: [],
+                        closed: false
+                    };
+                    entries.set(key, entry);
+                }
+
+                if (entry.active < entry.limit) {
+                    entry.active += 1;
+                } else {
+                    // `drainEntry` reserves the slot before resolving, so nothing to do here.
+                    await new Promise<void>((resolve) => {
+                        entry?.waiters.push(resolve);
+                    });
+
+                    // Woken by `dropEntry` rather than by `drainEntry`: it decrements
+                    // `active` for every waiter it wakes, so this acquire owns no slot on
+                    // the dead entry and must not hand one back. Retry against the key.
+                    if (entry.closed) continue;
+                }
+
+                if (entry.idleTimer !== undefined) {
+                    clearTimeout(entry.idleTimer);
+                    entry.idleTimer = undefined;
+                }
+
+                let released = false;
+
+                const release = (): void => {
+                    if (released) return;
+                    released = true;
+
+                    entry.active = Math.max(0, entry.active - 1);
+                    drainEntry(entry);
+
+                    if (entry.active === 0) armIdleClose(entry);
                 };
-                entries.set(key, entry);
-            }
 
-            if (entry.active < entry.limit) {
-                entry.active += 1;
-            } else {
-                // `drainEntry` reserves the slot before resolving, so nothing to do here.
-                await new Promise<void>((resolve) => {
-                    entry?.waiters.push(resolve);
-                });
-            }
+                try {
+                    const browser = await openBrowser(entry);
 
-            if (entry.idleTimer !== undefined) {
-                clearTimeout(entry.idleTimer);
-                entry.idleTimer = undefined;
-            }
-
-            let released = false;
-
-            const release = (): void => {
-                if (released) return;
-                released = true;
-
-                entry.active = Math.max(0, entry.active - 1);
-                drainEntry(entry);
-
-                if (entry.active === 0) armIdleClose(entry);
-            };
-
-            try {
-                const browser = await openBrowser(entry);
-
-                return { browser, release };
-            } catch (error) {
-                release();
-                throw error;
+                    return { browser, release };
+                } catch (error) {
+                    release();
+                    throw error;
+                }
             }
         },
 
         closeAll: async () => {
-            await Promise.all([...entries.values()].map((entry) => closeEntry(entry)));
-            entries.clear();
+            // THE CLOSE RACE, SHUTDOWN SIDE. `dropEntry` wakes every queued waiter BEFORE
+            // the `browser.close()` awaits below complete, and an already-fixed acquire loop
+            // re-opens the key through a FRESH entry while this call is still awaiting. A
+            // whole-map `entries.clear()` here evicted that fresh entry unclosed: its
+            // `closed` stays false, so it self-closes only after its own idle timeout — a
+            // Chromium that outlives `closeScreenshotBrowsers()`, and the next acquire for
+            // the key then starts a SECOND live browser beside it. So: close the snapshot,
+            // then delete only the snapshot entries this call still owns. A browser a
+            // concurrent capture creates during this call is allowed to outlive this one
+            // close (no global latch); the invariant is that every registered browser stays
+            // reachable and closable, which the next `closeAll()` or its idle timer honours.
+            const snapshot = [...entries.values()];
+
+            await Promise.all(snapshot.map((entry) => closeEntry(entry)));
+
+            for (const entry of snapshot) {
+                // Ownership check, not `delete(key)` blind: an entry this call replaced (the
+                // woken waiter re-opened the key) belongs to the NEXT close, not this one.
+                if (entries.get(entry.key) === entry) entries.delete(entry.key);
+            }
         },
 
         size: () => entries.size
@@ -982,16 +1096,38 @@ export const createPlaywrightEngine = (
     // §5's launch modes, and the documented precedence: `endpoint` WINS over
     // `executablePath`, because "connect to the browser this host already owns" is the
     // deliberate posture and launching a second Chromium instead would leak a process.
+    //
+    // Both rejections are MAPPED here (§5's "the module or a browser cannot be resolved"
+    // sentence) because this closure runs inside the pool, above every capture-level
+    // handler: an unmapped Playwright error would reach ./index.ts:444-451 as a plain
+    // Error and be sliced to 200 characters, which is how the install command used to
+    // disappear from the one sentence an operator can act on.
     const launch = async (module: PlaywrightModuleLike): Promise<PlaywrightBrowserLike> => {
         const endpoint = configuration.endpoint;
 
-        if (endpoint !== undefined) return await module.chromium.connectOverCDP(endpoint);
+        if (endpoint !== undefined) {
+            try {
+                return await module.chromium.connectOverCDP(endpoint);
+            } catch (error) {
+                throw new HarnessError(endpointConnectMessage(endpoint, error));
+            }
+        }
 
         const headless = configuration.headless !== false;
 
-        return configuration.executablePath !== undefined
-            ? await module.chromium.launch({ headless, executablePath: configuration.executablePath })
-            : await module.chromium.launch({ headless });
+        try {
+            return configuration.executablePath !== undefined
+                ? await module.chromium.launch({ headless, executablePath: configuration.executablePath })
+                : await module.chromium.launch({ headless });
+        } catch (error) {
+            // A rejected `launch` is the deployment fact §5 names, whatever the exact Playwright
+            // wording, so the reader gets the SAME command the missing module gives — plus the
+            // browser's own reason, because "the binary is there and cannot start" (a missing
+            // shared library, a sandbox refusal, no DISPLAY) needs the diagnosis while the
+            // remedy stays the same. The mode that failed is already fixed by the configured
+            // posture, so re-stating it would not add a lever to pull.
+            throw new HarnessError(launchFailureMessage(error));
+        }
     };
 
     return {
@@ -1030,14 +1166,42 @@ export const createPlaywrightEngine = (
 
             controller.signal.addEventListener('abort', abortHandler, { once: true });
 
+            // THE PRE-ABORTED CALLER. A caller whose signal was ALREADY cancelled aborts the
+            // controller synchronously ABOVE, before the `abort` listener existed, and an
+            // `abort` event never re-fires for a late listener: `abortHandler` above would
+            // never run, and with every wait already settled (`delayMs: 0`) the call could
+            // navigate, capture, and hand back an image for a call nobody wants. The listener
+            // covers the abort that ARRIVES; this covers the one that already did, at the
+            // first await point of the capture. Throwing (rather than calling the handler) is
+            // what makes it a rejection: the `catch` below closes whatever was open and gives
+            // the lease back, and `fail()` is what turns the abort into the cancellation
+            // sentence. It also covers an abort that lands DURING `newContext` / `newPage`,
+            // when `abortHandler` fired before there was a context to close.
+            const bailIfAborted = (): void => {
+                if (controller.signal.aborted) throw fail();
+            };
+
             // The first gate refusal of the capture, kept so a navigation that failed
             // because of the gate reports the RULE rather than `net::ERR_FAILED`.
             let blockedReason: string | undefined;
 
             const fail = (detail?: string): HarnessError => {
-                if (blockedReason !== undefined) return new HarnessError(`screenshot refused the page: ${blockedReason}.`);
-                if (controller.signal.aborted) return new HarnessError(`screenshot timed out after ${request.timeoutMs} ms; raise "timeoutMs" or capture a smaller page.`);
+                // THE VERDICT ORDER, most specific cause first.
+                // (1) The CALLER's verdict is asked for BEFORE everything else.
+                //     `onCallerAbort` aborts the very same controller the watchdog owns, so a
+                //     controller-first order reported every cancellation as "timed out after
+                //     N ms" — a remedy ("raise `timeoutMs`") for a call the caller had already
+                //     stopped.
+                // (2) Then the watchdog, which is only honest when nobody cancelled.
+                // (3) Only then the gate's first refusal. A blocked subresource is a fact about
+                //     the PAGE, and it is the right sentence for a navigation the gate broke —
+                //     but on a call the caller cancelled or the watchdog ended, the refusal is
+                //     not what failed the call, and reporting it is the same mislabel class as
+                //     (1): a refusal remedy for a capture that was stopped.
+                // (4) Otherwise the generic render failure, with the detail that made it fail.
                 if (signal?.aborted) return new HarnessError('screenshot was cancelled.');
+                if (controller.signal.aborted) return new HarnessError(`screenshot timed out after ${request.timeoutMs} ms; raise "timeoutMs" or capture a smaller page.`);
+                if (blockedReason !== undefined) return new HarnessError(`screenshot refused the page: ${blockedReason}.`);
 
                 return new HarnessError(
                     `screenshot could not render the page${detail === undefined ? '' : ` (${detail})`}; the browser navigation or capture failed.`
@@ -1059,7 +1223,16 @@ export const createPlaywrightEngine = (
                     acceptDownloads: false
                 });
 
+                // THE PRE-ABORTED CALLER, checked at the first await (see `bailIfAborted`):
+                // the context this call just opened is closed by the `catch` below, and the
+                // capture never reaches `newPage`, the route gate, or a navigation.
+                bailIfAborted();
+
                 page = await context.newPage();
+
+                // Same check one await later: an abort that landed while the context was
+                // opening has to end the call here, not as a render error on a closing page.
+                bailIfAborted();
 
                 // Popups open in the SAME context, so an unhandled one is a page nobody
                 // closes and a dialog nobody dismisses — `window.open` would stall the
@@ -1135,8 +1308,50 @@ export const createPlaywrightEngine = (
                 await page.evaluate(SETTLEMENT_SCRIPT);
 
                 if (request.delayMs > 0) {
-                    await new Promise<void>((resolve) => {
-                        setTimeout(resolve, request.delayMs);
+                    // THE §5 BOUND, applied to the settle margin ("Link `context.signal` and
+                    // `timeoutMs` to an `AbortController` … the call's hard bound is
+                    // `timeoutMs`"): the delay is a WAIT, not work, so it must not outlive an
+                    // abort that already ended this call. A bare timer here kept the call (and
+                    // its concurrency slot) alive for up to 10 s after the caller cancelled or
+                    // the watchdog fired — the page and the context were closed, and the
+                    // sentence still arrived late, or not at all. Racing the same controller
+                    // means: abort, clear, surface.
+                    await new Promise<void>((resolve, reject) => {
+                        const interrupt = (): void => {
+                            // A plain Error on purpose: the capture `catch` below maps
+                            // anything that is not a `HarnessError` through `fail()`, which
+                            // is what turns an abort into the cancellation/timeout sentence
+                            // rather than a render error.
+                            reject(new Error('the capture was interrupted during the settle delay'));
+                        };
+
+                        // An abort that landed between the waits: no timer to clear yet.
+                        if (controller.signal.aborted) {
+                            interrupt();
+
+                            return;
+                        }
+
+                        let timer: ReturnType<typeof setTimeout>;
+
+                        const onAbort = (): void => {
+                            clearTimeout(timer);
+                            interrupt();
+                        };
+
+                        timer = setTimeout(() => {
+                            controller.signal.removeEventListener('abort', onAbort);
+                            resolve();
+                        }, request.delayMs);
+
+                        // The delay must not hold the process open on its own either. The
+                        // assumption behind `unref`: while a browser is connected, Playwright's
+                        // own driver connection (its socket/pipe to the browser process) keeps
+                        // the event loop referenced, so an un-refed wait timer cannot let the
+                        // process exit mid-capture — the idle-close timer above relies on the
+                        // same fact (see `unrefTimer`).
+                        unrefTimer(timer);
+                        controller.signal.addEventListener('abort', onAbort, { once: true });
                     });
                 }
 

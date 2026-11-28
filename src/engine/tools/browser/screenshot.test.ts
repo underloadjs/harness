@@ -1026,4 +1026,33 @@ describe('the optional Chromium dependency and the process-level pool', () => {
         await expect(closeScreenshotBrowsers()).resolves.toBeUndefined();
         await expect(closeScreenshotBrowsers()).resolves.toBeUndefined();
     });
+
+    it('names the same deployment fix when the BINARY is what is missing, not the module', async () => {
+        // §5: "If the module OR A BROWSER cannot be resolved, the first call throws a
+        // `HarnessError` naming the install command." The module half is pinned above; this
+        // is the binary half, end to end through the tool, because the sentence has to
+        // survive ./index.ts:444-451 — that wrap slices anything that is not a
+        // `HarnessError` to 200 characters, and Chromium's launch failure is a multi-line
+        // box whose install command sits past the cut. The launch path throws a
+        // `HarnessError` (./playwright.ts, the `launch` closure), so the wrap passes it
+        // through whole.
+        //
+        // WHICH half refuses is the host's, and §9 allows both: with `playwright` installed
+        // the spawn of a nonexistent binary answers (measured: ~1 ms), and its sentence keeps
+        // the install command AND Chromium's own reason — "the binary is there and cannot
+        // start" is the same remedy with a different diagnosis, and the reason is the only
+        // word that tells a missing shared library from a sandbox refusal. Without the
+        // package, the loader's BARE sentence is the whole answer (pinned exactly above).
+        // `loadPlaywrightModule` is how the pin knows which host it is on instead of guessing.
+        const launchFailure = `${PLAYWRIGHT_INSTALL_MESSAGE} (the browser said: browserType.launch: Failed to launch chromium because executable doesn't exist at /definitely/not/a/browser).`;
+
+        const moduleUp = await loadPlaywrightModule().then(
+            () => true,
+            () => false
+        );
+        const failure = await messageOf(call({ executablePath: '/definitely/not/a/browser' }, { html: '<p/>' }));
+
+        expect(failure).toBe(moduleUp ? launchFailure : PLAYWRIGHT_INSTALL_MESSAGE);
+        expect(failure).toContain('yarn playwright install chromium');
+    });
 });

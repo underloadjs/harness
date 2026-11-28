@@ -240,10 +240,12 @@ export const CORE_PRESET_TOOL_NAMES: readonly string[] = Object.freeze(
 // `screenshot` joins the list (2026-11-28 browser spec) with one honest difference, and
 // the difference is why this list is a FILTER rather than a declaration promise: the row
 // reaches `coreTools` only when the card's effective toolbox enabled `browser` AND the
-// runtime catalogue carries a callable `screenshot` (./descriptor.ts pairs the two), and
-// no shipped card does that — the opt-in defaults to false, so every shipped card keeps
-// the exact `coreTools` it had before. A host that DOES enable the browser gets the row
-// advertised on its card, which is the point: a registered capability must be visible.
+// runtime catalogue carries a callable `screenshot` (./descriptor.ts pairs the two). The
+// seven shipped live cards DO state the row — on their `environmentTools` AND on their
+// factory (./presets.ts `LIVE_CARD_TOOLBOX`) — so a host whose catalogue resolves
+// Playwright advertises it, while a host with no browser keeps the row out of `coreTools`
+// through this filter and sees the `unconfigured` catalogue row with the install hint.
+// `chat` states the opposite posture (`browser: false`) and keeps its empty promise.
 // Its `searchable` visibility still means the model reaches it through `toolRequest`
 // rather than a declaration on every request (spec §1) — this list names what the host
 // CAN run, and `coreTools` is the card's "registered and callable" projection, not the

@@ -11,7 +11,11 @@
 //   3. the toolbox posture and the live factory agree about the row: `browser: true`
 //      projects `screenshot` into `environmentTools` AND registers a searchable tool, and
 //      `sharedToolbox: true` alone projects NEITHER (the `?? shared` fallback the web pair
-//      uses is not this row's rule).
+//      uses is not this row's rule);
+//   4. the third posture — opted in but `playwright` unresolvable — reports `unconfigured`
+//      with the INSTALL hint and advertises NO callable `tool`, while the row stays listed
+//      (spec §5's dishonest-row rule, and the arm that needs the probe seam below because
+//      this host cannot fail the resolve on its own).
 //
 // The probe is part of the contract, so it is pinned rather than stubbed: this repo DOES
 // ship Playwright (`playwright` is a dev dependency plus an optional peer, and the
@@ -19,11 +23,21 @@
 // here. That is the assertion the spec's dishonest-row rule turns on: an `available` state
 // with no installed engine would advertise a capability the host cannot run.
 //
+// THE SEAM (2026-11-29). That same host fact makes ONE arm unreachable naturally: with
+// Playwright installed, the probe cannot answer false, so spec §5's posture — "opted in but
+// `playwright` cannot be resolved → the row reports `unconfigured` instead of advertising a
+// callable capability" — had no test. `isPlaywrightInstalled` therefore lives in
+// ./playwright-probe.ts, which is what `vi.mock` below targets (./browser.ts re-exports the
+// symbol unchanged, and `browserAvailabilityFor` calls it through the same binding). The mock
+// only OVERRIDES the answer while a test asks for it: `probeState.installed === undefined` is
+// the default, and the state every test is left in, and it falls through to the REAL probe —
+// so the production posture stays pinned un-mocked by the tests that follow.
+//
 // The full tool-name list of a live toolbox stays pinned in ./webfetch.test.ts (it is the
 // registration ORDER contract); this suite asserts MEMBERSHIP and visibility only, so
 // adding the browser row cannot silently reorder the rest.
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agent } from '../../engine/index';
 import { SCREENSHOT_METADATA } from '../../engine/harness';
 import { createToolCatalogue } from './index';
@@ -37,6 +51,30 @@ import {
     createBrowserCatalogueEntry,
     isPlaywrightInstalled
 } from './browser';
+
+// Which answer the probe gives: `false` = "this host cannot resolve `playwright`", `true` =
+// "it can", `undefined` = "ask the real probe" (the production posture). `vi.hoisted` because
+// the mock factory below runs before the imports of this file.
+const probeState = vi.hoisted(() => ({ installed: undefined as boolean | undefined }));
+
+// The seam. It replaces ONE symbol of ./playwright-probe.ts, spreads the rest of the real
+// module back in, and delegates to the real `isPlaywrightInstalled` unless a test has set an
+// answer. Nothing else is stubbed: the hints, the entry builder, the metadata and the engine
+// stay the shipped code, so every assertion below is against production behaviour.
+vi.mock('./playwright-probe', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./playwright-probe')>();
+
+    return {
+        ...actual,
+        isPlaywrightInstalled: () => probeState.installed ?? actual.isPlaywrightInstalled()
+    };
+});
+
+// A simulated host must not leak into the next test: clearing the flag returns the suite to
+// the un-mocked posture, which is what the honesty pins (and the row's default) depend on.
+afterEach(() => {
+    probeState.installed = undefined;
+});
 
 const TAGS = [
     'browser',
@@ -131,6 +169,119 @@ describe('browser catalogue entry', () => {
         // on), and the disabled hint never claims the engine is missing.
         expect(BROWSER_ENGINE_MISSING_HINT).not.toBe(BROWSER_UNCONFIGURED_HINT);
         expect(browserAvailabilityFor(true).hint).toBeUndefined();
+    });
+
+    it('reports the engine-missing posture for an enabled row on a host without Playwright', () => {
+        // SPEC §5's ARM, unreachable on this host while Playwright is installed (see the
+        // header): the operator HAS opted in and the resolve fails. The row must degrade to
+        // `unconfigured` with the INSTALL hint — the opt-in hint would send the operator to a
+        // flag that is already on, and `available` would advertise a capability the machine
+        // cannot run.
+        probeState.installed = false;
+
+        const { entry, tool } = createBrowserCatalogueEntry({
+            enabled: true,
+            configuration: { allowedHosts: ['localhost'] }
+        });
+
+        // The row is still LISTED, with the descriptor it carries whenever no tool exists. The
+        // `allowedHosts` posture is deliberately non-default: the configured description comes
+        // from the CONFIGURED TOOL, and there is no tool on this arm, so the static metadata's
+        // sentence is what the model reads.
+        expect(entry).toEqual({
+            name: 'screenshot',
+            group: 'Browser',
+            description: SCREENSHOT_METADATA.description,
+            tags: TAGS,
+            visibility: 'searchable',
+            parameters: SCREENSHOT_METADATA.parameters,
+            availability: { state: 'unconfigured', hint: BROWSER_ENGINE_MISSING_HINT }
+        });
+
+        // NO CALLABLE CAPABILITY on either shape a caller reads: `tool` is undefined on the
+        // wrapper, and the row carries no `tool` KEY at all (`toEqual` ignores an explicit
+        // `undefined`, so the key check is what pins its absence).
+        expect(tool).toBeUndefined();
+        expect(entry.tool).toBeUndefined();
+        expect(entry).not.toHaveProperty('tool');
+
+        // The same verdict without building a tool: `browserAvailabilityFor` is the sentence a
+        // deployment dashboard renders, and on this arm it must be the install sentence.
+        expect(browserAvailabilityFor(true)).toEqual({
+            state: 'unconfigured',
+            hint: BROWSER_ENGINE_MISSING_HINT
+        });
+
+        // THE TWO `unconfigured` ARMS MUST NOT COLLAPSE. The identical unresolvable engine on a
+        // host that never opted in still gets the OPT-IN hint: `enabled` is checked first, so
+        // the probe is not even consulted for a row nobody asked for.
+        const optedOut = createBrowserCatalogueEntry({ enabled: false });
+
+        expect(optedOut.tool).toBeUndefined();
+        expect(optedOut.entry.availability).toEqual({
+            state: 'unconfigured',
+            hint: BROWSER_UNCONFIGURED_HINT
+        });
+    });
+
+    it('lists the engine-missing row in the catalogue without a callable tool', () => {
+        probeState.installed = false;
+
+        const missing = createToolCatalogue({
+            websearch: keylessSearch(),
+            browser: createBrowserCatalogueEntry({ enabled: true })
+        });
+
+        // An uninstalled engine never DROPS a row — it refuses to advertise it as ready. The
+        // Browser row is still last (the catalogue's order is the descriptor's, not the
+        // availability's), and `POST /tools/screenshot` on this boot is an `unconfigured`
+        // refusal rather than a call into a missing binary.
+        const entries = [...missing.entries];
+
+        expect(entries[entries.length - 1]?.name).toBe('screenshot');
+        expect(missing.find('screenshot')?.availability).toEqual({
+            state: 'unconfigured',
+            hint: BROWSER_ENGINE_MISSING_HINT
+        });
+        expect(missing.tools.screenshot).toBeUndefined();
+    });
+
+    it('names the install command and the endpoint alternative in the engine-missing hint', () => {
+        // Mirrors the disabled-hint pins above: a hint is the one field a UI and a CLI print
+        // verbatim, so it has to carry the runnable fix (`yarn playwright install chromium`)
+        // and the escape hatch spec §5 offers a host that will never install a local browser —
+        // a running Chromium reached through `browser: { endpoint }`.
+        expect(BROWSER_ENGINE_MISSING_HINT).toContain('yarn playwright install chromium');
+        expect(BROWSER_ENGINE_MISSING_HINT).toContain('browser: { endpoint }');
+
+        // And it must NOT send the operator to the flag: on this arm `browser` is already on,
+        // which is exactly what makes this sentence a different fix from the disabled one.
+        expect(BROWSER_ENGINE_MISSING_HINT).not.toContain('browser: true');
+    });
+
+    it('returns to the un-mocked posture once the simulated host is released', () => {
+        // The `afterEach` hook cleared the flag, so everything below is the REAL probe on the
+        // REAL host. `isPlaywrightInstalled` is imported from ./browser.ts, so this also pins
+        // that the re-export routes through the same binding the row uses — the seam cannot
+        // fork the answer between the catalogue and a caller.
+        expect(probeState.installed).toBeUndefined();
+        expect(isPlaywrightInstalled()).toBe(true);
+
+        const enabled = createBrowserCatalogueEntry({ enabled: true });
+
+        expect(enabled.tool).toBeDefined();
+        expect(enabled.entry.tool).toBe(enabled.tool);
+        expect(enabled.entry.availability).toEqual({ state: 'available' });
+
+        // Callable through the catalogue again, with the same availability: the mock leaves no
+        // residue in the row, the wrapper, or the tools map.
+        const restored = createToolCatalogue({
+            websearch: keylessSearch(),
+            browser: enabled
+        });
+
+        expect(restored.find('screenshot')?.availability).toEqual({ state: 'available' });
+        expect(restored.tools.screenshot).toBeDefined();
     });
 
     it('carries an executable tool and the configured description when enabled', () => {

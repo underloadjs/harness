@@ -27,6 +27,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import {
+    PLAYWRIGHT_INSTALL_MESSAGE,
     createAddressResolver,
     createBrowserPool,
     createPlaywrightEngine,
@@ -44,6 +45,7 @@ import type {
     ScreenshotRouteDecision
 } from './playwright';
 import type { ScreenshotCaptureSpec, ScreenshotResolvedRequest } from '../../types';
+import { HarnessError } from '../../util';
 
 // The four gate sentences, mirrored from playwright.ts:367-372. They are NOT exported
 // there (they are model-facing text, not an API), so the test owns a copy and a drift in
@@ -54,6 +56,19 @@ const RESOLVED_PRIVATE_REASON =
     'the name resolves to a private or loopback address, which screenshot refuses unless the host is in `allowedHosts`';
 const FILE_SCOPE_REASON = "a file: request left the captured file's own directory";
 const SCHEME_REASON = 'the request scheme is not allowed for a screenshot';
+
+// The §5 sentence an `endpoint` posture produces when the CDP peer is not there, mirrored
+// from playwright.ts by the same rule as the four reasons above (module-private prose the
+// model reads, so a wording change in either direction has to fail a test).
+const endpointFailure = (endpoint: string, detail: string): string =>
+    `screenshot could not connect to the Chromium at "${endpoint}": make sure a browser is really listening there with a remote debugging port, or drop \`browser.endpoint\` to launch one here instead; this host also needs the optional "playwright" package and a Chromium build, so install the package and run \`yarn playwright install chromium\` if they are missing (the browser said: ${detail}).`;
+
+// The §5 sentence a rejected `chromium.launch` produces: the install command the missing
+// MODULE gives, plus the browser's own collapsed reason. Mirrored from playwright.ts by the
+// same rule as `endpointFailure` above — module-private prose the reader acts on, so a
+// wording change in either direction has to fail a test.
+const launchFailure = (detail: string): string =>
+    `${PLAYWRIGHT_INSTALL_MESSAGE} (the browser said: ${detail}).`;
 
 // ---------------------------------------------------------------------------
 // 1. The verdict table
@@ -417,6 +432,14 @@ type FakeOptions = {
     shot?: (options: Record<string, unknown>) => Uint8Array;
     // What `page.evaluate` answers (the geometry script for `measure`).
     geometry?: { width: number; height: number };
+    // What `chromium.launch` RESOLVES with, replacing the fake's single shared browser.
+    // A rejected promise is how §5's launch-failure sentence is provoked, and a fresh
+    // browser per call (see `newBrowser` below) is how the pool's disconnect race is driven
+    // — the default one-browser-per-fake is what the "launches once per key" pin needs, so
+    // both stay.
+    launch?: () => PlaywrightBrowserLike | Promise<PlaywrightBrowserLike>;
+    // The `connectOverCDP` twin, for an endpoint that is not listening.
+    connect?: (endpoint: string) => PlaywrightBrowserLike | Promise<PlaywrightBrowserLike>;
 };
 
 const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
@@ -523,16 +546,61 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
         }
     };
 
-    const browser: PlaywrightBrowserLike = {
-        newContext: async (init) => {
-            events.push('newContext');
-            contextOptions.push(init ?? {});
+    // One `newContext`, shared by the default browser and by every `newBrowser` below: the
+    // engine only ever needs a context that answers, and the fake's whole page/route
+    // machinery lives at that level.
+    const newContext = async (init?: Record<string, unknown>): Promise<PlaywrightContextLike> => {
+        events.push('newContext');
+        contextOptions.push(init ?? {});
 
-            return context;
-        },
+        return context;
+    };
+
+    const browser: PlaywrightBrowserLike = {
+        newContext,
         close: async () => {
             events.push('browser:close');
         }
+    };
+
+    // A SEPARATE browser object, for the pool pins that need more than one: the default
+    // fake hands every launch the same object, which is exactly what "launches once per
+    // key, shares the browser" proves, but the disconnect race needs one object per launch
+    // so a test can tell the corpse from the replacement.
+    //
+    // `on` is recorded rather than no-oped: the pool registers a `disconnected` listener on
+    // every browser it opens (playwright.ts:769), and `emitDisconnected` is Chromium firing
+    // it. `closes()` counts the closes THIS browser got, which is the only way to prove a
+    // replacement is really registered in the pool — `closeAll()` closing it is the claim.
+    //
+    // `disconnectOnClose` fires that listener FROM `close()`, because that is the order a
+    // real Chromium gives: closing a browser IS the disconnect, so the pool's own
+    // `closeAll()` wakes its queue mid-await. A test that needs that ordering gets it from
+    // the fake rather than by hand-firing an event inside an await.
+    const newBrowser = (label: string, options: { disconnectOnClose?: boolean } = {}) => {
+        const listeners: Array<{ event: string; handler: (...args: any[]) => void }> = [];
+        let closes = 0;
+
+        const emitDisconnected = (): void => {
+            for (const listener of listeners) {
+                if (listener.event === 'disconnected') listener.handler();
+            }
+        };
+
+        const fresh: PlaywrightBrowserLike = {
+            newContext,
+            close: async () => {
+                closes += 1;
+                events.push(`browser:close:${label}`);
+
+                if (options.disconnectOnClose === true) emitDisconnected();
+            },
+            on: (event, handler) => {
+                listeners.push({ event, handler });
+            }
+        };
+
+        return { browser: fresh, closes: () => closes, emitDisconnected };
     };
 
     const module: PlaywrightModuleLike = {
@@ -541,10 +609,14 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
                 events.push('launch');
                 launchOptions.push(init ?? {});
 
+                if (options.launch !== undefined) return await options.launch();
+
                 return browser;
             },
             connectOverCDP: async (endpoint) => {
                 events.push(`connectOverCDP:${endpoint}`);
+
+                if (options.connect !== undefined) return await options.connect(endpoint);
 
                 return browser;
             }
@@ -553,6 +625,7 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
 
     return {
         module,
+        newBrowser,
         // The engine's own capture page, so a test can hand the popup handler the SAME
         // object and prove the `popup === page` guard.
         page,
@@ -583,6 +656,11 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
     };
 };
 
+// A browser the fake made, with the two probes the pool pins need: how many times THIS
+// object was closed (`closeAll()` reaching it is the claim every one of those pins makes),
+// and the `disconnected` event Chromium fires. Named because five pool pins need it.
+type FakeBrowserHandle = ReturnType<ReturnType<typeof createFakeChromium>['newBrowser']>;
+
 // One canonical resolved request (the shape `tools/browser/index.ts` builds after
 // validation), written literally so the pins below are about the engine, not the tool.
 const urlRequest = (init: Partial<ScreenshotResolvedRequest> = {}): ScreenshotResolvedRequest => ({
@@ -602,6 +680,15 @@ const fakePool = (fake: ReturnType<typeof createFakeChromium>) =>
 
 // A resolver that never asks DNS, so the fake captures stay offline whatever the host.
 const noResolver = async () => undefined;
+
+// Drains the microtask queue. The pool and the capture are ENTIRELY promise-based, so a test
+// that wants to state a state ("the launch is in flight", "the route handler is installed")
+// rather than race it takes a MACROTASK tick: a bare `await` buys one microtask turn, which
+// is not enough to settle a chain of them, and a fixed 25 ms sleep would be a race that
+// happens to pass. Nothing in these fakes waits on a timer, so one tick settles everything.
+const settled = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+};
 
 describe('createPlaywrightEngine — the wiring §6 and §5 require', () => {
     it('installs the gate on the context before any navigation, and opens the context with the requested posture', async () => {
@@ -973,6 +1060,590 @@ describe('the browser pool and the launch key (R9)', () => {
 
         await session.close();
         await pool.closeAll();
+    });
+
+    it('turns a rejected launch into the install sentence, never the sliced Playwright error', async () => {
+        // §5: "If the module or a browser cannot be resolved, the first call throws a
+        // `HarnessError` naming the install command." The MODULE half is pinned in
+        // ./screenshot.test.ts; this is the BINARY half. The rejection below is what
+        // Playwright really answers, and unmapped it escaped the pool as a plain Error and
+        // was re-wrapped by ./index.ts:444-451 with the message sliced to 200 characters —
+        // which is how the install command disappeared from the sentence an operator can act
+        // on. `launch` and `connectOverCDP` are inside the pool, above every capture-level
+        // handler, so the mapping has to happen there.
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            launch: () =>
+                Promise.reject(
+                    new Error(
+                        "browserType.launch: Failed to launch chromium because executable doesn't exist at /definitely/not/a/browser"
+                    )
+                )
+        });
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine(
+            { executablePath: '/definitely/not/a/browser' },
+            { pool, resolver: noResolver }
+        );
+
+        const failure = await engine.open(urlRequest()).then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        // The install sentence, WHOLE — a `HarnessError` passes through the generic wrap
+        // untouched, so nothing has to survive a slice — plus the browser's own reason, which
+        // the unqualified `catch` used to throw away. "The binary is there and cannot start"
+        // (a missing shared library, a sandbox refusal, no DISPLAY) is the same remedy with a
+        // different diagnosis, and the reason is the only word that tells them apart.
+        expect(failure.message).toBe(
+            launchFailure(
+                "browserType.launch: Failed to launch chromium because executable doesn't exist at /definitely/not/a/browser"
+            )
+        );
+        expect(failure.message).toContain('yarn playwright install chromium');
+        // One attempted launch and nothing after it — no context on a browser that never
+        // came up — and the failed launch is not memoized, so the key can re-open.
+        expect(events).toEqual(['launch']);
+
+        await pool.closeAll();
+        expect(pool.size()).toBe(0);
+    });
+
+    it('turns a rejected connectOverCDP into one sentence naming the endpoint and the remedy', async () => {
+        // The OTHER launch mode, the same §5 duty. Chromium's own text here is a multi-line
+        // call log; the sentence collapses it (the `ECONNREFUSED` is the useful part) and
+        // states both remedies — the peer that is not listening, and the package/build this
+        // host may be missing — in the posture `BROWSER_ENGINE_MISSING_HINT` uses
+        // (../../../server/harnesses/browser.ts:61).
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            connect: () =>
+                Promise.reject(
+                    new Error(
+                        'connectOverCDP: connect ECONNREFUSED 127.0.0.1:9222\nCall log:\n  - navigating to "http://127.0.0.1:9222/json/version"'
+                    )
+                )
+        });
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine({ endpoint: 'http://127.0.0.1:9222' }, { pool, resolver: noResolver });
+
+        const failure = await engine.open(urlRequest()).then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        expect(failure.message).toBe(
+            endpointFailure(
+                'http://127.0.0.1:9222',
+                // The whitespace of the call log, collapsed: the sentence stays ONE sentence.
+                'connectOverCDP: connect ECONNREFUSED 127.0.0.1:9222 Call log: - navigating to "http://127.0.0.1:9222/json/version"'
+            )
+        );
+        expect(failure.message).toContain('yarn playwright install chromium');
+        expect(events).toEqual(['connectOverCDP:http://127.0.0.1:9222']);
+
+        await pool.closeAll();
+
+        // THE BOUND. A real CDP call log is LONGER than 200 characters (the whole `Call log:`
+        // block, with `<launching>` and `<ws-connect>` lines), and the parenthetical has to be
+        // collapsed AND cut at 200 — otherwise one actionable sentence becomes a paragraph, and
+        // the 200 that ./index.ts:444-451 would have kept is exactly what a caller used to lose.
+        // The expected string below is the literal 200 characters, ending mid-word at `devto`:
+        // a wider bound, or a dropped `.replace(/\s+/)`, changes it and fails here.
+        const longEvents: FakeEvent[] = [];
+        const longFake = createFakeChromium(longEvents, {
+            connect: () =>
+                Promise.reject(
+                    new Error(`connectOverCDP: connect ECONNREFUSED 127.0.0.1:9222
+Call log:
+  - <launching> /root/.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell
+  - <ws-connect> ws://127.0.0.1:9222/devtools/browser/0e9b0a2c-0000-4000-8000-000000000000
+  - navigating to "http://127.0.0.1:9222/json/version", waiting until "load"`)
+                )
+        });
+        const longPool = fakePool(longFake);
+        const longEngine = createPlaywrightEngine(
+            { endpoint: 'http://127.0.0.1:9222' },
+            { pool: longPool, resolver: noResolver }
+        );
+
+        const longFailure = await longEngine.open(urlRequest()).then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(longFailure).toBeInstanceOf(HarnessError);
+        expect(longFailure.message).toBe(
+            endpointFailure(
+                'http://127.0.0.1:9222',
+                'connectOverCDP: connect ECONNREFUSED 127.0.0.1:9222 Call log: - <launching> /root/.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell - <ws-connect> ws://127.0.0.1:9222/devto'
+            )
+        );
+        // The detail inside the sentence is exactly 200 characters of the collapsed log: the
+        // cut lands mid-word (`devto`), the lines past it are gone, and no newline survives —
+        // so removing the bound, or the collapse, changes the string above and fails here.
+        expect(longFailure.message).toContain('ws://127.0.0.1:9222/devto');
+        expect(longFailure.message).not.toContain('navigating to');
+        expect(longFailure.message).not.toContain('\n');
+
+        await longPool.closeAll();
+    });
+
+    it('registers the browser that replaces one which disconnected beside a queued capture', async () => {
+        // THE DROP RACE. `maxConcurrency: 1` parks the second acquire in the pool's queue
+        // while the first capture still holds the only slot — the only state the race needs.
+        // When the browser then disconnects, `dropEntry` deletes the entry and wakes the
+        // waiter, and the waiter used to open its replacement INTO that dead entry: never in
+        // `entries`, so `armIdleClose` bailed on `entry.closed` and `closeAll()` never saw
+        // it — a Chromium that outlived every harness in the process.
+        const events: FakeEvent[] = [];
+        const launched: Array<ReturnType<ReturnType<typeof createFakeChromium>['newBrowser']>> = [];
+        const fake = createFakeChromium(events, {
+            // One browser OBJECT per launch, so the corpse and the replacement are
+            // distinguishable and each close is attributable.
+            launch: () => {
+                const browser = fake.newBrowser(`b${launched.length}`);
+
+                launched.push(browser);
+
+                return browser.browser;
+            }
+        });
+        const pool = createBrowserPool({ loadModule: async () => fake.module });
+        const launch = async () => await fake.module.chromium.launch({ headless: true });
+
+        const first = await pool.acquire('drop-race', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+        let woken = false;
+        const secondOpening = pool.acquire('drop-race', launch, { maxConcurrency: 1, idleTimeoutMs: 0 }).then((lease) => {
+            woken = true;
+
+            return lease;
+        });
+
+        // Parked, not racing: the queue is what the drop has to wake.
+        expect(woken).toBe(false);
+        expect(launched).toHaveLength(1);
+
+        launched[0]!.emitDisconnected();
+
+        const second = await secondOpening;
+
+        expect(woken).toBe(true);
+        expect(launched).toHaveLength(2);
+        expect(second.browser).toBe(launched[1]!.browser);
+        // THE CLAIM: the replacement is in the pool, so the idle close and `closeAll()` can
+        // reach it. The defect left this at 0 while a browser was really running.
+        expect(pool.size()).toBe(1);
+        // And it is not a husk: a context opens on it, which is the first thing the next
+        // capture does. `contextOptions` is the fake's own ledger of every `newContext`.
+        await second.browser.newContext({ viewport: { width: 320, height: 240 } });
+
+        expect(fake.contextOptions[fake.contextOptions.length - 1]).toEqual({ viewport: { width: 320, height: 240 } });
+
+        first.release();
+        second.release();
+
+        // `closeAll()` is the whole of `closeScreenshotBrowsers()`
+        // (playwright.ts:857-859 delegates to this exact method on the process-level pool —
+        // the pool here is local because only `loadModule` is injectable, and the shared
+        // pool's own door on a real Chromium is pinned in ./playwright.smoke.test.ts).
+        await pool.closeAll();
+
+        // Closed through the pool, once, and the key is empty again.
+        expect(launched[1]!.closes()).toBe(1);
+        expect(events.filter((event) => event === 'browser:close:b1')).toEqual(['browser:close:b1']);
+        expect(pool.size()).toBe(0);
+
+        // And the key re-opens rather than handing back the corpse it already closed.
+        const third = await pool.acquire('drop-race', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+
+        expect(launched).toHaveLength(3);
+        expect(third.browser).toBe(launched[2]!.browser);
+        third.release();
+
+        await pool.closeAll();
+        expect(launched[2]!.closes()).toBe(1);
+        expect(pool.size()).toBe(0);
+    });
+
+    it('closes the browser a launch hands back AFTER `closeAll()` has already run (R9)', async () => {
+        // THE OTHER WINDOW ON THE SAME ORPHAN, this one open DURING the launch. `closeEntry`
+        // drops the entry and returns early when `entry.browser` is undefined — which is what
+        // an in-flight launch looks like — so the Chromium that resolved next was parked on a
+        // dead entry: `armIdleClose` bails on `entry.closed`, `closeAll()` walks a map it is no
+        // longer in, and `pool.size()` read 0 while a browser was really running. The fake's
+        // launch stays pending until THIS test resolves it, so the ordering is a fact rather
+        // than a race, and `closes()` is what proves the pool closed it.
+        const events: FakeEvent[] = [];
+        const launched: FakeBrowserHandle[] = [];
+        let settleLaunch: (browser: PlaywrightBrowserLike) => void = () => undefined;
+        const fake = createFakeChromium(events, {
+            launch: () =>
+                new Promise<PlaywrightBrowserLike>((resolve) => {
+                    const browser = fake.newBrowser(`b${launched.length}`);
+
+                    launched.push(browser);
+                    // The TEST answers this promise, at the moment it wants Chromium to answer.
+                    settleLaunch = resolve;
+                })
+        });
+        const pool = createBrowserPool({ loadModule: async () => fake.module });
+        const launch = async () => await fake.module.chromium.launch({ headless: true });
+
+        const acquiring = pool.acquire('close-mid-launch', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+
+        // The launch has been attempted and is still pending: one entry, no browser, nothing
+        // closed. `closeAll()` therefore has nothing to shut down — the shutdown completes.
+        await settled();
+
+        expect(events).toEqual(['launch']);
+        expect(launched).toHaveLength(1);
+        expect(pool.size()).toBe(1);
+
+        await pool.closeAll();
+
+        expect(pool.size()).toBe(0);
+        expect(launched[0]!.closes()).toBe(0);
+
+        // Chromium answers AFTER the pool gave up on the entry — the state that leaked.
+        settleLaunch(launched[0]!.browser);
+
+        const failure = await acquiring.then(
+            (): Error => new Error('the acquire was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        // The caller of a pool that is closing gets a retry remedy, not a lease on a browser
+        // that has already been shut down.
+        expect(failure.message).toBe('screenshot is closing; retry the capture.');
+        // THE CLAIM: the late browser was CLOSED by the pool that no longer holds it, and
+        // `size()` 0 now means no Chromium.
+        expect(launched[0]!.closes()).toBe(1);
+        expect(events.filter((event) => event === 'browser:close:b0')).toEqual(['browser:close:b0']);
+        expect(pool.size()).toBe(0);
+    });
+
+    it('keeps the entry a woken capture re-opens DURING `closeAll()` registered and closable (R9)', async () => {
+        // THE THIRD WINDOW, on the shutdown side. `closeAll()` used to `entries.clear()` after
+        // closing its snapshot — but `dropEntry` wakes the key's queued waiter before the
+        // `browser.close()` awaits complete, and that waiter re-opens the key through a FRESH
+        // entry while the call is still awaiting. Clearing the map evicted that fresh entry
+        // UNCLOSED: `closed` stayed false, so it self-closed only after its own idle timeout
+        // (60 s by default), a Chromium outlived `closeScreenshotBrowsers()`, and the next
+        // capture for the key started a SECOND live browser beside it. The invariant restored
+        // here is not "nothing opens during a close" — a browser a concurrent capture opens
+        // during this close is allowed to live — it is that every registered browser stays
+        // REACHABLE, so the next `closeAll()` (or its idle timer) gets it.
+        const events: FakeEvent[] = [];
+        const launched: FakeBrowserHandle[] = [];
+        const fake = createFakeChromium(events, {
+            launch: () => {
+                const browser = fake.newBrowser(`b${launched.length}`, {
+                    // Closing a real Chromium IS the disconnect, so the wake the queued
+                    // capture sees arrives from inside `close()` — the fake fires it the same
+                    // way instead of hand-firing an event mid-await.
+                    disconnectOnClose: true
+                });
+
+                launched.push(browser);
+
+                return browser.browser;
+            }
+        });
+        const pool = createBrowserPool({ loadModule: async () => fake.module });
+        const launch = async () => await fake.module.chromium.launch({ headless: true });
+
+        const first = await pool.acquire('close-all-race', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+        const secondOpening = pool.acquire('close-all-race', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+
+        // Parked behind the one slot, so the close is what wakes it.
+        expect(launched).toHaveLength(1);
+
+        await pool.closeAll();
+
+        // E1 is closed and gone; the entry its waiter re-opened is STILL REGISTERED — clearing
+        // the whole map is what used to take it away.
+        expect(launched[0]!.closes()).toBe(1);
+        expect(pool.size()).toBe(1);
+
+        const second = await secondOpening;
+
+        // One replacement launch, and it is the entry the pool holds.
+        expect(launched).toHaveLength(2);
+        expect(second.browser).toBe(launched[1]!.browser);
+
+        first.release();
+        second.release();
+
+        // THE NEXT CLOSE GETS IT: `closeAll()` is idempotent per browser, not per map.
+        await pool.closeAll();
+
+        expect(launched[1]!.closes()).toBe(1);
+        expect(events.filter((event) => event === 'browser:close:b1')).toEqual(['browser:close:b1']);
+        expect(pool.size()).toBe(0);
+    });
+
+    it('serves every waiter of a dropped entry from ONE replacement browser (single-flight)', async () => {
+        // THE QUEUE, TIMES TWO. `dropEntry` wakes ALL the waiters of the dead entry, and each
+        // re-enters the acquire loop; the pool's single-flight discipline says they must not
+        // each start a Chromium. The first to run re-creates the key, and the other lands on
+        // that fresh entry's queue (its cap is 1) and is served by the SAME browser when the
+        // slot comes back. One launch for two woken waiters is the claim; a third object in
+        // `launched` is the bug.
+        const events: FakeEvent[] = [];
+        const launched: FakeBrowserHandle[] = [];
+        const fake = createFakeChromium(events, {
+            launch: () => {
+                const browser = fake.newBrowser(`b${launched.length}`);
+
+                launched.push(browser);
+
+                return browser.browser;
+            }
+        });
+        const pool = createBrowserPool({ loadModule: async () => fake.module });
+        const launch = async () => await fake.module.chromium.launch({ headless: true });
+
+        const first = await pool.acquire('multi-waiter', launch, { maxConcurrency: 1, idleTimeoutMs: 0 });
+        let served = 0;
+        const secondOpening = pool.acquire('multi-waiter', launch, { maxConcurrency: 1, idleTimeoutMs: 0 }).then((lease) => {
+            served += 1;
+
+            return lease;
+        });
+        const thirdOpening = pool.acquire('multi-waiter', launch, { maxConcurrency: 1, idleTimeoutMs: 0 }).then((lease) => {
+            served += 1;
+
+            return lease;
+        });
+
+        // Both parked behind the one slot: the queue is what the drop has to wake.
+        expect(served).toBe(0);
+        expect(launched).toHaveLength(1);
+
+        launched[0]!.emitDisconnected();
+
+        const second = await secondOpening;
+
+        expect(served).toBe(1);
+        expect(launched).toHaveLength(2);
+        // The third is queued on the REPLACEMENT entry rather than starting its own Chromium.
+        expect(served).toBe(1);
+
+        second.release();
+
+        const third = await thirdOpening;
+
+        expect(served).toBe(2);
+        // THE CLAIM: exactly ONE replacement launch for two woken waiters, ONE registered
+        // entry, and both of them served by the same browser object.
+        expect(launched).toHaveLength(2);
+        expect(events.filter((event) => event === 'launch')).toEqual(['launch', 'launch']);
+        expect(pool.size()).toBe(1);
+        expect(second.browser).toBe(launched[1]!.browser);
+        expect(third.browser).toBe(launched[1]!.browser);
+
+        first.release();
+        third.release();
+
+        await pool.closeAll();
+
+        expect(launched[1]!.closes()).toBe(1);
+        expect(pool.size()).toBe(0);
+    });
+
+    it('arms the replacement entry idle timer, so a re-opened key cannot outlive the drop', async () => {
+        // THE DROP RACE, IDLE SIDE. The pin above proves `closeAll()` can reach the
+        // replacement; the other door a host actually uses is the idle timer, which only
+        // `armIdleClose` can arm and which bails on `entry.closed` — exactly why an orphan
+        // that was never registered survived forever. With `idleTimeoutMs: 5` on the acquirer
+        // that re-opens the key, the replacement must be gone without anybody calling
+        // `closeAll()`.
+        const events: FakeEvent[] = [];
+        const launched: FakeBrowserHandle[] = [];
+        const fake = createFakeChromium(events, {
+            launch: () => {
+                const browser = fake.newBrowser(`b${launched.length}`);
+
+                launched.push(browser);
+
+                return browser.browser;
+            }
+        });
+        const pool = createBrowserPool({ loadModule: async () => fake.module });
+        const launch = async () => await fake.module.chromium.launch({ headless: true });
+
+        const first = await pool.acquire('idle-replacement', launch, { maxConcurrency: 1, idleTimeoutMs: 5 });
+        const secondOpening = pool.acquire('idle-replacement', launch, { maxConcurrency: 1, idleTimeoutMs: 5 });
+
+        launched[0]!.emitDisconnected();
+
+        const second = await secondOpening;
+
+        expect(launched).toHaveLength(2);
+        expect(pool.size()).toBe(1);
+
+        second.release();
+
+        // Registered, and about to be reaped on its OWN timer: this is the state an orphan
+        // escaped through, because the entry it had opened into was already `closed`.
+        expect(pool.size()).toBe(1);
+
+        // The idle timer is 5 ms and `unref()`ed, so this wait is deterministic and cannot
+        // hold the process.
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+        expect(events.filter((event) => event === 'browser:close:b1')).toEqual(['browser:close:b1']);
+        expect(launched[1]!.closes()).toBe(1);
+        expect(pool.size()).toBe(0);
+
+        first.release();
+
+        await pool.closeAll();
+        expect(pool.size()).toBe(0);
+    });
+});
+
+describe('the settle delay and the call bound (§5)', () => {
+    it('ends the settle delay the moment the caller aborts, with the cancellation sentence', async () => {
+        // §5: "Link `context.signal` and `timeoutMs` to an `AbortController` … The call's
+        // hard bound is `timeoutMs`." The delay step used to be a bare timer: the abort
+        // closed the page and the context, and the call still waited out `delayMs` (up to
+        // the §3 maximum, 10 s) before saying so.
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events);
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine({}, { pool, resolver: noResolver });
+        const controller = new AbortController();
+
+        const started = Date.now();
+        const opening = engine.open(urlRequest({ delayMs: 10_000 }), controller.signal);
+
+        setTimeout(() => controller.abort(), 50);
+
+        const failure = await opening.then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+        const elapsed = Date.now() - started;
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        // The cancellation sentence, not a render error: the abort is the reason, and it is
+        // not reported as a timeout the caller never hit.
+        expect(failure.message).toBe('screenshot was cancelled.');
+        // A MARGIN rather than an exact duration, because wall-clock is the thing under
+        // test: 50 ms of wait against a 10 000 ms delay, so this can only pass if the sleep
+        // itself was interrupted (an un-raced timer would land at ~10 s, far past the bound).
+        expect(elapsed).toBeLessThan(1_000);
+        // And the abort really did the teardown §5 asks for — the context is closed, which
+        // is what makes a pending Playwright operation reject at all.
+        expect(events).toContain('context:close');
+
+        await pool.closeAll();
+    });
+
+    it('ends the settle delay at `timeoutMs` when the watchdog fires first', async () => {
+        // The bound is the SAME wait seen from the other trigger. `timeoutMs: 250` with a
+        // 10 000 ms delay: the watchdog has to win, and the sentence has to be the timeout
+        // one — the caller never cancelled, so this branch stays behind the cancellation
+        // check in `fail()` (playwright.ts:1037-1050).
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events);
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine({}, { pool, resolver: noResolver });
+
+        const started = Date.now();
+        const opening = engine.open(urlRequest({ delayMs: 10_000, timeoutMs: 250 }));
+
+        const failure = await opening.then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+        const elapsed = Date.now() - started;
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        expect(failure.message).toBe('screenshot timed out after 250 ms; raise "timeoutMs" or capture a smaller page.');
+        // The watchdog, not the delay: a bare timer would answer at ~10 s.
+        expect(elapsed).toBeLessThan(2_000);
+        expect(events).toContain('context:close');
+
+        await pool.closeAll();
+    });
+
+    it('reports the cancellation, not a mid-page refusal, when the caller aborts a page that had one blocked subresource', async () => {
+        // THE VERDICT ORDER, third branch down. A blocked subresource is a fact about the PAGE
+        // and the right sentence for a navigation the gate broke — but on a call the CALLER
+        // stopped, the refusal is not the thing that failed it, and answering with the refusal
+        // hands the reader an `allowedHosts` remedy for a capture they cancelled themselves.
+        // That is the same mislabel class this file already pins one step up (a cancelled call
+        // reported as a timeout), so the caller's verdict outranks the gate's.
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events);
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine({}, { pool, resolver: noResolver });
+        const controller = new AbortController();
+
+        const opening = engine.open(urlRequest({ delayMs: 10_000 }), controller.signal);
+
+        // Navigation behind us, settle delay running, so the cancel arrives mid-capture.
+        await settled();
+
+        // ONE refused subresource, recorded by the gate before the cancel.
+        expect((await fake.gate('http://169.254.169.254/latest/meta-data/')).aborts).toBe(1);
+
+        controller.abort();
+
+        const failure = await opening.then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        expect(failure.message).toBe('screenshot was cancelled.');
+        // The gate HAD a reason to offer — `screenshot refused the page: ${PRIVATE_HOST_REASON}.`
+        // — and it lost to the caller's verdict.
+        expect(failure.message).not.toContain('screenshot refused the page');
+        expect(events).toContain('context:close');
+
+        await pool.closeAll();
+    });
+
+    it('refuses a call whose signal was already aborted before it started, and hands back no image', async () => {
+        // THE PRE-ABORTED CALLER. A cancelled signal aborts the controller SYNCHRONOUSLY,
+        // before the `abort` listener is attached, and an `abort` event never re-fires for a
+        // late listener — so the handler that closes the context never ran. With every wait
+        // already settled (`delayMs: 0`) the capture used to sail straight through: navigate,
+        // capture, and hand the caller an image for a call it had already cancelled. The exact
+        // event array is the pin, in both directions: the context this call opened IS closed,
+        // and the dialog listener, the route gate and the navigation never happened, so there
+        // is no attachment to return.
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events);
+        const pool = fakePool(fake);
+        const engine = createPlaywrightEngine({}, { pool, resolver: noResolver });
+        const controller = new AbortController();
+
+        controller.abort();
+
+        const failure = await engine.open(urlRequest({ delayMs: 0 }), controller.signal).then(
+            (): Error => new Error('the capture was expected to fail'),
+            (error: unknown) => error as Error
+        );
+
+        expect(failure).toBeInstanceOf(HarnessError);
+        expect(failure.message).toBe('screenshot was cancelled.');
+        // The capture stops at the FIRST await: the context it had opened is closed by the
+        // failure path, and the page, the dialog listener, the route gate and the navigation
+        // never happen — so there is no image and nothing to attach.
+        expect(events).toEqual(['launch', 'newContext', 'context:close']);
+        // And the slot is back: a call that never started cannot hold the pool's concurrency,
+        // and the pool closes cleanly.
+        await pool.closeAll();
+        expect(pool.size()).toBe(0);
     });
 });
 

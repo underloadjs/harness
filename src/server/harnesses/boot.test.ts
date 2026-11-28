@@ -847,18 +847,24 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         expect(chatTools).not.toContain(WEB_FETCH_TOOL_NAME);
         expect(chatTools).not.toContain(SCREENSHOT_TOOL_NAME);
 
-        // The seven real cards keep the shared set AND both rows they declare.
+        // The seven real cards keep the shared set AND all three rows they declare. Since
+        // 2026-11-29 the shipped live cards STATE the browser row on their own factory
+        // (./presets.ts `LIVE_CARD_TOOLBOX`), because boot preserves a shipped `create`
+        // closure verbatim and only a factory's own toolbox decides what its harness
+        // registers — so the compiled posture carries `browser: true` even under a floor that
+        // states nothing, and the declaration (the list below) agrees with the factory.
         expect(general.tools).toEqual([...SHARED_TOOL_NAMES]);
-        expect(general.environmentTools).toEqual([WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME]);
-        // `browser: false` rides the materialized posture even for a shared-toolbox card:
-        // the row is absent from `environmentTools` for exactly the same reason, so the
-        // declaration and the factory still agree.
+        expect(general.environmentTools).toEqual([
+            WEB_SEARCH_TOOL_NAME,
+            WEB_FETCH_TOOL_NAME,
+            SCREENSHOT_TOOL_NAME
+        ]);
         expect(general.creation).toEqual({
             factory: 'profiled',
-            toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: false }
+            toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: true }
         });
         expect(Object.keys(general.create(SETTINGS, progress).tools)).toContain('read');
-        expect(Object.keys(general.create(SETTINGS, progress).tools)).not.toContain(
+        expect(Object.keys(general.create(SETTINGS, progress).tools)).toContain(
             SCREENSHOT_TOOL_NAME
         );
     });
