@@ -315,7 +315,22 @@ const unprojectedRuntimeEntries: Record<string, string> = {
     // `src/engine/core/tool-discovery.test.ts`, the model-facing metadata in
     // `src/engine/tools/browser/screenshot.test.ts`, and the server row in
     // `src/server/harnesses/browser.test.ts`.
-    screenshot: 'entry exports only `metadata`; no SCREENSHOT_METADATA projection in core/metadata.ts'
+    screenshot: 'entry exports only `metadata`; no SCREENSHOT_METADATA projection in core/metadata.ts',
+    // THE 2026-11-29 ADDITIONS (orders 256/257/258, activation `browser`) — the live-instance
+    // family. Same shape as `screenshot` immediately above: each
+    // `src/engine/tools/runtime/{browser,userClick,userType}.tool.ts` entry exports
+    // `metadata` and `registration` only, with no `*_METADATA` alias in the entry and no
+    // projection in `core/metadata.ts`, so legs 1+2 collapse and leg 3 does not exist. The
+    // CONFIGURED copy each registered row really carries lives in
+    // `src/engine/tools/browser/index.ts` (`BROWSER_METADATA`, `USER_CLICK_METADATA`,
+    // `USER_TYPE_METADATA`), which is the factory's surface rather than this ledger's
+    // projection kind — exactly how `screenshot`'s `SCREENSHOT_METADATA` works. Contracts are
+    // pinned where the other unprojected rows' are: the registration rows in
+    // `src/engine/core/tool-discovery.test.ts`, and the model-facing metadata in
+    // `src/engine/tools/browser/screenshot.test.ts` (the family's sibling surface).
+    browser: 'entry exports only `metadata`; no BROWSER_METADATA projection in core/metadata.ts',
+    userClick: 'entry exports only `metadata`; no USER_CLICK_METADATA projection in core/metadata.ts',
+    userType: 'entry exports only `metadata`; no USER_TYPE_METADATA projection in core/metadata.ts'
 };
 
 type PresetEntry = {

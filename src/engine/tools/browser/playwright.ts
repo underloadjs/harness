@@ -32,6 +32,9 @@
 //
 // Cross-references:
 //   - ./index.ts                — the factory: validation, the fitter call, the attachments
+//   - ./instances.ts            — the per-harness instance registry that calls
+//                                 `createPlaywrightInstanceLauncher` (2026-11-29 task) and
+//                                 exports the process-wide `closeBrowserInstances` door
 //   - ./fit.ts                  — §7 ladder + tile planner (no browser knowledge at all);
 //                                  playwright.ts borrows ONE constant from it,
 //                                  `FIT_FAILURE_MESSAGE`, for the geometry refusal
@@ -41,6 +44,11 @@
 
 import { HarnessError } from '../../util';
 import type {
+    BrowserInstanceCaptureOptions,
+    BrowserInstanceHandle,
+    BrowserInstanceLaunchOptions,
+    BrowserInstanceLauncher,
+    BrowserInstanceSettleOptions,
     BrowserToolConfiguration,
     ScreenshotCaptureSpec,
     ScreenshotCapturedImage,
@@ -49,7 +57,10 @@ import type {
 // Value imports, not `import type`: this factory is NOT a captured preset source (the
 // `dependencies: []` rule that binds `runtime/*.tool.ts` entries does not apply to it),
 // which is exactly why `../webfetch/index.ts:93-104` value-imports the same module.
-import { isPrivateHost, resolvePublicHost } from '../webfetch/request';
+// `fetchableUrl` joined with the 2026-11-29 instance task: `gatePageUrl` below is the
+// shared top-level URL posture (shape first, then the §6 verdicts), and the shape rule
+// is `../webfetch/request.ts`'s, not ours to re-state.
+import { fetchableUrl, isPrivateHost, resolvePublicHost } from '../webfetch/request';
 import type { DnsLookup } from '../webfetch/request';
 // The SAME sentence the ladder throws when no rung fits. A band whose captured geometry
 // is wrong is the same user-visible fact — this page cannot be made into images the
@@ -134,6 +145,27 @@ export type PlaywrightPageLike = {
     waitForSelector?(selector: string, options?: Record<string, unknown>): Promise<unknown>;
     on(event: string, handler: (...args: any[]) => void): void;
     close(options?: Record<string, unknown>): Promise<void> | void;
+    // ------------------------------------------------------------------
+    // OPTIONAL, and optional ONLY because a hand-written fake (the route-gate suite
+    // writes one at `route-gate.test.ts:478`) implements just the capture surface. The
+    // three below are what a LIVE instance needs (the 2026-11-29 browser-instance task):
+    // a locator for user interaction, and the two facts the tools report back. Each
+    // call site checks for the member and fails with a sentence naming the missing API
+    // rather than a `TypeError`.
+    // ------------------------------------------------------------------
+    locator?(selector: string): PlaywrightLocatorLike;
+    url?(): string;
+    title?(): Promise<string> | string;
+};
+
+// The interaction surface of one `page.locator()`. All three are optional for the same
+// reason as above: `pressSequentially` is the modern spelling (Playwright 1.38+) and a
+// build without it falls back to `type`, so the launcher takes whichever exists.
+export type PlaywrightLocatorLike = {
+    click(options?: Record<string, unknown>): Promise<void> | void;
+    press(key: string, options?: Record<string, unknown>): Promise<void> | void;
+    pressSequentially?(text: string, options?: Record<string, unknown>): Promise<void> | void;
+    type?(text: string, options?: Record<string, unknown>): Promise<void> | void;
 };
 
 export type PlaywrightContextLike = {
@@ -498,6 +530,78 @@ export const isHostAllowed = (hostname: string, allowedHosts?: readonly string[]
     }
 
     return false;
+};
+
+// ---------------------------------------------------------------------------
+// The top-level URL posture — one rule, two doors (2026-11-29 browser-instance task)
+// ---------------------------------------------------------------------------
+
+export type PageUrlGateOptions = {
+    // WHO is asking. The rule is shared with the capture path and the sentence has to
+    // name the door the caller actually used (`screenshot` for a render, `browser` for an
+    // instance start/navigate), because a model corrects itself only when the sentence
+    // tells it which tool to fix.
+    label: string;
+    allowPrivateHosts?: boolean;
+    allowedHosts?: readonly string[];
+    // The resolver FACTORY, not a resolved lookup: ./index builds one per harness and
+    // hands the same one to the engine and to the instance launcher, so a host is
+    // resolved once and cannot be answered differently by two doors.
+    resolve: () => Promise<DnsLookup | undefined>;
+};
+
+// The §6 posture applied to the TOP-LEVEL url, before a browser is paid for, and before
+// a navigation is asked to do the refusing. The route gate will refuse the same request
+// again on the way in; the point of running it here is the ANSWER — Chromium reports a
+// blocked navigation as `net::ERR_FAILED`, which names neither the rule nor the
+// `allowedHosts` escape hatch (spec §10 criteria 5 and 6 are about the answer).
+//
+// THE SAME ORDER as the capture path, deliberately: `isHostAllowed` FIRST (an explicitly
+// allowed host is allowed whether or not it is private), then the address-FORM check,
+// then the resolved-address check. `safeFetchUrl` composes the last two but knows
+// nothing about `allowedHosts`, so calling it here would refuse a host §6 says the
+// operator may allow.
+//
+// Returns the NORMALIZED url (`fetchableUrl`'s shape: absolute http(s), no userinfo, at
+// most 2,048 characters) so what the caller navigates to is byte-for-byte what the gate
+// judged.
+export const gatePageUrl = async (
+    url: unknown,
+    options: PageUrlGateOptions
+): Promise<string> => {
+    const { label, allowPrivateHosts, allowedHosts } = options;
+
+    const normalized = fetchableUrl(url);
+
+    if (normalized === undefined) {
+        throw new HarnessError(`${label} "url" must be an absolute http(s) URL without credentials.`);
+    }
+
+    let hostname = '';
+
+    try {
+        hostname = new URL(normalized as string).hostname;
+    } catch {
+        throw new HarnessError(`${label} "url" must be an absolute http(s) URL without credentials.`);
+    }
+
+    if (allowPrivateHosts !== true && !isHostAllowed(hostname, allowedHosts)) {
+        if (isPrivateHost(hostname)) {
+            throw new HarnessError(
+                `${label} refuses a private or loopback URL; allow the host with the harness \`browser.allowedHosts\` option.`
+            );
+        }
+
+        const verdict = await resolvePublicHost(hostname, await options.resolve());
+
+        if (verdict.blocked) {
+            throw new HarnessError(
+                `${label} refuses a URL whose address resolves to a private network; allow the host with the harness \`browser.allowedHosts\` option.`
+            );
+        }
+    }
+
+    return normalized as string;
 };
 
 // ---------------------------------------------------------------------------
@@ -1024,30 +1128,40 @@ export const injectBaseHref = (html: string, baseUrl: string): string => {
 };
 
 // ---------------------------------------------------------------------------
-// The engine
+// The capture-from-page path — ONE implementation, TWO callers
 // ---------------------------------------------------------------------------
-
-// One open page, bound to the fitter's capture callback. `measure` is only called for
-// a `fullPage` request (a viewport capture needs no page geometry), and `close` is
-// the ONLY way the context, the page, and the concurrency slot are released — so the
-// caller MUST reach it in a `finally`.
-export type ScreenshotSession = {
-    measure(): Promise<{ width: number; height: number }>;
-    capture(spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage>;
-    close(): Promise<void>;
-};
-
-export type ScreenshotEngine = {
-    open: (request: ScreenshotResolvedRequest, signal?: AbortSignal) => Promise<ScreenshotSession>;
-};
-
-export type PlaywrightEngineOptions = {
-    // Default: the process-level shared pool.
-    pool?: BrowserPool;
-    // Default: `createAddressResolver(configuration.dns)`. ./index passes its own so
-    // the top-level URL check and the subresource gate ask ONE resolver.
-    resolver?: () => Promise<DnsLookup | undefined>;
-};
+//
+// WHY THIS IS FACTORED OUT (2026-11-29 browser-instance task, R4). A live `browser`
+// instance captures the page it ALREADY has: no pool, no navigation, no fresh context.
+// Everything AFTER the navigation — the §5 waits, the geometry read, the three capture
+// geometries, the band-geometry verification, and the resized-viewport fallback — is
+// identical for that page and for a one-shot render, and the live capture must be
+// pixel-honest about the same things. Duplicating it would mean two ladders to keep
+// honest (and a fix to the clip caveat in one of them). So:
+//
+//   - the one-shot engine (./playwright.ts `createPlaywrightEngine.open`) binds these
+//     to its pool page;
+//   - the live instance handle (./playwright.ts `createPlaywrightInstanceLauncher`)
+//     binds these to the page its instance owns;
+//   - neither owns the §7 ladder itself: that stays in ./fit.ts, driven by the caller.
+//
+// WHAT THE CALLER SUPPLIES, and why each part is a callback rather than a value:
+//   - `aborted` — the pool path merges a per-call watchdog with the caller's signal, and
+//     a live instance has only the caller's signal. The band fallback asks this BEFORE
+//     retrying (a cancelled call must not spend a second capture), so it has to be a
+//     live verdict, not a snapshot.
+//   - `signal`  — the signal an in-flight WAIT (the settle delay) races. Absent means
+//     nothing can interrupt the wait, which is the pool path's `delayMs: 0` case and a
+//     live capture with no caller signal.
+//   - `fail`    — the one-sentence failure factory. A one-shot render and a live
+//     instance report different things ("screenshot could not render the page" vs
+//     "screenshot could not capture browser-1"), so the caller owns the wording; the
+//     shared code only ever calls it with the detail that made the step fail.
+//
+// Cross-references:
+//   - ./fit.ts            — `fitScreenshot` drives these two functions rung by rung
+//   - ./index.ts          — the attachment pipeline both paths end in
+//   - ./instances.ts      — the live registry that calls the handle's `capture`
 
 // The waits of §5 step 6, as one page function: fonts settled, and every image the
 // document holds decoded. Without it a capture races font loading and produces an
@@ -1084,6 +1198,323 @@ const GEOMETRY_SCRIPT = `
     return { width, height };
 })()
 `;
+
+export type PageCaptureBindings = {
+    // The page the capture runs on. Bound once the caller has one: the shared code
+    // never navigates, so a caller that binds a dead page gets the mapped failure.
+    page: PlaywrightPageLike;
+    // The CONTEXT's viewport and DPR. The `css` scale rung and the band-geometry
+    // expectation both depend on the DPR the context actually renders at.
+    viewport: { width: number; height: number; deviceScaleFactor: number };
+    // The ceiling of every wait and of the settle delay, as Playwright's own `timeout`
+    // option and as the bound of the abortable timer.
+    timeoutMs: number;
+    // The UNTILED rung's geometry: the whole document when true, the viewport when
+    // false. A band rung ignores it (its `clip` decides).
+    fullPage: boolean;
+    aborted: () => boolean;
+    signal?: AbortSignal;
+    fail: (detail?: string) => HarnessError;
+};
+
+export type PageCapturer = {
+    measure(): Promise<{ width: number; height: number }>;
+    capture(spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage>;
+};
+
+// The §5 step-6 waits, on any page: an optional selector to appear, the settlement
+// script, and the abortable settle delay. `delayMs` of 0 (or absent) skips the timer
+// entirely, which is what a live capture with no `delayMs` argument costs.
+export const settlePage = async (
+    bindings: PageCaptureBindings,
+    waits: { waitForSelector?: string; delayMs?: number }
+): Promise<void> => {
+    const { page, timeoutMs, fail } = bindings;
+
+    if (waits.waitForSelector !== undefined) {
+        if (page.waitForSelector === undefined) {
+            throw new HarnessError(
+                'screenshot "waitForSelector" needs a browser build with `page.waitForSelector`.'
+            );
+        }
+
+        // `attached`, not the library default `visible`: a hidden element the
+        // caller is waiting to appear in the DOM is still a render point, and
+        // refusing an opacity-0 skeleton would be a surprising failure for an
+        // argument whose only job is "wait until the app has painted".
+        await page.waitForSelector(waits.waitForSelector, {
+            state: 'attached',
+            timeout: timeoutMs
+        });
+    }
+
+    await page.evaluate(SETTLEMENT_SCRIPT);
+
+    const delayMs = waits.delayMs ?? 0;
+
+    if (delayMs <= 0) return;
+
+    // THE §5 BOUND, applied to the settle margin ("Link `context.signal` and
+    // `timeoutMs` to an `AbortController` … the call's hard bound is `timeoutMs`"): the
+    // delay is a WAIT, not work, so it must not outlive an abort that already ended this
+    // call. A bare timer here kept the call (and its concurrency slot) alive for up to
+    // 10 s after the caller cancelled or the watchdog fired — the page and the context
+    // were closed, and the sentence still arrived late, or not at all. Racing the same
+    // signal means: abort, clear, surface.
+    const signal = bindings.signal;
+
+    await new Promise<void>((resolve, reject) => {
+        const interrupt = (): void => {
+            // A plain Error on purpose: the caller's `catch` maps anything that is not a
+            // `HarnessError` through its own `fail()`, which is what turns an abort into
+            // the cancellation/timeout sentence rather than a render error.
+            reject(new Error('the capture was interrupted during the settle delay'));
+        };
+
+        // An abort that landed before the timer existed.
+        if (signal !== undefined && signal.aborted) {
+            interrupt();
+
+            return;
+        }
+
+        let timer: ReturnType<typeof setTimeout>;
+
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            interrupt();
+        };
+
+        timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, delayMs);
+
+        // The delay must not hold the process open on its own either. The assumption
+        // behind `unref`: while a browser is connected, Playwright's own driver
+        // connection (its socket/pipe to the browser process) keeps the event loop
+        // referenced, so an un-refed wait timer cannot let the process exit mid-capture —
+        // the idle-close timer in the pool relies on the same fact (see `unrefTimer`).
+        unrefTimer(timer);
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+};
+
+// One page, bound to the fitter's rung callback: the document geometry and the three
+// capture geometries. `measure` is asked only for a `fullPage` request (a viewport
+// capture IS the viewport by definition, and skipping the evaluation also skips a
+// round-trip into a page that could stall it).
+export const createPageCapturer = (bindings: PageCaptureBindings): PageCapturer => {
+    const { page, viewport, timeoutMs, fullPage, aborted, fail } = bindings;
+
+    // The viewport to PUT BACK when the band fallback is done resizing: width and height
+    // ONLY. `setViewportSize` is documented as a width/height call — the device scale factor
+    // is a CONTEXT option, set when the context was created — so a three-field restore would
+    // hand the page an argument it never had. The engine's own session posture is the same
+    // two fields, which is what `playwright.smoke.test.ts:659` and `route-gate.test.ts:940`
+    // pin.
+    const restore = { width: viewport.width, height: viewport.height };
+
+    // Measured once per capture pass: the fitter re-encodes the SAME page
+    // many times, and a page cannot change height between rungs of one call.
+    let measured: { width: number; height: number } | undefined;
+
+    const measure = async (): Promise<{ width: number; height: number }> => {
+        if (measured !== undefined) return measured;
+
+        const geometry = (await page.evaluate(GEOMETRY_SCRIPT)) as
+            | { width?: number; height?: number }
+            | undefined;
+
+        const width = Number.isFinite(geometry?.width)
+            ? Math.max(1, Math.ceil(geometry?.width as number))
+            : viewport.width;
+        const height = Number.isFinite(geometry?.height)
+            ? Math.max(1, Math.ceil(geometry?.height as number))
+            : viewport.height;
+
+        measured = { width, height };
+
+        return measured;
+    };
+
+    // The three geometries one `page.screenshot` call can mean, named instead of
+    // inferred from "is a clip present". The two BANDED shapes are the whole
+    // subject of §5's clip caveat, and a boolean parameter is what made them
+    // confusable: the old fallback asked for `fullPage`, which returns the whole
+    // document whatever the viewport is.
+    type CaptureGeometry = 'band' | 'viewport' | 'page';
+
+    const screenshotOptions = (
+        spec: ScreenshotCaptureSpec,
+        geometry: CaptureGeometry
+    ): Record<string, unknown> => {
+        const base: Record<string, unknown> = {
+            type: spec.type,
+            scale: spec.scale,
+            // §5 step 7. A looping animation makes the image non-deterministic
+            // (and a CSS animation mid-flight is a frame nobody chose), and a
+            // blinking caret is a pixel the page does not own.
+            animations: 'disabled',
+            caret: 'hide',
+            timeout: timeoutMs
+        };
+
+        if (spec.type === 'jpeg' && spec.quality !== undefined) base.quality = spec.quality;
+
+        if (geometry === 'band') {
+            // THE PRIMARY BAND METHOD — and the method this build was measured on,
+            // which is how §5 wants the chosen method reported:
+            //
+            //   page.screenshot({ fullPage: true, clip: band, animations:
+            //   'disabled', caret: 'hide', scale })
+            //
+            // With `fullPage`, `clip` is DOCUMENT-RELATIVE and bounds the capture.
+            // Measured on Playwright 1.65.1 / chromium_headless_shell-1255 against a
+            // 20 000 px page at a 1280×720 viewport: `y: 0` and `y: 10 000` each
+            // returned 1280×10 000, and decoding the PNG rows proved each image
+            // holds its own band's content (probe: Temp/opencode/clip-probe.ts; the
+            // pinned ledger is in ./playwright.smoke.test.ts).
+            //
+            // The shape it replaces — `clip` WITHOUT `fullPage` — is wrong on this
+            // build in two different ways, which is why the geometry check in
+            // `capture` below is not optional: band 1 (0..10 000) is silently
+            // CLAMPED to the viewport and comes back 1280×720 with no error at all,
+            // and band 2 (starting below the viewport) is REFUSED with
+            // `Clipped area is either empty or outside the resulting image`.
+            base.clip = spec.clip;
+            base.fullPage = true;
+        } else if (geometry === 'page' && fullPage) {
+            // An UNTILED rung: the whole document when the caller asked for a
+            // `fullPage` capture, the viewport otherwise. Unchanged behaviour, and
+            // the geometry the single-image ladder of §7 runs against.
+            base.fullPage = true;
+        }
+        // `geometry === 'viewport'` adds NO geometry on purpose — see the fallback
+        // in `capture`: the resized, scrolled viewport IS the band, and a stray
+        // `fullPage` would return the whole document instead of it.
+
+        return base;
+    };
+
+    const capture = async (spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage> => {
+        const mime = spec.type === 'png' ? 'image/png' : 'image/jpeg';
+        const clip = spec.clip;
+
+        // An untiled rung has no band to verify: the request decides between the
+        // viewport and the whole document, and the byte ladder is the promise.
+        if (clip === undefined) {
+            try {
+                const data = await page.screenshot(screenshotOptions(spec, 'page'));
+
+                return { data: asBytes(data, spec.type), mime };
+            } catch (error) {
+                throw fail(error instanceof Error ? error.message : String(error));
+            }
+        }
+
+        // The pixels THIS rung promised (band size × the rung's effective scale).
+        const expected = bandPixelSize(clip, spec.scale, viewport.deviceScaleFactor);
+
+        // Why the primary's outcome is MEASURED rather than trusted: an accepted
+        // `clip` can come back with another image's geometry. `bandGeometryMatches`
+        // reads the PNG IHDR / JPEG SOF, so a viewport-clamped scrap, a
+        // whole-document duplicate, or a Chromium that clamped the band to the end
+        // of the document all fall through instead of reaching the transcript.
+        let primaryDetail: string | undefined;
+
+        try {
+            const data = await page.screenshot(screenshotOptions(spec, 'band'));
+            const image: ScreenshotCapturedImage = { data: asBytes(data, spec.type), mime };
+
+            if (bandGeometryMatches(image, expected)) return image;
+
+            const actual = readImageDimensions(image.data);
+
+            primaryDetail = `the clipped capture answered ${
+                actual === undefined ? 'unreadable geometry' : `${actual.width}x${actual.height}`
+            } for a ${expected.width}x${expected.height} band`;
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+
+            // An abort ends the call; the context is closing, so retrying through
+            // the fallback would only trade one error sentence for another.
+            if (aborted()) throw fail(detail);
+
+            primaryDetail = detail;
+        }
+
+        // THE FALLBACK BAND METHOD, for a build that refuses or mis-renders a
+        // document-relative clip: resize the viewport to the band, scroll to its
+        // `y`, capture the viewport with NEITHER `clip` NOR `fullPage`. The viewport
+        // is restored in `finally` because the same page stays open for every later
+        // rung of the ladder, and a resized viewport would change the layout they
+        // (and a re-measurement) see. ./playwright.smoke.test.ts forces this path on
+        // a real Chromium to pin that it yields the band, not the page.
+        try {
+            await page.setViewportSize({ width: clip.width, height: clip.height });
+            await page.evaluate(
+                (y: number) => {
+                    window.scrollTo(0, y);
+                },
+                clip.y
+            );
+
+            const data = await page.screenshot(screenshotOptions(spec, 'viewport'));
+            const image: ScreenshotCapturedImage = { data: asBytes(data, spec.type), mime };
+
+            // THE BAND OR NOTHING: a fallback that cannot produce the promised
+            // geometry is a fit failure, reported with the fitter's own remedy
+            // sentence. Returning it anyway is how band 1 became a 720 px scrap and
+            // band 2 a full-page duplicate — overlapping images, silently mislabelled.
+            if (!bandGeometryMatches(image, expected)) throw new HarnessError(FIT_FAILURE_MESSAGE);
+
+            return image;
+        } catch (error) {
+            // The fit failure above is already the right sentence; pass it through
+            // rather than re-wrapping it in the generic one.
+            if (error instanceof HarnessError) throw error;
+
+            const detail = error instanceof Error ? error.message : String(error);
+
+            if (aborted()) throw fail(detail);
+
+            // The FIRST method's failure is the informative one: it says whether the
+            // clip was refused outright or merely produced the wrong picture.
+            throw fail(primaryDetail ?? detail);
+        } finally {
+            await Promise.resolve(page.setViewportSize(restore)).catch(() => undefined);
+        }
+    };
+
+    return { measure, capture };
+};
+
+// ---------------------------------------------------------------------------
+// The engine
+// ---------------------------------------------------------------------------
+
+// One open page, bound to the fitter's capture callback. `measure` is only called for
+// a `fullPage` request (a viewport capture needs no page geometry), and `close` is
+// the ONLY way the context, the page, and the concurrency slot are released — so the
+// caller MUST reach it in a `finally`.
+export type ScreenshotSession = {
+    measure(): Promise<{ width: number; height: number }>;
+    capture(spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage>;
+    close(): Promise<void>;
+};
+
+export type ScreenshotEngine = {
+    open: (request: ScreenshotResolvedRequest, signal?: AbortSignal) => Promise<ScreenshotSession>;
+};
+
+export type PlaywrightEngineOptions = {
+    // Default: the process-level shared pool.
+    pool?: BrowserPool;
+    // Default: `createAddressResolver(configuration.dns)`. ./index passes its own so
+    // the top-level URL check and the subresource gate ask ONE resolver.
+    resolver?: () => Promise<DnsLookup | undefined>;
+};
 
 export const createPlaywrightEngine = (
     configuration: BrowserToolConfiguration,
@@ -1288,250 +1719,41 @@ export const createPlaywrightEngine = (
                     await page.goto(request.source.url, waitOptions);
                 }
 
-                if (request.waitForSelector !== undefined) {
-                    if (page.waitForSelector === undefined) {
-                        throw new HarnessError(
-                            'screenshot "waitForSelector" needs a browser build with `page.waitForSelector`.'
-                        );
-                    }
-
-                    // `attached`, not the library default `visible`: a hidden element the
-                    // caller is waiting to appear in the DOM is still a render point, and
-                    // refusing an opacity-0 skeleton would be a surprising failure for an
-                    // argument whose only job is "wait until the app has painted".
-                    await page.waitForSelector(request.waitForSelector, {
-                        state: 'attached',
-                        timeout: request.timeoutMs
-                    });
-                }
-
-                await page.evaluate(SETTLEMENT_SCRIPT);
-
-                if (request.delayMs > 0) {
-                    // THE §5 BOUND, applied to the settle margin ("Link `context.signal` and
-                    // `timeoutMs` to an `AbortController` … the call's hard bound is
-                    // `timeoutMs`"): the delay is a WAIT, not work, so it must not outlive an
-                    // abort that already ended this call. A bare timer here kept the call (and
-                    // its concurrency slot) alive for up to 10 s after the caller cancelled or
-                    // the watchdog fired — the page and the context were closed, and the
-                    // sentence still arrived late, or not at all. Racing the same controller
-                    // means: abort, clear, surface.
-                    await new Promise<void>((resolve, reject) => {
-                        const interrupt = (): void => {
-                            // A plain Error on purpose: the capture `catch` below maps
-                            // anything that is not a `HarnessError` through `fail()`, which
-                            // is what turns an abort into the cancellation/timeout sentence
-                            // rather than a render error.
-                            reject(new Error('the capture was interrupted during the settle delay'));
-                        };
-
-                        // An abort that landed between the waits: no timer to clear yet.
-                        if (controller.signal.aborted) {
-                            interrupt();
-
-                            return;
-                        }
-
-                        let timer: ReturnType<typeof setTimeout>;
-
-                        const onAbort = (): void => {
-                            clearTimeout(timer);
-                            interrupt();
-                        };
-
-                        timer = setTimeout(() => {
-                            controller.signal.removeEventListener('abort', onAbort);
-                            resolve();
-                        }, request.delayMs);
-
-                        // The delay must not hold the process open on its own either. The
-                        // assumption behind `unref`: while a browser is connected, Playwright's
-                        // own driver connection (its socket/pipe to the browser process) keeps
-                        // the event loop referenced, so an un-refed wait timer cannot let the
-                        // process exit mid-capture — the idle-close timer above relies on the
-                        // same fact (see `unrefTimer`).
-                        unrefTimer(timer);
-                        controller.signal.addEventListener('abort', onAbort, { once: true });
-                    });
-                }
-
-                const viewport = { width: request.viewport.width, height: request.viewport.height };
-
-                // Measured once per capture pass: the fitter re-encodes the SAME page
-                // many times, and a page cannot change height between rungs of one call.
-                let measured: { width: number; height: number } | undefined;
-
-                const measure = async (): Promise<{ width: number; height: number }> => {
-                    if (measured !== undefined) return measured;
-
-                    const geometry = (await page?.evaluate(GEOMETRY_SCRIPT)) as
-                        | { width?: number; height?: number }
-                        | undefined;
-
-                    const width = Number.isFinite(geometry?.width)
-                        ? Math.max(1, Math.ceil(geometry?.width as number))
-                        : viewport.width;
-                    const height = Number.isFinite(geometry?.height)
-                        ? Math.max(1, Math.ceil(geometry?.height as number))
-                        : viewport.height;
-
-                    measured = { width, height };
-
-                    return measured;
+                // §5 step 6 (the waits) and §5 step 7 (the geometry) run on THIS page
+                // through the SHARED capture path above — the same `settlePage` and
+                // `createPageCapturer` a live `browser` instance binds to its own page
+                // (`createPlaywrightInstanceLauncher`). That is the whole point of the
+                // factoring: a settle, a document-relative clip, or the resized-viewport
+                // fallback cannot drift between the one-shot posture and the live one, so
+                // a fix to the clip caveat lands in both at once.
+                //
+                // `aborted` merges BOTH verdicts the pool owns — the caller's signal and
+                // the per-call watchdog — because the band fallback asks it before
+                // spending a second capture, and a cancelled call must not spend one.
+                // `signal: controller.signal` is the signal the settle delay races: the
+                // controller already carries the caller's abort (linked above) and the
+                // watchdog, so one listener covers both.
+                const captureBindings: PageCaptureBindings = {
+                    page,
+                    viewport: request.viewport,
+                    timeoutMs: request.timeoutMs,
+                    fullPage: request.fullPage,
+                    aborted: () => controller.signal.aborted || signal?.aborted === true,
+                    signal: controller.signal,
+                    fail
                 };
 
-                // The three geometries one `page.screenshot` call can mean, named instead of
-                // inferred from "is a clip present". The two BANDED shapes are the whole
-                // subject of §5's clip caveat, and a boolean parameter is what made them
-                // confusable: the old fallback asked for `fullPage`, which returns the whole
-                // document whatever the viewport is.
-                type CaptureGeometry = 'band' | 'viewport' | 'page';
+                await settlePage(captureBindings, {
+                    ...(request.waitForSelector === undefined
+                        ? {}
+                        : { waitForSelector: request.waitForSelector }),
+                    delayMs: request.delayMs
+                });
 
-                const screenshotOptions = (
-                    spec: ScreenshotCaptureSpec,
-                    geometry: CaptureGeometry
-                ): Record<string, unknown> => {
-                    const base: Record<string, unknown> = {
-                        type: spec.type,
-                        scale: spec.scale,
-                        // §5 step 7. A looping animation makes the image non-deterministic
-                        // (and a CSS animation mid-flight is a frame nobody chose), and a
-                        // blinking caret is a pixel the page does not own.
-                        animations: 'disabled',
-                        caret: 'hide',
-                        timeout: request.timeoutMs
-                    };
-
-                    if (spec.type === 'jpeg' && spec.quality !== undefined) base.quality = spec.quality;
-
-                    if (geometry === 'band') {
-                        // THE PRIMARY BAND METHOD — and the method this build was measured on,
-                        // which is how §5 wants the chosen method reported:
-                        //
-                        //   page.screenshot({ fullPage: true, clip: band, animations:
-                        //   'disabled', caret: 'hide', scale })
-                        //
-                        // With `fullPage`, `clip` is DOCUMENT-RELATIVE and bounds the capture.
-                        // Measured on Playwright 1.65.1 / chromium_headless_shell-1255 against a
-                        // 20 000 px page at a 1280×720 viewport: `y: 0` and `y: 10 000` each
-                        // returned 1280×10 000, and decoding the PNG rows proved each image
-                        // holds its own band's content (probe: Temp/opencode/clip-probe.ts; the
-                        // pinned ledger is in ./playwright.smoke.test.ts).
-                        //
-                        // The shape it replaces — `clip` WITHOUT `fullPage` — is wrong on this
-                        // build in two different ways, which is why the geometry check in
-                        // `capture` below is not optional: band 1 (0..10 000) is silently
-                        // CLAMPED to the viewport and comes back 1280×720 with no error at all,
-                        // and band 2 (starting below the viewport) is REFUSED with
-                        // `Clipped area is either empty or outside the resulting image`.
-                        base.clip = spec.clip;
-                        base.fullPage = true;
-                    } else if (geometry === 'page' && request.fullPage) {
-                        // An UNTILED rung: the whole document when the caller asked for a
-                        // `fullPage` capture, the viewport otherwise. Unchanged behaviour, and
-                        // the geometry the single-image ladder of §7 runs against.
-                        base.fullPage = true;
-                    }
-                    // `geometry === 'viewport'` adds NO geometry on purpose — see the fallback
-                    // in `capture`: the resized, scrolled viewport IS the band, and a stray
-                    // `fullPage` would return the whole document instead of it.
-
-                    return base;
-                };
-
-                const capture = async (spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage> => {
-                    const mime = spec.type === 'png' ? 'image/png' : 'image/jpeg';
-                    const activePage = page;
-
-                    if (activePage === undefined) throw fail('no page');
-
-                    const clip = spec.clip;
-
-                    // An untiled rung has no band to verify: the request decides between the
-                    // viewport and the whole document, and the byte ladder is the promise.
-                    if (clip === undefined) {
-                        try {
-                            const data = await activePage.screenshot(screenshotOptions(spec, 'page'));
-
-                            return { data: asBytes(data, spec.type), mime };
-                        } catch (error) {
-                            throw fail(error instanceof Error ? error.message : String(error));
-                        }
-                    }
-
-                    // The pixels THIS rung promised (band size × the rung's effective scale).
-                    const expected = bandPixelSize(clip, spec.scale, request.viewport.deviceScaleFactor);
-
-                    // Why the primary's outcome is MEASURED rather than trusted: an accepted
-                    // `clip` can come back with another image's geometry. `bandGeometryMatches`
-                    // reads the PNG IHDR / JPEG SOF, so a viewport-clamped scrap, a
-                    // whole-document duplicate, or a Chromium that clamped the band to the end
-                    // of the document all fall through instead of reaching the transcript.
-                    let primaryDetail: string | undefined;
-
-                    try {
-                        const data = await activePage.screenshot(screenshotOptions(spec, 'band'));
-                        const image: ScreenshotCapturedImage = { data: asBytes(data, spec.type), mime };
-
-                        if (bandGeometryMatches(image, expected)) return image;
-
-                        const actual = readImageDimensions(image.data);
-
-                        primaryDetail = `the clipped capture answered ${
-                            actual === undefined ? 'unreadable geometry' : `${actual.width}x${actual.height}`
-                        } for a ${expected.width}x${expected.height} band`;
-                    } catch (error) {
-                        const detail = error instanceof Error ? error.message : String(error);
-
-                        // An abort ends the call; the context is closing, so retrying through
-                        // the fallback would only trade one error sentence for another.
-                        if (controller.signal.aborted || signal?.aborted) throw fail(detail);
-
-                        primaryDetail = detail;
-                    }
-
-                    // THE FALLBACK BAND METHOD, for a build that refuses or mis-renders a
-                    // document-relative clip: resize the viewport to the band, scroll to its
-                    // `y`, capture the viewport with NEITHER `clip` NOR `fullPage`. The viewport
-                    // is restored in `finally` because the same page stays open for every later
-                    // rung of the ladder, and a resized viewport would change the layout they
-                    // (and a re-measurement) see. ./playwright.smoke.test.ts forces this path on
-                    // a real Chromium to pin that it yields the band, not the page.
-                    try {
-                        await activePage.setViewportSize({ width: clip.width, height: clip.height });
-                        await activePage.evaluate(
-                            (y: number) => {
-                                window.scrollTo(0, y);
-                            },
-                            clip.y
-                        );
-
-                        const data = await activePage.screenshot(screenshotOptions(spec, 'viewport'));
-                        const image: ScreenshotCapturedImage = { data: asBytes(data, spec.type), mime };
-
-                        // THE BAND OR NOTHING: a fallback that cannot produce the promised
-                        // geometry is a fit failure, reported with the fitter's own remedy
-                        // sentence. Returning it anyway is how band 1 became a 720 px scrap and
-                        // band 2 a full-page duplicate — overlapping images, silently mislabelled.
-                        if (!bandGeometryMatches(image, expected)) throw new HarnessError(FIT_FAILURE_MESSAGE);
-
-                        return image;
-                    } catch (error) {
-                        // The fit failure above is already the right sentence; pass it through
-                        // rather than re-wrapping it in the generic one.
-                        if (error instanceof HarnessError) throw error;
-
-                        const detail = error instanceof Error ? error.message : String(error);
-
-                        if (controller.signal.aborted || signal?.aborted) throw fail(detail);
-
-                        // The FIRST method's failure is the informative one: it says whether the
-                        // clip was refused outright or merely produced the wrong picture.
-                        throw fail(primaryDetail ?? detail);
-                    } finally {
-                        await Promise.resolve(activePage.setViewportSize(viewport)).catch(() => undefined);
-                    }
-                };
+                // The fitter's two callbacks, bound to the same page for every rung of
+                // one call: re-encoding the same document is what §7's rungs are, and
+                // `measure` is cached inside the capturer for exactly that reason.
+                const { measure, capture } = createPageCapturer(captureBindings);
 
                 const close = async (): Promise<void> => {
                     clearTimeout(watchdog);
@@ -1573,5 +1795,480 @@ export const createPlaywrightEngine = (
                 throw error instanceof HarnessError ? error : fail();
             }
         }
+    };
+};
+
+// ---------------------------------------------------------------------------
+// THE LIVE INSTANCE — the real `BrowserInstanceHandle`
+// (2026-11-29 browser-instance task, R1/R3/R6; the seam is `BrowserToolConfiguration.launch`)
+// ---------------------------------------------------------------------------
+//
+// WHY A DEDICATED BROWSER AND NOT THE POOL. A pool entry is a capture resource: it is
+// shared by launch posture, capped at `maxConcurrency`, and IDLE-CLOSED after
+// `idleTimeoutMs`. An instance is the opposite of all three — the agent named it, holds
+// it open across many calls, and expects the page (its cookies, its scroll position, its
+// logged-in state) to still be there when it comes back. So one `chromium.launch` per
+// instance, outside the pool entirely, with no timer of any kind: the kill switches are
+// the agent's (`kill`/`killAll`), the harness's (dispose), or Chromium's (a crash), and
+// nothing in between.
+//
+// WHAT `close()` DOES, MEASURED on the installed build (Playwright 1.65.1 with
+// chromium-1255 / chromium_headless_shell-1255; probe: `Temp/t1-browser/cdp-close-probe.ts`):
+//   - `chromium.launch()` posture: `close()` force-quits the Chromium WE started — the
+//     process is gone and `disconnected` fires (the documented "closes the browser and
+//     all of its pages" branch, `node_modules/playwright-core/types/types.d.ts:11213-11219`).
+//   - `connectOverCDP(endpoint)` posture: `close()` CLEARS EVERY CONTEXT THIS CONNECTION
+//     CREATED and disconnects; the HOST's browser process keeps running (measured: the
+//     Chrome pid was alive 1.5 s after `close()`), `page.isClosed()` is true afterwards,
+//     and a later op on the handle rejects with `Target page, context or browser has been
+//     closed`. That asymmetry is the correct one: a browser the operator started is not
+//     ours to kill, and a `kill` on a CDP-backed instance therefore means "this instance
+//     is gone", which is what the tool reports.
+//   - `close()` twice resolves (idempotent), so `dispose()` and `kill` cannot race into
+//     an error sentence.
+//
+// Cross-references:
+//   - ./instances.ts   — the registry that calls this and owns the ids
+//   - ./index.ts       — the four tools that reach the registry
+//   - ./playwright.ts  — `settlePage` / `createPageCapturer`: the capture path shared
+//                        with the one-shot engine, and `createScreenshotRouteGate`
+//   - ../../types      — `BrowserInstanceHandle` (the contract this implements)
+
+// The posture an instance opens with when the caller names no viewport: the same
+// 1280×720 a capture defaults to (§3). Restated here rather than imported from the
+// argument layer, so `./instances.ts` (or a host) can call the launcher directly and
+// get the same page a `browser start` with no `viewport` argument gets.
+export const DEFAULT_INSTANCE_WIDTH = 1280;
+export const DEFAULT_INSTANCE_HEIGHT = 720;
+export const DEFAULT_INSTANCE_DEVICE_SCALE_FACTOR = 1;
+
+// The per-op ceiling when the caller names no `timeoutMs` — the same 30 s default a
+// capture uses (§3), applied to Playwright's own `timeout` option per call rather than
+// to a watchdog over the whole instance.
+export const DEFAULT_INSTANCE_TIMEOUT_MS = 30_000;
+
+// The verdict a raced abort carries. A PLAIN Error, deliberately: `./instances.ts` owns
+// the model-facing sentence (it knows the tool and the instance id), and it reports the
+// caller's abort ahead of any other detail exactly as the capture path's `fail()` does.
+const INSTANCE_CANCELLED_MESSAGE = 'the caller cancelled the operation';
+
+export type PlaywrightInstanceLauncherOptions = {
+    // Default: `createAddressResolver(configuration.dns)`. ./index passes the SAME
+    // factory the engine got, so the top-level URL check and the subresource gate ask
+    // one resolver — R6's "the SAME address resolver as captures", literally one object.
+    resolver?: () => Promise<DnsLookup | undefined>;
+    // Default: `loadPlaywrightModule`. Injectable for the offline suite exactly as
+    // `createBrowserPool({ loadModule })` is, so a fake Chromium can drive the whole
+    // handle — launch, gate, navigate, kill — without a browser.
+    loadModule?: () => Promise<PlaywrightModuleLike>;
+};
+
+// THE CALLER'S ABORT, WITHOUT KILLING THE PAGE. The one-shot engine is allowed to close
+// its context to interrupt a pending wait (it owns the page, and the capture is over
+// anyway); a live instance may NOT, because an aborted click or a timed-out navigate has
+// to leave the page where it was for the agent to retry. So the op is RACED instead: the
+// caller's verdict wins, the in-flight Playwright call is abandoned (it settles on its
+// own against a page nobody is waiting for), and the instance stays open.
+//
+// EXPORTED for its offline pin (`./instances.test.ts`, "the abort race every op runs
+// through"). The interesting part is not the race, it is what happens to the LOSER, and a
+// live-Chromium suite is the worst possible place to pin that: the failure mode is an
+// unhandled rejection, which Node turns into a process exit and vitest into a broken file,
+// neither of which is an assertion.
+export const raceAbort = <T>(operation: Promise<T>, signal: AbortSignal | undefined): Promise<T> => {
+    const pending = Promise.resolve(operation);
+
+    if (signal === undefined) return pending;
+
+    if (signal.aborted) {
+        // THE LOSER NEEDS A HANDLER (2026-11-29 independent review, F1). Every caller starts the
+        // Playwright operation in the ARGUMENT position, so by the time this leg runs the op is
+        // already in flight — and on this leg nothing else ever observes it: the mid-flight race
+        // below is what attaches the observing handlers, and this return skips it. When that
+        // abandoned op later rejects (a `kill` closing the page under it, or its own 30 s
+        // `timeout`), Node's default `--unhandled-rejections=throw` takes the whole process down
+        // over a verdict the caller already has. The operation is not CANCELLED by this — it is
+        // abandoned, exactly as the mid-flight leg abandons it — and its rejection is meaningless
+        // to anyone, so it is swallowed here. Measured before/after: `Temp/t6-review/probe-d-abort.ts`
+        // (pre-aborted `userClick` then `kill`) went from 1 unhandled rejection to 0, with the
+        // same abort sentence; a rejection that arrives while the race is still PENDING still wins
+        // it normally, because the handlers attached below are the ones that settle that leg.
+        pending.catch(() => undefined);
+
+        return Promise.reject(new Error(INSTANCE_CANCELLED_MESSAGE));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+        const settle = (action: () => void): void => {
+            signal.removeEventListener('abort', settleAbort);
+            action();
+        };
+
+        const settleAbort = (): void => settle(() => reject(new Error(INSTANCE_CANCELLED_MESSAGE)));
+
+        signal.addEventListener('abort', settleAbort, { once: true });
+        pending.then(
+            (value) => settle(() => resolve(value)),
+            (error) => settle(() => reject(error))
+        );
+    });
+};
+
+// The typing verb, newest API first. `pressSequentially` (Playwright 1.38+) sends a real
+// `keydown`/`input`/`keyup` per character, which is what "type like a user" means to a
+// page with a keyboard handler; `type` is the older spelling of the same thing, and a
+// build with neither gets a sentence naming the missing API rather than a `TypeError`.
+const typeInto = (
+    locator: PlaywrightLocatorLike,
+    text: string,
+    timeout: number
+): Promise<void> => {
+    if (locator.pressSequentially !== undefined) {
+        return Promise.resolve(locator.pressSequentially(text, { timeout }));
+    }
+
+    if (locator.type !== undefined) return Promise.resolve(locator.type(text, { timeout }));
+
+    throw new HarnessError(
+        'browser typing needs a browser build with `locator.pressSequentially`.'
+    );
+};
+
+// THE FACTORY. Returns the seam-shaped `BrowserInstanceLauncher`: given a url and a
+// viewport, it hands back a live handle with the page already open.
+export const createPlaywrightInstanceLauncher = (
+    configuration: BrowserToolConfiguration,
+    options: PlaywrightInstanceLauncherOptions = {}
+): BrowserInstanceLauncher => {
+    const resolver = options.resolver ?? createAddressResolver(configuration.dns);
+    const loadModule = options.loadModule ?? loadPlaywrightModule;
+
+    return async (launch: BrowserInstanceLaunchOptions): Promise<BrowserInstanceHandle> => {
+        const { url, viewport, timeoutMs, signal } = launch;
+
+        const module = await loadModule();
+
+        // §5's two launch postures, same precedence as the capture engine: `endpoint`
+        // wins over `executablePath`, because "join the browser this host already owns"
+        // is the deliberate posture. Unlike a capture, an instance NEVER shares a
+        // browser with another instance or with the pool — `kill` would otherwise close
+        // somebody else's page.
+        const endpoint = configuration.endpoint;
+        let browser: PlaywrightBrowserLike;
+
+        if (endpoint !== undefined) {
+            try {
+                browser = await module.chromium.connectOverCDP(endpoint);
+            } catch (error) {
+                throw new HarnessError(endpointConnectMessage(endpoint, error));
+            }
+        } else {
+            const headless = configuration.headless !== false;
+
+            try {
+                browser = configuration.executablePath !== undefined
+                    ? await module.chromium.launch({ headless, executablePath: configuration.executablePath })
+                    : await module.chromium.launch({ headless });
+            } catch (error) {
+                throw new HarnessError(launchFailureMessage(error));
+            }
+        }
+
+        const width = viewport?.width ?? DEFAULT_INSTANCE_WIDTH;
+        const height = viewport?.height ?? DEFAULT_INSTANCE_HEIGHT;
+        const deviceScaleFactor = viewport?.deviceScaleFactor ?? DEFAULT_INSTANCE_DEVICE_SCALE_FACTOR;
+        const launchTimeoutMs = timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
+
+        let context: PlaywrightContextLike | undefined;
+        let page: PlaywrightPageLike | undefined;
+
+        // The first refusal the ROUTE GATE recorded during the OPERATION in flight. The
+        // top-level check (`gatePageUrl`) catches the page itself; this catches what the
+        // gate refused on the way in, and turns Chromium's `net::ERR_FAILED` back into
+        // the rule (§10's "the answer, not only the block").
+        let blockedReason: string | undefined;
+
+        // THE WINDOW IS ONE CALL, NOT ONE NAVIGATION (2026-11-29 independent review, F2). A
+        // click that triggers a navigation, or a `pressEnter` that submits a form, runs the
+        // gate too — and when the gate aborts the top-level request of THAT navigation, the
+        // interaction verb itself succeeds (Playwright saw no error: the click landed) while
+        // the page silently becomes Chromium's error page. The caller therefore needs the
+        // refusal reported on the verb that caused it, not only on `navigate`. Every verb
+        // below clears the window when it starts, so a subresource the gate refused during an
+        // earlier call can never be blamed on a later one; the handle's `blockedNavigation()`
+        // is what `./instances.ts` reads AFTER the verb resolves.
+        const beginOp = (): void => {
+            blockedReason = undefined;
+        };
+
+        // page → context → browser, each best-effort. Used by BOTH the failure paths
+        // below (a start that died halfway must not leak a Chromium) and the handle's
+        // `close()`, so the teardown order is stated once.
+        const closeQuietly = async (): Promise<void> => {
+            if (page !== undefined) {
+                await Promise.resolve(page.close({ runBeforeUnload: false })).catch(() => undefined);
+            }
+
+            if (context !== undefined) {
+                await Promise.resolve(context.close()).catch(() => undefined);
+            }
+
+            await Promise.resolve(browser.close()).catch(() => undefined);
+        };
+
+        try {
+            // ONE context, so the instance has one cookie jar and one storage area, and
+            // closing it is enough to make the page's state unrecoverable. Service
+            // workers are blocked for the same reason a capture blocks them: they are a
+            // bypass route around `context.route`.
+            context = await browser.newContext({
+                viewport: { width, height },
+                deviceScaleFactor,
+                colorScheme: 'light',
+                serviceWorkers: 'block',
+                acceptDownloads: false
+            });
+
+            page = await context.newPage();
+
+            // Popups open in the SAME context, so an unhandled one is a page nobody
+            // closes and a dialog nobody answers — an interactive instance would hang on
+            // a `window.open` the agent never asked for. Registered after `newPage()` for
+            // the reason the capture path states: `context.on('page')` also fires for the
+            // page just made, and a handler installed before it would close that page.
+            context.on('page', (popup: PlaywrightPageLike) => {
+                if (popup === page) return;
+
+                void Promise.resolve(popup.close()).catch(() => undefined);
+            });
+
+            // A modal with no model in the loop to answer it. `dismiss`, not `accept`:
+            // the safe answer to a `confirm` an agent did not intend to trigger.
+            page.on('dialog', (dialog: { dismiss?: () => Promise<void> | void }) => {
+                void Promise.resolve(dialog.dismiss?.()).catch(() => undefined);
+            });
+
+            // R6 — the SAME gate a capture installs: the same factory, the same
+            // `allowedHosts` / `allowPrivateHosts` posture, and the resolver factory the
+            // tool also uses for its top-level check. `mode: 'url'` is the instance's
+            // posture: `file:` subresources are refused (an instance page has no document
+            // directory of its own to confine them to), and `about:`/`data:`/`blob:` stay
+            // allowed because they carry no reach at all.
+            const gate = createScreenshotRouteGate({
+                mode: 'url',
+                allowPrivateHosts: configuration.allowPrivateHosts,
+                allowedHosts: configuration.allowedHosts,
+                resolve: await resolver()
+            });
+
+            // BEFORE any navigation, and on the CONTEXT, so it covers every frame and any
+            // popup this instance opens.
+            await context.route('**/*', (route) => {
+                const target = route.request().url();
+
+                return gate(target).then((decision) => {
+                    if (decision.action === 'abort') {
+                        if (blockedReason === undefined) blockedReason = decision.reason;
+
+                        return Promise.resolve(route.abort()).catch(() => undefined);
+                    }
+
+                    return Promise.resolve(route.continue()).catch(() => undefined);
+                });
+            });
+        } catch (error) {
+            // R1's no-leak rule: a start that failed AFTER the browser was open closes
+            // the browser, so the caller's one sentence is not hiding a Chromium process.
+            await closeQuietly();
+
+            throw error;
+        }
+
+        const activePage = page;
+        const activeContext = context;
+
+        // One navigation, wrapped twice over: raced against the caller's abort (an abort
+        // leaves the instance OPEN), and translated into the gate's RULE when the gate is
+        // what stopped it. `beginOp` opens the refusal window for this call only, so a
+        // subresource the gate refused during an earlier navigation cannot be blamed for a
+        // later click.
+        const navigateTo = async (
+            target: string,
+            waitUntil: 'load' | 'domcontentloaded' | 'networkidle',
+            opTimeoutMs: number,
+            opSignal: AbortSignal | undefined
+        ): Promise<void> => {
+            beginOp();
+
+            try {
+                await raceAbort(
+                    Promise.resolve(activePage.goto(target, { waitUntil, timeout: opTimeoutMs })),
+                    opSignal
+                );
+            } catch (error) {
+                if (blockedReason !== undefined) {
+                    throw new HarnessError(`browser refused the page: ${blockedReason}.`);
+                }
+
+                throw error;
+            }
+        };
+
+        // THE FIRST NAVIGATION happens with the gate already installed above. No `url`
+        // means the page stays where Playwright put it: `about:blank`, which is the
+        // honest answer to "start a browser and let me navigate later".
+        if (url !== undefined) {
+            try {
+                await navigateTo(url, 'load', launchTimeoutMs, signal);
+            } catch (error) {
+                await closeQuietly();
+
+                throw error;
+            }
+        }
+
+        // The bindings `settlePage`/`createPageCapturer` run against. One factory because
+        // each call has its own ceiling and its own caller signal; `fullPage` belongs to
+        // the rung request, not to the instance.
+        const bindingsFor = (step: {
+            timeoutMs?: number;
+            signal?: AbortSignal;
+            fullPage?: boolean;
+        }): PageCaptureBindings => ({
+            page: activePage,
+            viewport: { width, height, deviceScaleFactor },
+            timeoutMs: step.timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS,
+            fullPage: step.fullPage === true,
+            // A live instance has NO per-call watchdog: Playwright's own `timeout` option
+            // on each op is the ceiling, so the only other verdict is the caller's.
+            aborted: () => step.signal?.aborted === true,
+            ...(step.signal === undefined ? {} : { signal: step.signal }),
+            // A PLAIN Error carrying the technical detail: `./instances.ts` turns it into
+            // the tool sentence that names the instance, and a `HarnessError` (a fit
+            // failure, a gate refusal) passes through it untouched instead.
+            fail: (detail?: string) =>
+                new Error(detail === undefined ? 'the page capture failed' : detail)
+        });
+
+        // Every interaction verb goes through here, so a build without `page.locator`
+        // fails with a sentence naming the missing API rather than a `TypeError` the
+        // reader cannot act on.
+        const locatorFor = (selector: string): PlaywrightLocatorLike => {
+            if (activePage.locator === undefined) {
+                throw new HarnessError(
+                    'browser interaction needs a browser build with `page.locator`.'
+                );
+            }
+
+            return activePage.locator(selector);
+        };
+
+        // Typed against the public contract, so a handle that drifts from
+        // `BrowserInstanceHandle` is a compile error here rather than a runtime
+        // surprise in `./instances.ts`.
+        const handle: BrowserInstanceHandle = {
+            navigate: async ({ url: target, waitUntil, timeoutMs: opTimeoutMs, signal: opSignal }) => {
+                await navigateTo(
+                    target,
+                    waitUntil ?? 'load',
+                    opTimeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS,
+                    opSignal
+                );
+            },
+
+            click: async ({ button, doubleClick, selector, timeoutMs: opTimeoutMs, signal: opSignal }) => {
+                // Opens the refusal window: a click that triggers a navigation runs the gate,
+                // and a gate abort on THAT navigation is this call's news even though the
+                // click itself succeeded. Read back by `blockedNavigation()` below.
+                beginOp();
+
+                // A double click is ONE call with `clickCount: 2`, which is what makes it
+                // a `dblclick` pair on the same coordinates rather than two clicks the
+                // page may not correlate.
+                await raceAbort(
+                    Promise.resolve(
+                        locatorFor(selector).click({
+                            button: button ?? 'left',
+                            clickCount: doubleClick === true ? 2 : 1,
+                            timeout: opTimeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS
+                        })
+                    ),
+                    opSignal
+                );
+            },
+
+            type: async ({ pressEnter, selector, text, timeoutMs: opTimeoutMs, signal: opSignal }) => {
+                const timeout = opTimeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
+
+                // ONE window for the whole verb: typing and the optional `Enter` are one call
+                // from the model's point of view, and a form submit that Enter triggers is a
+                // navigation this call caused.
+                beginOp();
+
+                await raceAbort(typeInto(locatorFor(selector), text, timeout), opSignal);
+
+                if (pressEnter !== true) return;
+
+                // Enter goes to the SAME selector, so a form the agent typed into is the
+                // one that submits — not whatever element has focus after the typing.
+                await raceAbort(
+                    Promise.resolve(locatorFor(selector).press('Enter', { timeout })),
+                    opSignal
+                );
+            },
+
+            settle: async (step: BrowserInstanceSettleOptions = {}) => {
+                await settlePage(bindingsFor(step), {
+                    ...(step.waitForSelector === undefined
+                        ? {}
+                        : { waitForSelector: step.waitForSelector }),
+                    delayMs: step.delayMs
+                });
+            },
+
+            measure: async () => await createPageCapturer(bindingsFor({})).measure(),
+
+            capture: async (spec: ScreenshotCaptureSpec, step: BrowserInstanceCaptureOptions = {}) =>
+                await createPageCapturer(bindingsFor(step)).capture(spec),
+
+            url: () => {
+                if (activePage.url === undefined) {
+                    throw new HarnessError('browser reporting needs a browser build with `page.url`.');
+                }
+
+                return activePage.url();
+            },
+
+            title: async () => {
+                if (activePage.title === undefined) {
+                    throw new HarnessError('browser reporting needs a browser build with `page.title`.');
+                }
+
+                const value = await activePage.title();
+
+                // The structural view allows a synchronous answer; `''` is what a page
+                // with no `<title>` reports, and the tools print it as an empty string.
+                return typeof value === 'string' ? value : '';
+            },
+
+            blockedNavigation: () => blockedReason,
+
+            close: async () => {
+                // Teardown, in the order that cannot hang: page, then context, then
+                // browser, each swallowing its own failure. See the block comment above
+                // for what `browser.close()` means in each posture.
+                await closeQuietly();
+            },
+
+            onDisconnect: (listener: () => void) => {
+                // Optional on the structural view (a hand-written fake may not implement
+                // `on`); a real Chromium always does, launched or connected. This is how
+                // "the browser died by itself" reaches the registry, which evicts the
+                // entry so a later op fails with a sentence naming the id.
+                browser.on?.('disconnected', listener);
+            }
+        };
+
+        return handle;
     };
 };

@@ -20,14 +20,19 @@
 //   - a slash command or a direct tool call executed here reaches the authority through the
 //     same door (src/harness.ts ~2690 / ~2804 / ~3370 call `runtime.*`, not
 //     `handle.runtime.*`), so an operator action performed on a lane still has one writer;
-//   - `delegate`, `search`, `fetch` and `screenshot` stay local (./capability.ts
+//   - `delegate`, `search`, `fetch` and the FOUR browser doors (`screenshot`, `browser`,
+//     `userClick`, `userType`) stay local (./capability.ts
 //     LOCAL_RUNTIME_METHODS): their loop and IO are the work isolation protects - a Chromium
 //     render belongs on this thread exactly like a provider round trip - and their shared
 //     effects (a delegated transcript, an archived result) are committed as operations, never
 //     merged. The browser writes nothing of its own to the canonical document: it renders and
 //     returns media into the lane's own tool result, and a lane without the optional
 //     `playwright` dependency fails the CALL naming the install, as a lane without a `search`
-//     credential does.
+//     credential does. The three live-instance doors add a LIFECYCLE duty rather than a
+//     canonical one: an instance is a child process of THIS thread, its id travels back in
+//     the lane's own tool result, and nothing else can close it - so the `dispose` frame
+//     below reaps what this worker opened before `process.exit`, because `terminate()` from
+//     the coordinator runs no exit handler of ours.
 //
 // WHY THE COMMIT IS AN OPERATION LIST AND NOT A DIFF
 // --------------------------------------------------
@@ -69,6 +74,12 @@ import type {
 // reconstruct (their `setup` functions live in this checkout). `lanePluginSetOf` below
 // maps the blueprint's names back onto THESE objects.
 import { BUILTIN_PLUGINS } from '../../engine/plugin';
+// R5 (2026-11-29 browser-instance task): the two process-wide browser doors, reached from
+// the package root exactly as a CLI host reaches them (../../engine/harness.ts re-exports
+// both as HOST doors, not tool details). They are what `closeOwnedBrowsers()` below awaits
+// in the `dispose` frame. Nothing new enters the worker's module graph: ../harnesses (the
+// `presetFromRecord` import under this one) already pulls in this module.
+import { closeBrowserInstances, closeScreenshotBrowsers } from '../../engine/harness';
 import type { HarnessPluginSettingsRecord } from '../persistence';
 import type { HarnessPreset, HarnessToolboxDefaults } from '../harnesses/types';
 import { presetFromRecord } from '../harnesses';
@@ -1932,6 +1943,74 @@ const sayHello = async (frame: Extract<LaneCommand, { kind: 'hello' }>): Promise
 };
 
 // ---------------------------------------------------------------------------
+// Teardown: the browsers this worker owns
+// ---------------------------------------------------------------------------
+
+// The bound on the browser kill, in ms. A Chromium that ignores `browser.close()` must not
+// turn a RECLAIMED lane into a thread that never exits: the coordinator's own reclaim path
+// terminates the worker after a grace window (./lane-host.ts `closeWorker`), and until this
+// thread is gone its heap is not released either. Two seconds is comfortably longer than a
+// healthy close (a round trip to the browser process, hundreds of ms) and far below the
+// host's own termination grace, so the frame's promise - "this lane is gone" - holds either
+// way. The race loser is cleared in `finally`, and the timer is `unref()`'d exactly like
+// ./lane-host.ts's idle timer, so the pending race can never be what keeps the loop alive.
+//
+// EXPORTED (2026-11-29 review) so the teardown pin in ./lane-worker.test.ts can state the
+// bound it is testing instead of trusting a private number; nothing outside this module
+// changes it.
+export const BROWSER_TEARDOWN_BUDGET_MS = 2_000;
+
+// Kills every Chromium this worker opened, bounded, and never throwing.
+//
+// WHY THIS IS LOAD-BEARING, NOT A NICETY. `worker.terminate()` on the coordinator's side
+// runs NONE of this module's handlers, and a live browser instance is a CHILD PROCESS of
+// this thread with no idle timer of its own (unlike the screenshot pool, which `unref()`s).
+// A `dispose` frame that only called `process.exit(0)` would therefore leave the lane's
+// Chromium behind with nobody left to reap it. The engine's two process-wide doors are the
+// only thing between a reclaimed lane and an orphan:
+//   - `closeBrowserInstances()` disposes every per-harness instance registry this worker
+//     created - the ids `browser`/`userClick`/`userType` all act on that one registry
+//     (../../engine/harness.ts builds the family from a single `createBrowserToolset`), and
+//     the registry is what holds the processes;
+//   - `closeScreenshotBrowsers()` closes the pooled one-shot renders `screenshot` may have
+//     opened on this thread. It was already reachable from here before the instance family
+//     existed (the documented residual: a lane that rendered and then died left the pooled
+//     Chromium to its idle timer); calling both doors in the same frame is what makes the
+//     requirement "browsers die with the lane" true for every browser this worker can touch,
+//     not just the instances.
+//
+// Both doors are best-effort and idempotent by construction and resolve when there is
+// nothing to close, so a lane that never touched a browser pays two settled promises.
+// Failures are SWALLOWED: the `aborted` frame is out and the channel is closed by the time
+// this runs, so there is no receiver left, and a teardown error must not turn into a
+// non-zero exit for a lane the coordinator already gave up on.
+//
+// EXPORTED for the offline pin in ./lane-worker.test.ts (2026-11-29 review): the dispose frame
+// below `await`s this and then `process.exit(0)`s, so nothing outside this module can observe
+// whether the teardown CLOSES a browser or merely waits. `budgetMs` is a parameter rather than
+// a read of the constant for the same reason — the pin tests the BOUND against a Chromium that
+// never answers `close()` without making the suite wait the full production two seconds.
+export const closeOwnedBrowsers = async (
+    budgetMs: number = BROWSER_TEARDOWN_BUDGET_MS
+): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+        await Promise.race([
+            Promise.all([closeBrowserInstances(), closeScreenshotBrowsers()]),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, budgetMs);
+                timer.unref?.();
+            })
+        ]);
+    } catch {
+        // A door that rejects is a browser we could not kill. The exit still has to happen.
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+};
+
+// ---------------------------------------------------------------------------
 // The message loop
 // ---------------------------------------------------------------------------
 
@@ -2251,6 +2330,14 @@ const handle = async (frame: LaneCommand): Promise<void> => {
             drainAckWaiters();
             send({ kind: 'aborted', laneEpoch: frame.laneEpoch });
             channel?.close();
+
+            // R5 (2026-11-29 browser-instance task): the browsers die HERE, not at exit.
+            // A worker's `process.exit` does not close the Chromium it launched, the
+            // coordinator answers a reclaim with `terminate()` (which runs no handler of
+            // ours), and an instance has no idle timer, so this await is the only teardown
+            // the lane's browsers ever get. Bounded, so a hung browser cannot hang the exit.
+            await closeOwnedBrowsers();
+
             process.exit(0);
         }
 

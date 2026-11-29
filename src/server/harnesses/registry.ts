@@ -139,7 +139,12 @@ import { attachDefaultAgentState, createAgentState } from './agent-state';
 import type { AgentProfilePatch, AgentState } from './agent-state';
 import { LEGACY_PRESET_DEFINITIONS, presets } from './presets';
 import type { LegacyPresetDefinition } from './presets';
-import { SCREENSHOT_TOOL_NAME, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+// The browser family's four wire names (./browser.ts). "Is the browser row on?" is a
+// question about ANY of them since 2026-11-29, and this is the second place the answer must
+// agree with the first (./toolbox.ts `CORE_ENVIRONMENT_TOOL_NAMES` /
+// `declaredToolboxNames`), so both read one array rather than two spellings.
+import { BROWSER_TOOL_NAMES } from './browser';
 import {
     SHARED_TOOL_NAMES,
     agentsFromProfiles,
@@ -1361,21 +1366,27 @@ const recordToolbox = (
         // never declared them.
         websearch: environment.has(WEB_SEARCH_TOOL_NAME),
         webfetch: environment.has(WEB_FETCH_TOOL_NAME),
-        // THE BROWSER ROW, reconstructed the same symmetric way — with one documented loss.
-        // The durable record can state only that the row EXISTS (`screenshot` in
-        // `environmentTools`); the launch posture lives in the `browser` OBJECT, which is
+        // THE BROWSER FAMILY, reconstructed the same symmetric way — with one documented
+        // loss. The durable record can state only that the rows EXIST; since 2026-11-29 the
+        // family is FOUR names (`screenshot`, `browser`, `userClick`, `userType`), so ANY of
+        // them in `environmentTools` means the card's factory had `browser` on (the kernel
+        // registers all four from the one field, so a record naming one of them is a record
+        // whose harness registered all four). Reading `some` rather than one name is also
+        // what keeps a record written BEFORE the family existed honest: a pre-2026-11-29
+        // card declares `screenshot` alone, and that still restores as `browser: true`.
+        // The launch posture lives in the `browser` OBJECT, which is
         // not part of the record schema and never was. So a restored card comes back with
-        // the row ON and Chromium DEFAULTS when its record declares `screenshot`, and OFF
+        // the rows ON and Chromium DEFAULTS when its record declares one of them, and OFF
         // when it does not — and the `creation` posture spread above cannot supply the
         // missing object either, because the record's declaration is the more specific
         // statement (the same rule that keeps a deployment default from adding `search` to
         // a card that never declared it). A deployment that booted with
         // `toolbox.browser = { allowedHosts: [...] }` therefore gets its frozen cards back
-        // enabled but relaxed: the row works, the SSRF allowlist is gone. Restoring the
+        // enabled but relaxed: the rows work, the SSRF allowlist is gone. Restoring the
         // FULL object is a direct-factory feature — a host that passes its own
         // `HarnessPreset`, or a boot card, keeps its posture because the posture is still
         // in scope there — and widening the record schema for it is a contract change.
-        browser: environment.has(SCREENSHOT_TOOL_NAME)
+        browser: BROWSER_TOOL_NAMES.some((name) => environment.has(name))
     };
 };
 

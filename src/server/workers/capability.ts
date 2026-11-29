@@ -454,12 +454,36 @@ export const ROUTED_RUNTIME_METHODS = Object.keys(AUTHORITY_RUNTIME_METHODS) as 
 // document: it renders, and returns media into the lane's own tool result. The optional
 // `playwright` dependency is the worker's problem in the same way the provider credential is
 // the replica's for `search` — a lane without a browser fails the CALL, naming the install.
+//
+// THE OTHER THREE BROWSER DOORS (2026-11-29 instance task) join the SAME class, and for
+// exactly the two reasons above: `browser`/`userClick`/`userType` are keys on every harness
+// runtime once the family is registered (../../engine/harness.ts binds all four under the one
+// `browser` opt-in, sharing ONE instance registry), and none of them moves canonical state —
+// a live instance is a PROCESS resource of the lane that opened it, not a record, so its id
+// rides back inside the lane's own tool result and the transcript commit carries it like any
+// other media. Classifying them as authority-routed instead would be wrong twice over: the
+// Chromium would render on the coordinator's thread (the isolation R1 exists for), and the
+// instance would belong to a harness that never opened it, so `browser { action: "kill" }`
+// from the lane could not reach it. The one honest consequence is lifecycle, not state: a
+// lane that dies must kill what it opened, which is why ./lane-worker-loop.ts's `dispose`
+// frame awaits the engine's process-wide `closeBrowserInstances()` before `process.exit`.
 // `delegate` is listed because the key EXISTS on the replica and nothing
 // crosses for it - T12 (S7) replaced it with the nested-run refusal (./lane-worker-loop.ts
 // `refuseNestedRuns`), so the classification stays "local" while the behaviour is a named
 // refusal. A new runtime method must be classified here or above before a worker accepts a
 // run, and ./lane-authority.test.ts asserts the two sets cover every key the replica exposes.
-export const LOCAL_RUNTIME_METHODS = ['delegate', 'search', 'fetch', 'screenshot'] as const;
+export const LOCAL_RUNTIME_METHODS = [
+    'delegate',
+    'search',
+    'fetch',
+    // The browser family, in the kernel's registration order (../../engine/harness.ts
+    // `browserOperations`: screenshot, browser, userClick, userType — one opt-in, one
+    // instance registry, four doors).
+    'screenshot',
+    'browser',
+    'userClick',
+    'userType'
+] as const;
 
 export type LocalRuntimeMethod = (typeof LOCAL_RUNTIME_METHODS)[number];
 

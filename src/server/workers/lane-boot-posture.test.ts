@@ -510,11 +510,13 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         // THE AGREING CASE — `browser: true` in the registry's creation defaults. Two
         // independent projections must say the same thing:
         //   - ./capability.ts `laneToolboxPostureOf` puts `browser: true` on the wire;
-        //   - ../harnesses/toolbox.ts `declaredToolboxNames` puts `screenshot` in the
-        //     durable record, and ../harnesses/registry.ts `recordToolbox` re-derives
+        //   - ../harnesses/toolbox.ts `declaredToolboxNames` puts the FOUR browser doors in
+        //     the durable record, and ../harnesses/registry.ts `recordToolbox` re-derives
         //     `browser` from that declaration on the way back.
-        // Nothing else in `SUPPORTED_TOOLBOX` moves, so a pass here proves the browser row
-        // PROPAGATES (record → replica) rather than merely surviving the comparison.
+        // Nothing else in `SUPPORTED_TOOLBOX` moves, so a pass here proves the browser family
+        // PROPAGATES (record → replica) rather than merely surviving the comparison. Four
+        // names, because one opt-in registers the render AND the three live-instance doors
+        // from one shared instance registry (../../engine/harness.ts `browserOperations`).
         const enabledRegistry = createHarnessRegistry([], {
             creation: { ...SUPPORTED_TOOLBOX, browser: true }
         });
@@ -526,16 +528,48 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         const enabledRecord = presetToRecord(enabled);
 
         expect(enabledPosture?.toolbox.browser).toBe(true);
-        // THE DECLARATION IS THE WIRE PROOF: the row is present exactly because the
-        // posture is enabled, and it is the ONLY environment row this card claims.
-        expect(enabledRecord.environmentTools).toEqual(['screenshot']);
+        // THE DECLARATION IS THE WIRE PROOF: the four rows are present exactly because the
+        // posture is enabled, and they are the ONLY environment rows this card claims.
+        expect(enabledRecord.environmentTools).toEqual([
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
+        ]);
 
         const enabledReplica = laneReplicaPreset({ record: enabledRecord, presetRebuild: enabledPosture });
 
         expect(enabledReplica.creation?.toolbox?.browser).toBe(true);
-        // The replica's OWN registry carries the tool — the same list the inline session
-        // exposes, which is the whole point of B6.
-        expect(Object.keys(enabledReplica.create(SETTINGS, () => undefined).tools)).toContain('screenshot');
+        // The replica's OWN registry carries every door — the same list the inline session
+        // exposes, which is the whole point of B6. An instance id the lane's `browser` tool
+        // reports is only usable on a lane that also registered `userClick`/`userType`.
+        const replicaTools = Object.keys(enabledReplica.create(SETTINGS, () => undefined).tools);
+
+        for (const name of ['screenshot', 'browser', 'userClick', 'userType']) {
+            expect(replicaTools).toContain(name);
+        }
+
+        // A record from BEFORE the family existed declares `screenshot` alone, and the
+        // restore posture must still come back `browser: true`: `recordToolbox` asks whether
+        // ANY of the four names is declared, so a one-row record rebuilds the whole family
+        // rather than losing the browser when the second, third and fourth rows landed.
+        const legacyRegistry = createHarnessRegistry([], {
+            creation: { ...SUPPORTED_TOOLBOX, browser: true }
+        });
+
+        legacyRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const legacyRecord = {
+            ...enabledRecord,
+            environmentTools: ['screenshot']
+        };
+
+        const legacyReplica = laneReplicaPreset({
+            record: legacyRecord,
+            presetRebuild: laneBootPosture(legacyRegistry.find('boot') as HarnessPreset).presetRebuild
+        });
+
+        expect(legacyReplica.creation?.toolbox?.browser).toBe(true);
 
         // DRIFT ONE WAY — an enabled posture replayed against a record that never declared
         // the row, which is a session frozen BEFORE the deployment turned the browser on.

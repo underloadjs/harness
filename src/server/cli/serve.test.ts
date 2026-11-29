@@ -82,13 +82,18 @@ describe('CLI --serve options', () => {
             'textSummarize',
             'search',
             'fetch',
-            // 2026-11-28 spec: `createToolCatalogue` appends the Browser row last, and it
-            // is LISTED even on a host without the `browser` opt-in
-            // (./../harnesses/index.ts:283-300, ./../harnesses/browser.ts) — the CLI's
-            // direct-call catalogue therefore carries it with an `unconfigured` state.
-            // It is the ONLY `screenshot` row the CLI serves: the core block filters the
-            // `browser` activation (./../harnesses/core.ts), as it does for `search`/`fetch`.
-            'screenshot'
+            // 2026-11-28 spec: `createToolCatalogue` appends the Browser rows last, and they
+            // are LISTED even on a host without the `browser` opt-in
+            // (./../harnesses/index.ts, ./../harnesses/browser.ts) — the CLI's
+            // direct-call catalogue therefore carries them with an `unconfigured` state.
+            // They are the ONLY browser rows the CLI serves: the core block filters the
+            // whole `browser` activation (./../harnesses/core.ts), as it does for
+            // `search`/`fetch`. FOUR rows since 2026-11-29 — one opt-in, four doors
+            // (./../harnesses/browser.ts `BROWSER_TOOL_NAMES`, the kernel's order).
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
         ]);
 
         // Per options build (never a module-level snapshot): `./index.ts` loads `.env`

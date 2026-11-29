@@ -252,9 +252,13 @@ const card = (name: string, team: readonly string[]) => ({
     ranks: { [name]: 'A', ...Object.fromEntries(team.map((member) => [member, 'B'])) },
     agents: [name, ...team],
     tools: TOOLBOX,
-    // All three environment rows: the two web rows plus the browser row the live cards
-    // state on their factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`).
-    environmentTools: ['search', 'fetch', 'screenshot']
+    // The environment rows the live cards state on their declaration AND on their factory
+    // since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`): the two web rows, then the FOUR
+    // browser doors one `browser: true` registers
+    // (../../engine/harness.ts `browserOperations`). Six names, because a card that declared
+    // only `screenshot` would under-advertise a harness that also registers `browser`,
+    // `userClick` and `userType` — and ./descriptor.ts advertises rows name by name.
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType']
 });
 
 // The agents one caller may delegate to, derived from the RANKS the RUNNING harness publishes
@@ -652,9 +656,13 @@ describe('one toolbox, different agents', () => {
         // two distinct ranks (so `delegate` exists), and the only other difference is the
         // example's testFlaky. W4: the toolbox factory also opts into webfetch, so fetch
         // is registered right after the configured search and stays SEARCHABLE (it is not
-        // in CORE). The browser row joins the same tail since 2026-11-29: the shipped live
-        // factories state `browser: true` (./presets.ts `LIVE_CARD_TOOLBOX`), and it stays
-        // searchable too — the row is discovered by `toolRequest`, never declared per request.
+        // in CORE). The browser rows join the same tail since 2026-11-29: the shipped live
+        // factories state `browser: true` (./presets.ts `LIVE_CARD_TOOLBOX`), and all four
+        // stay searchable too — the rows are discovered by `toolRequest`, never declared per
+        // request. FOUR names because one opt-in registers the render (`screenshot`) AND the
+        // three live-instance doors (`browser`, `userClick`, `userType`) from a single shared
+        // instance registry (../../engine/harness.ts `browserOperations`), and the order below
+        // is the order that registration runs.
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -665,7 +673,10 @@ describe('one toolbox, different agents', () => {
                 ...TOOLBOX,
                 'search',
                 'fetch',
-                'screenshot'
+                'screenshot',
+                'browser',
+                'userClick',
+                'userType'
             ]);
         }
 
@@ -715,7 +726,12 @@ describe('one toolbox, different agents', () => {
             ...TOOLBOX,
             'search',
             'fetch',
-            'screenshot'
+            // The whole browser family: the render plus the three instance doors, from the
+            // one `browser: true` these factories state.
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
         ]);
 
         vi.stubEnv('EXA_API_KEY', '');
@@ -729,10 +745,13 @@ describe('one toolbox, different agents', () => {
             'toolCancel',
             ...TOOLBOX,
             'fetch',
-            // The browser row needs no credential either — its cost is a Chromium binary,
+            // The browser rows need no credential either — their cost is a Chromium binary,
             // and the shipped live factories state the opt-in (./presets.ts
-            // `LIVE_CARD_TOOLBOX`), so a keyless host still registers it.
-            'screenshot'
+            // `LIVE_CARD_TOOLBOX`), so a keyless host still registers all four.
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
         ]);
 
         // One agent at one rank — so there is nobody strictly below it, and the kernel registers
@@ -933,8 +952,10 @@ describe('one toolbox, different agents', () => {
 
         // W4: fetch needs no credential, so unlike search it is still here on
         // a keyless host; it lands after the shared table and before the core set. The
-        // browser row follows the same rule (no credential, a binary instead), stated on
-        // every live factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`).
+        // browser rows follow the same rule (no credential, a binary instead), stated on
+        // every live factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`) — and they
+        // are the whole family, because the one opt-in registers the render and the three
+        // live-instance doors together.
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -944,7 +965,10 @@ describe('one toolbox, different agents', () => {
                 'toolCancel',
                 ...TOOLBOX,
                 'fetch',
-                'screenshot'
+                'screenshot',
+                'browser',
+                'userClick',
+                'userType'
             ]);
         }
 

@@ -417,7 +417,11 @@ import type { ThreadAddressCandidate } from './core';
 // Only the two provider FACTORIES are imported here. The preset table and the web
 // wire names are no longer needed for registration: every baseline row comes from
 // descriptor discovery, so this module holds no inventory of tool names.
-import { createWebSearchTool, createWebFetchTool, createScreenshotTool } from './tools';
+// `createScreenshotTool` is deliberately NOT imported: the browser family below builds all
+// four tools through `createBrowserToolset` so they share one instance registry, and the
+// single-tool factory still reaches the package surface through the re-export at the bottom
+// of this file (a host may want a `screenshot` with no live instances at all).
+import { createWebSearchTool, createWebFetchTool, createBrowserToolset } from './tools';
 // The plugin framework (R2/R3/R4). `BUILTIN_PLUGINS` is the GENERATED auto-discovery
 // result (src/plugins/**/*.plugin.ts); the bus and the default settings provider are
 // built once per harness so no plugin state is ever shared between two writers.
@@ -2339,6 +2343,25 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // Set when `dispose()` arrived while a run was still live; drained by the last run.
     let disposePending = false;
 
+    // PER-HARNESS DISPOSERS (2026-11-29 browser-instance task, R5).
+    //
+    // A closure that owns a resource with the harness's lifetime and must release it when the
+    // session ends. Today there is one kind — the live browser-instance registry, whose
+    // instances have NO idle timer, so nothing else in this package would ever close them —
+    // and the list shape is here so the next owner does not have to invent its own hook.
+    //
+    // The rules, because `dispose()` is documented never to throw and the server runs it from
+    // teardown `finally` blocks:
+    //   - REVERSE registration order: a resource registered later may lean on one registered
+    //     earlier, so it is released first;
+    //   - fire-and-forget: the registry's `dispose()` awaits Playwright closes, while
+    //     `emitDispose` is synchronous by contract (it uses `hookBus.fire`, not `emit` —
+    //     plugin/hooks.ts rule 4). A host that wants the closes FINISHED before it exits
+    //     awaits the process-wide `closeBrowserInstances()`, which is the documented door;
+    //   - a synchronous throw and a rejected promise are BOTH swallowed, so a Chromium that
+    //     ignores `close()` cannot turn a session teardown into an unhandled rejection.
+    const harnessDisposers: Array<{ label: string; dispose: () => unknown }> = [];
+
     const emitDispose = (): void => {
         if (disposeEmitted) return;
         disposeEmitted = true;
@@ -2346,7 +2369,27 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         hookBus.fire('harness.dispose', {});
 
         // After the emit on purpose: a teardown handler still needs its own `on`
-        // unsubscribe and its timers to work while the event is being delivered.
+        // unsubscribe and its timers to work while the event is being delivered — and a
+        // teardown handler may itself ask an owned resource for one last look.
+        for (const owner of [...harnessDisposers].reverse()) {
+            try {
+                const settled = owner.dispose();
+
+                if (settled !== null && typeof settled === 'object' && typeof (settled as Promise<unknown>).then === 'function') {
+                    Promise.resolve(settled).catch(() => undefined);
+                }
+            } catch {
+                // Best-effort by design: an instance this harness could not kill is a line
+                // in the operator's process table, not an error the caller can act on.
+            }
+        }
+
+        // Nothing is kept after teardown: a disposed harness must not run a disposer twice,
+        // and a late `harness.dispose()` re-entry is guarded by `disposeEmitted` above.
+        harnessDisposers.length = 0;
+
+        // The hook bus goes last: the handlers above may still have needed their subscriptions
+        // and timers while the event was being delivered.
         hookBus.clear();
     };
 
@@ -4771,7 +4814,19 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // Per-harness network closures. They are populated during startup from the
     // `websearch`/`webfetch`/`browser` configuration and carry the credentials; the
     // compiled source entries only reference the operations, never the keys.
-    const webOperations: { search?: Tool; fetch?: Tool; screenshot?: Tool } = {};
+    //
+    // The four `browser`-activated operations share one slot object because they share one
+    // opt-in (`configuration.browser`) — and the three live-instance ones share one
+    // instance registry on top of that (R3): an id `browser` issues has to be an id
+    // `userClick`, `userType`, and `screenshot` all recognise.
+    const webOperations: {
+        search?: Tool;
+        fetch?: Tool;
+        screenshot?: Tool;
+        browser?: Tool;
+        userClick?: Tool;
+        userType?: Tool;
+    } = {};
 
     // Live operations used by the standalone core source entries. These are not a
     // capability substitute: core tools also receive the full `context.harness`.
@@ -4822,6 +4877,53 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
 
             if (operation === undefined) {
                 throw new HarnessError('screenshot is not configured for this harness.');
+            }
+
+            return operation.execute(context);
+        },
+        // THE LIVE-INSTANCE FAMILY (2026-11-29 browser-instance task, R3). Same dispatch,
+        // three more keys, and the same reason for existing: the compiled entry names the
+        // operation and nothing else, while the instance registry — the ids, the cap, the
+        // kill switches, the teardown — belongs to THIS harness and lives in the closure
+        // built from `configuration.browser`.
+        //
+        // The three sentences below are deliberately parallel to `screenshot`'s. A lane
+        // worker that cannot classify a runtime key refuses the frame before it reaches
+        // here — the assertion loop and its throw live in
+        // `../server/workers/lane-worker-loop.ts:552-560`, and the class lists that answer it
+        // are `LOCAL_RUNTIME_METHODS` in `../server/workers/capability.ts:475-486` (the four
+        // browser doors are declared LOCAL there), so a host that forwarded these operations
+        // without registering the tools gets this refusal rather than a mystery timeout on a
+        // browser it never configured.
+        browser: (context) => {
+            const operation = webOperations.browser;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'browser is not configured for this harness (no `browser` opt-in).'
+                );
+            }
+
+            return operation.execute(context);
+        },
+        userClick: (context) => {
+            const operation = webOperations.userClick;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'userClick is not configured for this harness (no `browser` opt-in).'
+                );
+            }
+
+            return operation.execute(context);
+        },
+        userType: (context) => {
+            const operation = webOperations.userType;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'userType is not configured for this harness (no `browser` opt-in).'
+                );
             }
 
             return operation.execute(context);
@@ -7088,18 +7190,20 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         registerAtStartup({ name, definition: wrapped, ...configured.source });
     }
 
-    // Opt-in web tools (W3/W4) and the browser render. The provider closure (and its
-    // credentials) — or the browser launch posture, for `browser` — stays harness-owned;
-    // the REGISTERED entry is the discovered `websearch`/`webfetch`/`browser` descriptor,
-    // compiled from its editable source. Candidate metadata supplies the configured
-    // surface (dynamic schema and the posture-aware description), so no credential,
-    // provider list, or allowlist is baked into source.
+    // Opt-in web tools (W3/W4). The provider closure (and its credentials) stays
+    // harness-owned; the REGISTERED entry is the discovered `websearch`/`webfetch`
+    // descriptor, compiled from its editable source. Candidate metadata supplies the
+    // configured surface (dynamic schema and the posture-aware description), so no
+    // credential or provider list is baked into source.
     //
     // DERIVED (T19/R8): the names are no longer hardcoded. The descriptors with those
-    // activations ARE the rows, so adding another provider-backed tool needs no edit
-    // here — which is exactly how `browser` joined without touching the descriptor scan.
+    // activations ARE the rows, so adding another provider-backed tool needs no edit here.
+    //
+    // `browser` is deliberately NOT a member of this union any more: the browser family has
+    // four rows under that activation and binds them BY NAME (see the family registration
+    // below), so a first-row shortcut here would silently register the wrong pair.
     const registerWebTool = (
-        activation: 'websearch' | 'webfetch' | 'browser',
+        activation: 'websearch' | 'webfetch',
         configured: unknown,
         create: () => Tool | undefined
     ): void => {
@@ -7116,11 +7220,10 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         const operation = create();
         if (operation === undefined) return;
 
-        // The closure the compiled source entry dispatches through. A three-way branch
+        // The closure the compiled source entry dispatches through. A two-way branch
         // rather than a map, so a new activation cannot silently fall into `fetch`.
         if (activation === 'websearch') webOperations.search = operation;
-        else if (activation === 'webfetch') webOperations.fetch = operation;
-        else webOperations.screenshot = operation;
+        else webOperations.fetch = operation;
 
         // The provider surface (description, tags, dynamic schema) replaces the
         // entry's generic literal. That is the documented contract: the credential
@@ -7142,13 +7245,75 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         createWebFetchTool(configuration.webfetch === true ? {} : (configuration.webfetch as never))
     );
 
-    // The browser render (2026-11-28 spec). `true` means Chromium defaults; the factory
-    // ALWAYS returns a tool, because the capability needs no credential — a missing
-    // `playwright` install or browser binary fails the first CALL with the install
-    // sentence, which is the honest posture for a deployment dependency (§5).
-    registerWebTool('browser', configuration.browser, () =>
-        createScreenshotTool(configuration.browser === true ? {} : (configuration.browser as never))
-    );
+    // THE BROWSER FAMILY (the 2026-11-28 render spec plus the 2026-11-29 browser-instance
+    // task). One opt-in — `configuration.browser` — backs FOUR tools now: `screenshot`
+    // (pixels), `browser` (the instance lifecycle), `userClick`, and `userType`. They are
+    // registered together because they share ONE instance registry: an id `browser` reports
+    // is an id `userClick`, `userType` and `screenshot` all act on (R3), and the
+    // `maxInstances` cap is only honest if it counts every door that opens one (R2).
+    //
+    // The rows are bound BY NAME rather than through `descriptorsFor('browser')[0]` the way
+    // `websearch`/`webfetch` bind: four descriptors now carry this activation, and the scan
+    // order (browser, screenshot, userClick, userType) is file order in ./tools/runtime — a
+    // positional shortcut would hand `browser`'s descriptor to the `screenshot` tool.
+    //
+    // The factories ALWAYS return tools: the capability needs no credential, only a browser,
+    // and a missing `playwright` install or Chromium binary fails the first CALL with the
+    // install sentence (§5), which is the honest posture for a deployment dependency.
+    if (configuration.browser !== undefined && configuration.browser !== false) {
+        // `true` means Chromium defaults, exactly as the single-tool posture did. `as never`
+        // rather than a `BrowserToolConfiguration` annotation keeps this file off that type:
+        // the configuration surface is the tools' contract, and harness.ts reads it blind.
+        const browserConfiguration =
+            configuration.browser === true ? {} : (configuration.browser as never);
+
+        // ONE registry per harness, built before the tools so all four close over the same
+        // id space. `dispose` is the answer to R5's "harness `dispose()` kills its
+        // instances": it goes into `harnessDisposers` — a resource-ownership fact, not a
+        // plugin hook a handler could unsubscribe before the browsers were gone.
+        const browserToolset = createBrowserToolset(browserConfiguration);
+
+        harnessDisposers.push({ label: 'browser-instances', dispose: browserToolset.dispose });
+
+        const browserOperations: Record<string, Tool> = {
+            screenshot: browserToolset.screenshot,
+            browser: browserToolset.browser,
+            userClick: browserToolset.userClick,
+            userType: browserToolset.userType
+        };
+
+        for (const [name, operation] of Object.entries(browserOperations)) {
+            const descriptor = descriptorsFor('browser').find((row) => row.name === name);
+
+            // No scanned source row for this name: the tool exists but nothing compiled can
+            // dispatch to it, and registering a tool with no source entry is what
+            // `src/server/**`'s capability projection then cannot name.
+            if (descriptor === undefined) continue;
+
+            // A configured tool of the same wire name wins — the host-override rule
+            // `registerWebTool` applies to the two provider rows above.
+            if (tools[name] !== undefined) continue;
+
+            // The closure the compiled source entry dispatches through, keyed by the name the
+            // entry calls (`harness.runtime.<name>`). An explicit chain rather than a map, so
+            // a fifth row under this activation cannot silently land in another tool's slot.
+            if (name === 'screenshot') webOperations.screenshot = operation;
+            else if (name === 'browser') webOperations.browser = operation;
+            else if (name === 'userClick') webOperations.userClick = operation;
+            else webOperations.userType = operation;
+
+            // The configured surface (posture-aware description, tags, schema) replaces the
+            // entry's generic literal: the launch posture belongs to ONE harness, so it
+            // cannot live in editable source — but the registered IMPLEMENTATION is still
+            // the compiled entry.
+            registerDescriptor(descriptor, () => operation, {
+                description: operation.description,
+                tags: operation.tags,
+                parameters: operation.parameters,
+                visibility: operation.visibility
+            });
+        }
+    }
 
     // THE SCOPE ESCAPE HATCH (delegate-stress finding 2, landed 2026-11-09).
     //
@@ -20063,6 +20228,24 @@ export {
     SCREENSHOT_METADATA,
     SCREENSHOT_TOOL_NAME,
     closeScreenshotBrowsers,
+    // The live-instance family (2026-11-29 task, R1/R3/R5). Same three exports per tool as
+    // `screenshot` has — the factory, the static metadata for the server catalogue's
+    // `unconfigured` row, and the wire name — plus `createBrowserToolset` for a host that
+    // wants the whole family (and its `dispose`) outside a harness, and
+    // `closeBrowserInstances` as the process-wide door: an instance has no idle timer, so a
+    // CLI or a lane worker that must leave without a Chromium behind it has to say so and
+    // await it, exactly as `closeScreenshotBrowsers` does for the pooled one-shots.
+    createBrowserTool,
+    createBrowserToolset,
+    createUserClickTool,
+    createUserTypeTool,
+    BROWSER_METADATA,
+    BROWSER_TOOL_NAME,
+    USER_CLICK_METADATA,
+    USER_CLICK_TOOL_NAME,
+    USER_TYPE_METADATA,
+    USER_TYPE_TOOL_NAME,
+    closeBrowserInstances,
     presetTools
 } from './tools';
 export type {

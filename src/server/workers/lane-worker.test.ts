@@ -52,6 +52,16 @@ import { installAuthorityRuntime, nestedRunHandshakeLimitations, refuseNestedRun
 // lane that can be pinned without spawning a thread, and it reads the replica through a structural
 // view (`ReplicaReadView`) precisely so a test can hand it one.
 import { committedDigestOf, deriveOperations } from './lane-worker-loop';
+// The browser teardown the `dispose` frame awaits before it exits (./lane-worker-loop.ts
+// `closeOwnedBrowsers`, called at `:2339`), exported with its budget so the two claims that
+// matter offline — the browser is CLOSED, and a hung browser cannot hang the exit — are pinned
+// here rather than left to a live-Chromium probe. See the teardown suite at the end of this file.
+import { BROWSER_TEARDOWN_BUDGET_MS, closeOwnedBrowsers } from './lane-worker-loop';
+// The instance registry the teardown door disposes. A fake launcher is the documented seam
+// (../../engine/tools/browser/instances.ts `BrowserInstanceRegistryOptions.launch`), so this file
+// can own a real registry — and therefore a real close count — without a browser.
+import { createBrowserInstanceRegistry } from '../../engine/tools/browser/instances';
+import type { BrowserInstanceHandle } from '../../engine/types';
 import type { LaneWorkerState, ReplicaReadView } from './lane-worker-loop';
 // The projection BOTH sides of the archive seam digest. The cases below gate a derived op on it, so
 // the expectation names the writer's own rule (./lane-commit.ts) instead of trusting the receipt.
@@ -1847,5 +1857,130 @@ describe('worker mode: the record route is the only door (T1/T7)', () => {
         expect(() => installAuthorityRuntime(replica)).toThrow(
             'harness.runtime.mintRecordLocally is neither routed to the authority nor declared local, so this build cannot guarantee that shared state has one writer.'
         );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// THE BROWSER TEARDOWN THE DISPOSE FRAME AWAITS (2026-11-29 review)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS PINNED HERE. The `dispose` frame of the lane loop `await`s `closeOwnedBrowsers()`
+// and then calls `process.exit(0)` (`./lane-worker-loop.ts:2339-2341`). A claim that a process
+// exits AFTER killing a child process is exactly the kind of claim a comment cannot prove, and
+// before this pass nothing but a live-Chromium probe could see it. `closeOwnedBrowsers` is
+// therefore exported (with `BROWSER_TEARDOWN_BUDGET_MS`) so the two things that matter can be
+// pinned offline: that the teardown CLOSES the browser this worker opened, and that a browser
+// which never answers `close()` cannot hang the exit.
+//
+// WHAT THIS FILE CANNOT PIN, HONESTLY: the pool leg. `closeOwnedBrowsers` also awaits
+// `closeScreenshotBrowsers()`, but the shared screenshot pool fixes its module loader at import
+// time, so no test seam can put a fake Chromium behind it. The instance leg — the one the
+// `browser`/`userClick`/`userType` doors hold processes through — is what these two tests cover;
+// the pool leg is covered by `screenshot`'s own pool tests and by the process-level
+// `Temp/t6-review/probe-e-exit.ts`.
+describe('lane teardown of the browsers this worker owns', () => {
+    // The smallest handle that honours the contract (`BrowserInstanceHandle`,
+    // ../../engine/types/index.ts:4204): every verb is a no-op, `close()` is counted, and the
+    // launch is a resolved promise — the registry's bookkeeping is what is under test here, not
+    // the page. `blockedNavigation` is omitted on purpose: it is optional, and omitting it proves
+    // a fake that knows nothing about it still drives the teardown.
+    const createTeardownHandle = (options: { hangClose?: boolean } = {}) => {
+        let releaseHang: (() => void) | undefined;
+        let closes = 0;
+
+        const handle: BrowserInstanceHandle = {
+            navigate: async () => undefined,
+            click: async () => undefined,
+            type: async () => undefined,
+            settle: async () => undefined,
+            measure: async () => ({ width: 1280, height: 720 }),
+            capture: async () => ({ data: new Uint8Array(0), mime: 'image/png' }),
+            url: () => 'http://example.test/',
+            title: async () => 'PAGE',
+            close: async () => {
+                closes += 1;
+
+                if (options.hangClose === true) {
+                    // A Chromium that ignores the close: the promise settles only when the test
+                    // releases it, so the teardown's bound is the only thing that can end the wait.
+                    await new Promise<void>((done) => {
+                        releaseHang = done;
+                    });
+                }
+            },
+            onDisconnect: () => undefined
+        };
+
+        return {
+            handle,
+            closeCount: () => closes,
+            // Drains the hung close so the test file does not leave a promise behind.
+            release: () => releaseHang?.()
+        };
+    };
+
+    it('closes the Chromium this worker launched, and a second teardown is a no-op', async () => {
+        const fake = createTeardownHandle();
+        const registry = createBrowserInstanceRegistry({
+            configuration: {},
+            launch: async () => fake.handle
+        });
+
+        await registry.start({ viewport: { width: 1280, height: 720 } });
+
+        // One live instance is one child process on this thread — the thing the exit would orphan.
+        expect(registry.size()).toBe(1);
+
+        await closeOwnedBrowsers();
+
+        // The handle was closed EXACTLY once, and the registry is empty: an id this worker handed
+        // out is now a refusal sentence rather than a page with no owner.
+        expect(fake.closeCount()).toBe(1);
+        expect(registry.size()).toBe(0);
+
+        // IDEMPOTENT, because the pool door and the instance door are both called from a frame
+        // that may run more than once on a contested reclaim. A second teardown must not re-close
+        // a browser that is already gone, and must not throw.
+        await closeOwnedBrowsers();
+
+        expect(fake.closeCount()).toBe(1);
+        expect(registry.size()).toBe(0);
+
+        // And a disposed registry does not resurrect a browser: the start after the teardown is
+        // the documented refusal, so a late frame cannot reopen what the lane just closed.
+        await expect(registry.start({ viewport: { width: 1280, height: 720 } })).rejects.toThrow(
+            'browser cannot start an instance: this harness is disposed, and a disposed harness does not re-spawn browsers.'
+        );
+        expect(registry.size()).toBe(0);
+    });
+
+    it('settles inside the budget when the browser never answers close()', async () => {
+        // The bound is the point of the await: without it, one wedged renderer means the worker
+        // thread never exits, its heap is never released, and the coordinator's reclaim (which
+        // answers with `terminate()`, running none of our handlers) is what pays for it.
+        expect(BROWSER_TEARDOWN_BUDGET_MS).toBe(2_000);
+
+        const fake = createTeardownHandle({ hangClose: true });
+        const registry = createBrowserInstanceRegistry({
+            configuration: {},
+            launch: async () => fake.handle
+        });
+
+        await registry.start({ viewport: { width: 1280, height: 720 } });
+        expect(registry.size()).toBe(1);
+
+        // A 1 ms budget against a close that has not settled: the race, not the browser, ends the
+        // wait. If the bound were gone this `await` would hang and the test would time out — the
+        // failure mode is loud, which is what a teardown pin needs.
+        await closeOwnedBrowsers(1);
+
+        // The close was ATTEMPTED once and is still outstanding — the teardown bounds the WAIT, it
+        // does not pretend the process died. Stating that here keeps the next reader from
+        // "fixing" the test into claiming the browser is gone.
+        expect(fake.closeCount()).toBe(1);
+
+        // Drain: release the wedged close so nothing is left pending when the file ends.
+        fake.release();
+        await registry.dispose();
     });
 });

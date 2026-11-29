@@ -1552,6 +1552,14 @@ export type HarnessToolRuntime = {
     // resolves to a `toolMedia()` envelope whose content is the empty string, hence
     // `unknown` — the entry has no type-level knowledge of the image (§4).
     screenshot: (context: ToolContext) => Promise<unknown>;
+    // THE LIVE-INSTANCE FAMILY (2026-11-29 browser-tool task, T1). Same delegation rule
+    // as `screenshot`: the compiled entries name the operation, and the per-harness
+    // instance registry (the ids, the cap, the kill switches, the Chromium postures, and
+    // the `launch` seam) stays in the harness closure. They are three separate members
+    // rather than one because each compiled entry dispatches exactly one tool.
+    browser: (context: ToolContext) => Promise<unknown>;
+    userClick: (context: ToolContext) => Promise<unknown>;
+    userType: (context: ToolContext) => Promise<unknown>;
     // The unified session store (records-engine Decision A). Every record-tool
     // source entry — `records` itself plus the four wrappers `tasks`, `chapters`,
     // `profiles`, `locations` — ends with exactly this call, so the store lives in
@@ -3849,6 +3857,14 @@ export type ScreenshotParameters = {
     url?: string;
     html?: string;
     file?: string;
+    // THE FOURTH SOURCE (2026-11-29 browser-instance task, R4): capture the CURRENT page
+    // of a live `browser` instance instead of loading anything. It joins the root `oneOf`
+    // as a fourth `{required:['browserId']}` branch, which is what makes `browserId` +
+    // `url` a refusal at the validating door (two branches match); the tool body repeats
+    // the check for a raw Tool-object call. `viewport`, `waitUntil` and `colorScheme` are
+    // ignored in this mode (the instance already has them), while `fullPage`,
+    // `waitForSelector`, `delayMs`, `timeoutMs` and `maxBytes` still apply.
+    browserId?: string;
     // Only legal with `html`; a `file` derives its own base from its `file://` URL.
     baseUrl?: string;
     viewport?: ScreenshotViewport;
@@ -3953,7 +3969,14 @@ export type BrowserToolConfiguration = {
     maxConcurrency?: number;
     // Idle time before the pooled browser is closed. Default 60 000 ms, and the
     // timer is `unref()`ed so an idle browser never holds a CLI process open.
+    // Instances (the `browser` tool's `browser-N` pages) are NOT pooled and have NO
+    // idle close — this bound belongs to the capture pool only.
     idleTimeoutMs?: number;
+    // HOW MANY LIVE INSTANCES one harness may hold at once (2026-11-29 task, R2).
+    // Default 4. There is no idle timeout for an instance (R2: it stays open until the
+    // agent kills it or the session ends), so a cap is the only thing standing between
+    // a chatty agent and a machine full of Chromium processes.
+    maxInstances?: number;
     // SSRF posture (spec §6). Private/loopback/link-local/metadata targets are
     // refused by DEFAULT; this is the blunt override that allows them anyway.
     allowPrivateHosts?: boolean;
@@ -3973,9 +3996,245 @@ export type BrowserToolConfiguration = {
         lookup?: (hostname: string) => Promise<string[]>;
         off?: boolean;
     };
-    // The capture seam above: replaces the Chromium engine entirely.
+    // The capture seam above: replaces the Chromium engine entirely. It says NOTHING
+    // about instances: a `browserId` capture always runs on the instance subsystem
+    // below, because the page it captures is a page that already exists.
     capture?: ScreenshotCapture;
+    // THE INSTANCE-LAUNCH SEAM (2026-11-29 task, R5's test door). The mirror of `capture`
+    // for the live-instance half of the browser subsystem: supply it and the registry
+    // never loads Playwright — it parks whatever this factory returns under a
+    // `browser-N` id and drives it through `navigate`/`click`/`type`/`capture`. The real
+    // implementation (`createPlaywrightInstanceLauncher` in tools/browser/playwright.ts)
+    // is the default and wraps one dedicated Chromium plus one context and page.
+    //
+    // Same injection-seam precedent as `capture` and `dns.lookup`: declared as
+    // configuration, not as a subclass, so the offline suite can pin the whole instance
+    // lifecycle (ids, the cap, kill, disconnect eviction, dispose) without a browser.
+    launch?: BrowserInstanceLauncher;
 };
+
+// ---------------------------------------------------------------------------
+// Live browser instances — the `browser` / `userClick` / `userType` family
+// (2026-11-29 browser-tool task, T1)
+//
+// WHY A SECOND HALF AT ALL: `screenshot` renders ONE document and throws the browser
+// away (boot → capture → terminate). An agent that wants to LOOK, CLICK, TYPE and look
+// again needs the page to still be there between calls, so a second lifecycle joins
+// the same subsystem: an instance is a Chromium plus one context plus one page that
+// stays open until the agent kills it, the harness is disposed, or the browser dies.
+//
+// Every type below is the CONTRACT of that lifecycle, not an implementation detail:
+// `BrowserInstanceHandle` is what a host (or a test) injects through
+// `BrowserToolConfiguration.launch`, so its shape is public and stable.
+//
+// Cross-references:
+//   - tools/browser/instances.ts           — the per-harness registry + lifecycle
+//   - tools/browser/playwright.ts          — the real handle (Chromium) + `closeBrowserInstances`
+//   - tools/browser/index.ts               — the four tool factories sharing ONE registry
+//   - tools/runtime/{browser,userClick,userType}.tool.ts — the scanned entries
+//   - harness.ts                           — registration under activation `browser` + the dispose hook
+// ---------------------------------------------------------------------------
+
+// The one action vocabulary of the `browser` tool. `start` is the only one that
+// launches anything; `kill`/`killAll` are the kill switches the spec's "stays open
+// until the agent sends a kill switch" rule gives the agent.
+export type BrowserInstanceAction = 'start' | 'navigate' | 'list' | 'kill' | 'killAll';
+
+// `browser` arguments. Body-enforced per-action rules (the schema cannot express them):
+// `start` accepts `url`/`viewport` and rejects `id`; `navigate` requires `id` + `url`;
+// `list`/`killAll` accept nothing else; `kill` requires `id`.
+export type BrowserParameters = {
+    action: BrowserInstanceAction;
+    // An instance id this harness issued, shaped `browser-N`.
+    id?: string;
+    // `start`: the page to open (http/https only; omit for `about:blank`).
+    // `navigate`: the url to open in the instance.
+    url?: string;
+    // `start` only: the viewport the instance's context renders at.
+    viewport?: ScreenshotViewport;
+    timeoutMs?: number;
+};
+
+// `userClick` arguments: the instance id, a CSS selector, and the mouse detail.
+export type UserClickParameters = {
+    browserId: string;
+    selector: string;
+    button?: 'left' | 'right' | 'middle';
+    doubleClick?: boolean;
+    timeoutMs?: number;
+};
+
+// `userType` arguments: the instance id, a CSS selector, and the text to type.
+export type UserTypeParameters = {
+    browserId: string;
+    selector: string;
+    text: string;
+    // Submits the field the way pressing Enter in a form does.
+    pressEnter?: boolean;
+    timeoutMs?: number;
+};
+
+// One live instance as `list` reports it. `startedAt` is the epoch millisecond the
+// launch resolved, so an agent can tell a page it opened seconds ago from one it
+// opened before a long detour.
+export type BrowserInstanceSummary = {
+    id: string;
+    url: string;
+    title: string;
+    startedAt: number;
+};
+
+// The `browser` tool's result, one shape per action. Everything is plain JSON and far
+// below the 32 KiB tool-result budget: `list` is bounded by `maxInstances`, and each
+// `title` is truncated at 200 characters before it is reported.
+export type BrowserToolResult =
+    // `start` and `navigate`: the instance's address book entry after the call.
+    // `blockedNavigation` rides along ONLY when the route gate refused something this call
+    // triggered — for `start`/`navigate` that refusal normally THROWS (the page itself is
+    // the navigation), and the field is here for the case where the navigation completed
+    // while a request it caused was refused. Its presence means the page is now Chromium's
+    // error page: cookies, scroll position, and form state are gone.
+    | { id: string; url: string; title: string; blockedNavigation?: string }
+    // `list`.
+    | { instances: BrowserInstanceSummary[] }
+    // `kill`.
+    | { id: string; killed: true }
+    // `killAll`.
+    | { killed: string[] };
+
+// `userClick` result: the click landed, and where the page is now (a click can
+// navigate, so the url and title are the post-click facts, not an echo).
+export type UserClickResult = {
+    browserId: string;
+    clicked: true;
+    url: string;
+    title: string;
+    // Present ONLY when the route gate refused a request this click triggered (F2). The verb
+    // itself succeeded — Playwright saw no error — so this is the difference between "the
+    // click worked" and "the click worked and the page is now an error page". It states the
+    // RULE that refused, never the URL: naming it would leak an internal address through a
+    // row whose whole point is that the model does not get to probe the network.
+    blockedNavigation?: string;
+};
+
+// `userType` result, same reasoning as `UserClickResult` — and a stronger reason, because
+// `pressEnter` is how a model submits a form, and a submit is a navigation.
+export type UserTypeResult = {
+    browserId: string;
+    typed: true;
+    url: string;
+    title: string;
+    blockedNavigation?: string;
+};
+
+// The viewport a fresh instance renders at. `deviceScaleFactor` is optional here
+// because a caller may omit it; the resolved context uses 1.
+export type BrowserInstanceViewport = {
+    width: number;
+    height: number;
+    deviceScaleFactor?: number;
+};
+
+// What `launch` receives: the page to open (or none), the viewport, and the ceiling.
+export type BrowserInstanceLaunchOptions = {
+    url?: string;
+    viewport?: BrowserInstanceViewport;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+// `navigate` options. `waitUntil` defaults to `load` — the same rung the capture
+// engine uses, and the one an agent reading a rendered page expects.
+export type BrowserInstanceNavigateOptions = {
+    url: string;
+    waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+export type BrowserInstanceClickOptions = {
+    selector: string;
+    button?: 'left' | 'right' | 'middle';
+    doubleClick?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+export type BrowserInstanceTypeOptions = {
+    selector: string;
+    text: string;
+    pressEnter?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+// The waits a capture asks for BEFORE the fitter runs: a selector to appear, and a
+// settle margin. This is the same §5 step the one-shot capture path runs
+// (`settlePage` in tools/browser/playwright.ts), exposed on the handle so a live page
+// gets the same fonts-settled/decode-complete behaviour rather than a snapshot of a
+// page still painting.
+export type BrowserInstanceSettleOptions = {
+    waitForSelector?: string;
+    delayMs?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+// The capture rung's geometry and ceiling. A live page has no `viewport` /
+// `colorScheme` / `waitUntil` of its own per call: those belong to the context the
+// instance opened with.
+export type BrowserInstanceCaptureOptions = {
+    fullPage?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
+// THE INSTANCE HANDLE. One dedicated browser, one context, one page, and the five
+// verbs the four tools need. Deliberately minimal and structural, for the same reason
+// the Playwright view in tools/browser/playwright.ts is: a consumer resolves these
+// `.ts` files without installing the optional peer, and a TEST fake implements exactly
+// this shape.
+//
+// The contract a fake must honour:
+//   - every verb REJECTS (never resolves) once the page is gone, so an op on a dead
+//     instance is a readable failure rather than a silent no-op;
+//   - an aborted or timed-out op must leave the instance OPEN (the caller may retry);
+//   - `close()` is idempotent and best-effort, and `onDisconnect` fires when the
+//     browser dies by itself (a crash, a kill from outside) so the registry can evict;
+//   - `blockedNavigation()` is OPTIONAL: a fake that never refuses omits it, and the
+//     registry treats a missing verb as "nothing was refused".
+export type BrowserInstanceHandle = {
+    navigate(options: BrowserInstanceNavigateOptions): Promise<void>;
+    click(options: BrowserInstanceClickOptions): Promise<void>;
+    type(options: BrowserInstanceTypeOptions): Promise<void>;
+    settle(options?: BrowserInstanceSettleOptions): Promise<void>;
+    // The document's CSS-pixel box, for the tile planner (the same geometry the
+    // one-shot capture measures).
+    measure(): Promise<{ width: number; height: number }>;
+    // ONE rung of the §7 ladder, asked for by `fitScreenshot` through the registry.
+    capture(spec: ScreenshotCaptureSpec, options?: BrowserInstanceCaptureOptions): Promise<ScreenshotCapturedImage>;
+    // Where the page is now, and its title. `url` is synchronous because the page
+    // answers it from the last committed navigation.
+    url(): string;
+    title(): Promise<string>;
+    // The route gate's news for the CALL THAT JUST RAN, if any: the rule it applied, never
+    // the refused URL (F2). Synchronous and stateless-looking because the launcher keeps ONE
+    // window per operation — `beginOp()` clears it when a verb starts, the gate writes it on
+    // an abort, and the registry reads it exactly once, AFTER `title()`, so a click-triggered
+    // block has had its chance to land. It is OPTIONAL so a hand-written fake handle stays a
+    // one-liner; a fake that never refuses simply omits it.
+    blockedNavigation?(): string | undefined;
+    // page → context → browser, best-effort, must not throw.
+    close(): Promise<void>;
+    // Registers the death notice. Called once per instance by the registry.
+    onDisconnect(listener: () => void): void;
+};
+
+// THE LAUNCH SEAM: `BrowserToolConfiguration.launch`. Returns a live handle with the
+// page already navigated (or `about:blank`).
+export type BrowserInstanceLauncher = (
+    options: BrowserInstanceLaunchOptions
+) => Promise<BrowserInstanceHandle>;
 
 // ---------------------------------------------------------------------------
 // download — core file retrieval with multimodal hand-off (R3/R4)

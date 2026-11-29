@@ -128,13 +128,27 @@ const RUNTIME_SOURCE_ENTRIES = [
     // copied package exactly like the two web rows. It has ZERO imports — the launch
     // posture lives in `harness.runtime.screenshot`, never in editable source — so the
     // `dependencies: []` assertion in the web-entry check below holds.
-    'screenshot.tool.ts'
+    'screenshot.tool.ts',
+    // The live-instance family (2026-11-29 browser-instance task, R1/R3). Same rule and the
+    // same shape: three zero-import rows whose posture lives in
+    // `harness.runtime.browser|userClick|userType`. Listing them makes a missing entry a
+    // FAILURE, and the web-entry check below compiles and registers each one.
+    'browser.tool.ts',
+    'userClick.tool.ts',
+    'userType.tool.ts'
 ];
 // The opt-in rows this gate compiles and registers without invoking: each needs a
 // configured harness (a provider closure for `fetch`/`search`, a Chromium launch posture
-// for `screenshot`), so the check proves independent loadability and a source record, and
-// never makes a network call or starts a browser.
-const WEB_SOURCE_ENTRIES = ['fetch.tool.ts', 'search.tool.ts', 'screenshot.tool.ts'];
+// for `screenshot` and for the three live-instance rows), so the check proves independent
+// loadability and a source record, and never makes a network call or starts a browser.
+const WEB_SOURCE_ENTRIES = [
+    'fetch.tool.ts',
+    'search.tool.ts',
+    'screenshot.tool.ts',
+    'browser.tool.ts',
+    'userClick.tool.ts',
+    'userType.tool.ts'
+];
 // App tool entries (T25): DERIVED from the server tools folders, never a hand list.
 // The layout is the contract: `src/server/tools/shared` IS the shared toolbox. There used
 // to be a second, opt-in folder — `src/server/tools/examples`, which held the one file the

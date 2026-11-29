@@ -2,7 +2,22 @@
 
 Plugin-first CLI agent harness. `agent` is the brain, `tool` is an action, `harness` is the loop.
 
-> **Last verified:** 2026-11-27 (delegate/branch/result-ledger) for the F1/C0/M-series fixes that
+> **Last verified:** 2026-11-29 (browser toolset) for the live-instance half of
+> `configuration.browser`, documented from the code, its suites and one measurement rather than from
+> a brief — the record is `docs/tasks/2026-11-29-browser-tool.md` and the claims here are the
+> enforcing lines: the four rows ONE activation registers (`screenshot` at order 255 and `browser`
+> 256, `userClick` 257, `userType` 258, `src/engine/tools/runtime/{screenshot,browser,userClick,userType}.tool.ts`),
+> the one-shot capture's fourth source (`browserId`, `src/engine/tools/browser/index.ts:677-700`, the
+> render-mode refusals at `:743-772`), the registry that mints every `browser-N` id and caps a harness
+> at four (`src/engine/tools/browser/instances.ts:386`, `:76`, the in-flight-aware check at `:364`),
+> the three deaths an instance can die and the one flag that keeps them from double-counting (`kill`
+> `:504-521`, `dispose()` `:626-648`, Chromium's `disconnected` `:423-426`, `evicted` `:248-257`), the lane
+> worker that awaits BOTH close doors before it exits (`src/server/workers/lane-worker-loop.ts:1993-2011`,
+> `:2339-2341`, and unit-pinned by `closeOwnedBrowsers` in `src/server/workers/lane-worker.test.ts`),
+> the CDP close semantics measured on the installed build
+> (`src/engine/tools/browser/playwright.ts:1815-1828`), and the `sessionBound` declaration the REST door
+> NOW enforces for the three browser instance rows (`src/server/api.ts:2911`, 403 measured). Before that, 2026-11-27
+> (delegate/branch/result-ledger) for the F1/C0/M-series fixes that
 > shipped 2026-11-26 and 2026-11-27 under `docs/tasks/2026-11-26-delegate-defects-verified-fix-list.md`,
 > documented from the code and its suites rather than from the brief — the record is that file, the
 > claims here are the enforcing lines: the three WRITE doors (`threadSend`/`delegate`/`threadDelete`)
@@ -1171,7 +1186,7 @@ reach into `src/`.
 - [Web search](#web-search) — opt-in per-harness `search` over Exa/Tavily/Linkup
 - [Web fetch](#web-fetch) — opt-in `fetch`: keyless `native` default, hosted `exa`/`linkup`
 - [Web download](#web-download) — always-registered `download`: 20 MiB bytes as model media, saved in the session's folder, saved in the session folder
-- [Browser screenshot](#browser-screenshot) — opt-in `screenshot`: Chromium pixels as model media
+- [Browser toolset](#browser-toolset-one-shot-captures-and-live-instances) — opt-in `browser`: four tools, Chromium pixels, and pages that stay open
 
 ### Harness
 - [harness](#harness-1) — Callable execution loop
@@ -1720,9 +1735,15 @@ where its `harness.knowledge` seam lives — while the articles it writes land b
 opposite reason, and it is a USER decision (F7): its bytes are written into the SESSION's own
 downloads folder (`harness/sessions/<id>/downloads`, deleted with the session), so a call with no
 session has nowhere to save them and the entry refuses rather than picking a folder for the host.
-The flag is the row stating that dependency; it is NOT yet a door for a preset row (the server's
-403 gate reads the flag off a `CatalogueEntry`, and only the harness-owned rows carry one —
-`server/harnesses/core.ts:87` vs `server/harnesses/index.ts:195`), so a sessionless call still
+The flag is the row stating that dependency; for `download` it is still NOT a door, because a
+preset row becomes a `CatalogueEntry` through `entryOf`
+(`src/server/harnesses/index.ts:240-248`), which copies the descriptor fields and never a
+`sessionBound` — the 403 gate (`src/server/api.ts:2911`) therefore never sees it. The rows that
+DO reach the gate with the flag are the ones whose builder writes the entry itself: the
+harness-owned core entries (`src/server/harnesses/core.ts:126` sets it) and the four browser
+rows (`src/server/harnesses/browser.ts`, pushed as literals at
+`src/server/harnesses/index.ts:316-323`) — the browser family is where declaring the flag moved
+the refusal to the door (403, measured); see its section. So a sessionless call still
 runs and gets the refusal as a tool error. There is no `fileSearch` tool and no mode switch either:
 `glob` lists names and `grep` searches contents, both under their own name, and both
 are core.
@@ -4364,11 +4385,13 @@ sites), because the model path constructs `ToolContext` inside the run loop wher
 no request is in scope to carry one. With no folder there is no owner for the
 bytes, so the call refuses BEFORE the transfer instead of inventing a location —
 which is why `registration.sessionBound` is now `true`. That flag is the ROW
-stating the dependency, and it is honest but NOT yet a gate for this tool: the
+stating the dependency, and for `download` it is honest but STILL NOT a gate: the
 server's only consumer of `sessionBound` (`server/api.ts:2911`) reads it off a
-`CatalogueEntry`, and only the harness-owned rows carry it
-(`server/harnesses/core.ts:87`); a package-preset row is built by
-`server/harnesses/index.ts:195`, which copies metadata only. So a sessionless
+`CatalogueEntry`, and a package-preset row becomes one through `entryOf`
+(`server/harnesses/index.ts:240-248`), which snapshots the descriptor fields and never
+copies a `sessionBound`. (The browser family is the counter-example — its rows are pushed
+into `entries` as literals at `server/harnesses/index.ts:316-323`, so its row builder CAN
+carry the flag and the door CAN read it; see the browser section.) So a sessionless
 `POST /v1/harness/tools/download/executions` still runs the entry and answers
 200 `ok:false` with the refusal sentence, and gating it at the door (403, plus
 `execution.scope: 'session_required'` on the detail read) is a server/contract
@@ -4469,26 +4492,31 @@ evaluate the entry.
 
 ---
 
-## Browser screenshot
+## Browser toolset: one-shot captures and live instances
 
-`screenshot` (`tools/browser/`) is the third environment-backed capability and the only
-one whose gate is a **binary** instead of a credential or a free flag: it renders a page in
-Chromium and returns the **pixels** as model-facing media. `harness({ browser: true })`
-registers it — or `browser: { executablePath | endpoint | headless | maxConcurrency |
-idleTimeoutMs | allowPrivateHosts | allowedHosts | maxBytes | dns | capture }`, which is the
-same opt-in carrying its launch posture. **The default is off**, and that is a decision
-rather than an omission: a Chromium build is a deployment dependency, so a default harness
-must not advertise a dead tool.
+The browser subsystem is **four tools over one Chromium spine**, behind ONE activation —
+`configuration.browser`. `screenshot` renders a page or a document once and returns the
+**pixels** as model-facing media; `browser` opens a dedicated instance that stays open across
+calls and returns its id (`browser-1`); `userClick` and `userType` drive that page
+(`src/engine/tools/browser/index.ts:1674` builds all four from one registry). The
+one-shot tool answers "what does this page look like"; the live family is the only way in for
+a page behind a login or a JavaScript-gated render, and the only way to answer "click the
+third row and show me what happened". Its safety rests on one sentence of doctrine: **an
+instance belongs to the harness that minted it, and every owner-death path terminates it** —
+`kill`/`killAll` are the agent's, the harness's `dispose()` is the session's, and a lane
+worker exits only after its browsers are closed. **The default is off**, and that is a
+decision rather than an omission: a Chromium build is a deployment dependency, so a default
+harness must not advertise a dead tool.
 
 | Fact | Behaviour |
 |---|---|
-| Wire name / visibility | `screenshot`, **`searchable`** (NOT `core` like `search`/`fetch`): it needs a browser and costs seconds per call, so it is reached by `toolRequest('screenshot')` — or the server session's `enableAllTools` seed — instead of riding every request's declarations. |
-| Registration | `tools/runtime/screenshot.tool.ts`, `registration: { group: 'runtime', activation: 'browser', mode: 'sync', order: 255, sessionBound: false, alwaysDeclared: false, listed: true }`. Sync, like `fetch`: the image is the input to the NEXT turn. Zero imports (the launch posture is harness-owned), `sessionBound: false` because v1 never writes the PNG to disk. |
-| Sources | `oneOf` exactly one of `url` / `html` / `file`. The root `oneOf` is enforced by the schema validator; the tool body repeats the check for a raw `Tool`-object call. `baseUrl` is accepted only with `html`; `file` must end in `.html`/`.htm`/`.xhtml` (case-insensitive), resolve against `process.cwd()`, and carry no NUL. |
-| Defaults | viewport 1280×720 at DPR 1, `fullPage: false`, `waitUntil: 'load'`, `delayMs: 300`, `timeoutMs: 30_000`, `colorScheme: 'light'`, `maxBytes: 0` (no tool target beyond the harness media profile). |
-| Tags | `browser`, `screenshot`, `snapshot`, `render`, `visual`, `page`, `html`, `url`, `image`, `eyes` (`eyes` is the verb a model reaches for when it wants to LOOK). |
+| Wire names / visibility | `screenshot`, `browser`, `userClick`, `userType` — all four **`searchable`** (NOT `core` like `search`/`fetch`): they need a browser and cost seconds per call, so they are reached by `toolRequest` — or the server session's `enableAllTools` seed — instead of riding every request's declarations. |
+| Registration | `src/engine/tools/runtime/{screenshot,browser,userClick,userType}.tool.ts`, all four `{ group: 'runtime', activation: 'browser', mode: 'sync', alwaysDeclared: false, listed: true }` at orders **255-258** — neighbours in the catalogue, ordered by cost (open the window, photograph it, click it, type in it). Zero imports each: the launch posture is harness-owned. `sessionBound` is `false` for `screenshot` (`screenshot.tool.ts:118`) and `true` for the three instance tools (`browser.tool.ts:113`, `userClick.tool.ts:64`, `userType.tool.ts:68`) — see the honesty note below. |
+| Sources | `screenshot`'s `oneOf` is now FOUR arms — exactly one of `url` / `html` / `file` / `browserId` (`src/engine/tools/browser/index.ts:415-424`), enforced by the schema validator and repeated in the tool body for a raw `Tool`-object call. `baseUrl` is accepted only with `html`; `file` must end in `.html`/`.htm`/`.xhtml` (case-insensitive), resolve against `process.cwd()`, and carry no NUL. |
+| Defaults | viewport 1280×720 at DPR 1, `fullPage: false`, `waitUntil: 'load'`, `delayMs: 300`, `timeoutMs: 30_000`, `colorScheme: 'light'`, `maxBytes: 0` (no tool target beyond the harness media profile); an instance opens with the SAME viewport and timeout defaults (`src/engine/tools/browser/playwright.ts:1841-1848`) and at most **4 live instances per harness** (`DEFAULT_BROWSER_MAX_INSTANCES`, `src/engine/tools/browser/instances.ts:76`). |
+| Tags | `screenshot`: `browser`, `screenshot`, `snapshot`, `render`, `visual`, `page`, `html`, `url`, `image`, `eyes` (`eyes` is the verb a model reaches for when it wants to LOOK). `browser` adds `instance`/`session`/`tabs`; `userType` adds `text`. |
 
-**The image is the whole result.** On success the tool returns `toolMedia('', attachments)`
+**The image is the whole result.** On success `screenshot` returns `toolMedia('', attachments)`
 — no JSON object, no title, no status, no dimensions, no "saved to" path. The committed
 `tool` message therefore has EMPTY content plus the attachments, and
 `transport/openai.ts` flushes the attachments **after the tool block** as a synthetic user
@@ -4497,115 +4525,403 @@ message: the model sees the `[Image N]` marker plus an
 a user-pasted image produces. A provider that rejects an empty tool content gets a single
 space (`transport/openai.ts:462`), never a summary. `tool_result` events carry
 `ToolMediaDescriptor[]`, not base64. A FAILURE is the one case where text exists, because
-there is no image to return: a `HarnessError` with a single actionable sentence.
+there is no image to return: a `HarnessError` with a single actionable sentence. The
+`browserId` arm produces byte-identical post-processing — one page source differs, the page
+already exists (`src/engine/tools/browser/index.ts:618-658` runs the same `settlePage`,
+`fitScreenshot`, ceiling, and `toolMedia('', attachments)` path as the one-shot route).
 
 **The ceiling is the media profile, not the tool.** `toolMedia()` validates against
-`DOWNLOAD_ATTACHMENT_LIMITS` (`shared/attachments.ts:93`): 20 MiB per attachment, **4
-attachments**, 80 MiB total. One call therefore returns at most four images; a page taller
-than `MAX_CAPTURE_HEIGHT_CSS_PIXELS` (16,384 CSS px, `tools/browser/fit.ts:52`) tiles
-vertically into at most `MAX_TILES` (4) bands, and a fifth tile is
-`TILE_CAP_MESSAGE` — a refusal naming the limit and a section capture, never a silently
-dropped image. Lifting four is a core media-profile change, not a tool change.
+`DOWNLOAD_ATTACHMENT_LIMITS` (`src/engine/shared/attachments.ts:93`): 20 MiB per attachment,
+**4 attachments**, 80 MiB total. One call therefore returns at most four images; a page taller
+than `MAX_CAPTURE_HEIGHT_CSS_PIXELS` (16,384 CSS px, `src/engine/tools/browser/fit.ts:52`)
+tiles vertically into at most `MAX_TILES` (4) bands, and a fifth tile is
+`TILE_CAP_MESSAGE` (`fit.ts:75`) — a refusal naming the limit and a section capture, never a
+silently dropped image. Lifting four is a core media-profile change, not a tool change.
 
 **Size policy: a target, never a truncation.**
 `target = min(perCallMaxBytes || configuration.maxBytes || profile, profile)`, and the
-fitter (`tools/browser/fit.ts`) spends the cheapest, least destructive lever first: PNG at
-the requested DPR → PNG at `scale: 'css'` (1×) → JPEG q90/q80/q70/q60
-(`JPEG_QUALITY_LADDER`) at DPR then 1× → tiling, each tile fitted on its own. Nothing that
-survives the ladder is cropped away, and a tile that still misses the target fails rather
-than downsampling into mush. There is deliberately **no per-format or quality argument in
-the model schema**: the fitter decides, and no "compressed" note comes back. For v1 there
+fitter (`src/engine/tools/browser/fit.ts`) spends the cheapest, least destructive lever first:
+PNG at the requested DPR → PNG at `scale: 'css'` (1×) → JPEG q90/q80/q70/q60
+(`JPEG_QUALITY_LADDER`, `fit.ts:63`) at DPR then 1× → tiling, each tile fitted on its own.
+Nothing that survives the ladder is cropped away, and a tile that still misses the target
+fails rather than downsampling into mush. There is deliberately **no per-format or quality
+argument in the model schema**: the fitter decides, and no "compressed" note comes back. There
 is no native image dependency — Playwright's own encoders and `scale` are the levers.
 
-**Engine: lazy, pooled, and closable.** Playwright loads through
-`await import(PLAYWRIGHT_MODULE)` with a **non-literal** specifier
-(`tools/browser/playwright.ts:281`), and no module reachable from `src/engine/browser.ts`
-statically imports `playwright`, `node:fs`, `node:path` or `node:dns` — a literal import
-would both bundle a browser into the client build and make the package unimportable for a
-host that never turns the feature on. One process-level browser per LAUNCH CONFIGURATION
-key (`executablePath` / `endpoint` / `headless`) lives in a module pool shared by every
-harness; each capture opens a fresh context and closes it in `finally`, and
-`maxConcurrency` (default 2) bounds how many captures run at once. An idle browser is
-closed after `idleTimeoutMs` (default 60 s) on an `unref()`ed timer, and
-`closeScreenshotBrowsers()` (`playwright.ts:857`) is the explicit door for a test or CLI
-host that must exit promptly. Launch modes: `chromium.launch()`,
-`launch({ executablePath })`, or `connectOverCDP(endpoint)` for a browser this host already
-owns. Deployment: `yarn playwright install chromium`; a missing module or binary fails the
-**first call** with a sentence naming that command
-(`PLAYWRIGHT_INSTALL_MESSAGE`, `playwright.ts:69`) — not construction. A REJECTED launch or
+**Two engine postures on one spine: a pooled browser for one-shots, a dedicated process per
+instance.** Playwright loads through `await import(PLAYWRIGHT_MODULE)` with a **non-literal**
+specifier (`src/engine/tools/browser/playwright.ts:332`, the call at `:347`), and no module
+reachable from `src/engine/browser.ts` statically imports `playwright`, `node:fs`, `node:path`
+or `node:dns` — a literal import would both bundle a browser into the client build and make the
+package unimportable for a host that never turns the feature on. One process-level browser per
+**launch configuration** key (`executablePath` / `endpoint` / `headless`) lives in a module
+pool shared by every harness (`createScreenshotPool`, `playwright.ts:841`); each one-shot
+capture opens a fresh context and closes it in `finally`, and `maxConcurrency` (default 2)
+bounds how many captures run at once. An idle pooled browser is closed after `idleTimeoutMs`
+(default 60 s) on an `unref()`ed timer, and `closeScreenshotBrowsers()` (`playwright.ts:1075`)
+is the explicit door for a test or CLI host that must exit promptly. A **live instance is the
+opposite of all three**: it is named by the agent, held open across many calls, and expected
+to still hold its cookies, scroll position and logged-in state when the agent comes back — so
+`createPlaywrightInstanceLauncher` (`playwright.ts:1939`) starts **one Chromium per instance,
+outside the pool, with no timer of any kind**, and `idleTimeoutMs` is documented as
+pool-only (`src/engine/types/index.ts:3970-3974`). Launch modes are the same in both
+postures: `chromium.launch()`, `launch({ executablePath })`, or `connectOverCDP(endpoint)`
+for a browser this host already owns (`playwright.ts:1951-1974`, `endpoint` winning over
+`executablePath`). Deployment: `yarn playwright install chromium`; a missing module or binary
+fails the **first call** with a sentence naming that command
+(`PLAYWRIGHT_INSTALL_MESSAGE`, `playwright.ts:80`) — not construction. A REJECTED launch or
 `connectOverCDP` keeps that sentence and appends the browser's own reason, whitespace-collapsed
 and cut at 200 characters (`… (the browser said: …)`), because "the binary is there and cannot
 start here" needs the diagnosis while the remedy stays the same; the module-missing path stays
 the bare sentence.
 
-**Security: every request is gated, not only the top-level URL.** A browser is a wider
-SSRF surface than `fetch` — it loads subresources, follows redirects and runs page script —
-so `context.route('**/*')` installs a gate BEFORE navigation: `about:`/`data:`/`blob:` are
-allowed, `http(s)` is refused for private/loopback/link-local/metadata addresses (this
-path value-imports only `fetchableUrl`, `isPrivateHost` and `resolvePublicHost` from
-`tools/webfetch/request.ts`), `file:` is allowed only in `file` mode and only inside the
-file's own directory, and any other scheme is aborted. `safeFetchUrl` is deliberately NOT
-called anywhere on it: that helper composes `fetchableUrl` with an UNCONDITIONAL
-private-host refusal and knows nothing about `allowedHosts`, so calling it would make an
-`allowedHosts` entry for a private host impossible — the allowlist must outrank the
-private-host posture, and that ordering is exactly what the gate does (`playwright.ts:544-558`
-asks `isHostAllowed`, then `allowPrivateHosts`, then `isPrivateHost`, then the
-resolved-address verdict), with the tool body taking the URL shape from `fetchableUrl` and
-the verdict from the same pair (`tools/browser/index.ts:580-586`). The blunt override is
-`allowPrivateHosts: true`; `allowedHosts` (an exact host or `*.suffix`, and
-`*.example.com` does NOT match the apex) is the targeted one that keeps "screenshot my dev
+**What `close()` means, MEASURED on the installed build.** The launcher's block comment
+(`src/engine/tools/browser/playwright.ts:1815-1828`) records the three facts every teardown
+claim rests on — Playwright 1.65.1 with chromium-1255, probe
+`Temp/t1-browser/cdp-close-probe.ts`: on the `chromium.launch()` posture `close()`
+force-quits the Chromium we started, the process is gone and `disconnected` fires; on
+`connectOverCDP` it **closes every context THIS connection created and disconnects, while the
+host's browser process keeps running** (measured: the pid was alive 1.5 s later), so a
+`kill` of a CDP-backed instance means "this instance is gone", which is what the tool
+reports — a browser the operator started is not ours to kill; and `close()` twice resolves,
+which is what `dispose()` and `kill()` racing each other depend on. A live instance also
+answers real user events: `context.on('page')` closes an unhandled popup and
+`page.on('dialog')` dismisses a modal nobody is there to answer (`playwright.ts:2034-2049`),
+and typing goes through `pressSequentially` (one real `keydown`/`input`/`keyup` per
+character) with a named-sentence refusal on a build that has neither that nor `type`
+(`playwright.ts:1921-1935`).
+
+**Session-owned instances: one id space, a cap, and three deaths.**
+`createBrowserInstanceRegistry` (`src/engine/tools/browser/instances.ts:264`) mints
+`browser-N` ids (`:386`) whose shape the schema states as `^browser-[0-9]+$`
+(`BROWSER_ID_PATTERN`, `src/engine/tools/browser/index.ts:169`) — so a model that invents an
+id is refused by the schema rather than by an opaque registry lookup. The cap counts
+in-flight launches as well as live entries (`entries.size + launching >= maxInstances`,
+`:364`), because a parallel burst of `start` calls is exactly the race a counter checked
+after the fact would miss, and it refuses with a sentence that names the remedy
+(`kill`/`killAll`, `:365-367`); a nonsense `maxInstances` floors to 1 rather than reading
+"unbounded" (`:271-278`). A start on a disposed harness is refused outright — "a disposed
+harness does not re-spawn browsers" (`:360-362`, and the same refusal after a launch that
+resolved late at `:413-417`), the doctrine in one line. An instance dies
+in exactly three ways, and each one evicts the entry once through a single `evicted` flag so
+a double death cannot corrupt the live count (`:248-257`, `:306-308`, and the guard at the top of
+`closeEntry`, `:344-347`): the agent's `kill`/`killAll` (`:504-521`, `killAll` closing in
+parallel on purpose so a hung renderer does not make the others wait), the harness's
+`dispose()` (`:626-648`, idempotent and never throwing — `harness.dispose()` runs it from a
+teardown `finally`, where a throw would replace the teardown it belongs to), and Chromium's
+own `disconnected` event, which the handle forwards (`playwright.ts:2263-2269`) into eviction
+(`instances.ts:423-426`) so a browser that dies by itself leaves an id that fails with a
+sentence naming it (`unknownIdFailure`, `:126`, thrown by `requireEntry`, `:330-339`). A `kill` of
+an id that is already gone is therefore a FAILURE, not a no-op: an agent holding several
+instances has to be told which one to re-open, and a silent success would leave it driving a
+page that is not there.
+
+**Who may carry `browserId`, and who may not.** A live instance IS a SOURCE, not a modifier
+(`:677-685` states it): the schema's four-arm `oneOf` (`:415-424`) makes `browserId` the
+fourth way to name a page, and the tool body repeats the count for the doors that skip schema
+validation (`:686-700`) with three sentences — "none", "more than one", and a malformed id —
+because a model that sees one string for both cases cannot tell which argument to drop. The
+arguments that describe HOW a page should be rendered are then refused beside an id
+(`:743-772`): `baseUrl`, `viewport`, `waitUntil` and `colorScheme` all describe a page being
+loaded, and the instance is already on its page; the rule they follow is stated at
+`:735-741` — an argument that would be silently ignored is worse than a refusal, because the
+model believes it took effect. `fullPage`, `waitForSelector`, `delayMs`, `timeoutMs` and
+`maxBytes` DO apply (`:740-741`, passed through at `:767-771`), because they say when to look
+and how big the image may be. The three instance tools refuse to run without a registry
+(`requireInstances`, `:525-532`): a source row can be registered without the toolset, and the
+honest answer then is a sentence, not a `TypeError`. `userClick` and `userType` report the url
+and title AFTER the action (`UserClickResult` / `UserTypeResult`,
+`src/engine/types/index.ts:4107-4118` / `:4122-4128`), because a click can navigate and the model needs
+the new address to decide what to capture next.
+
+**Security: every request is gated, not only the top-level URL.** A browser is a wider SSRF
+surface than `fetch` — it loads subresources, follows redirects and runs page script — so a
+route gate installs BEFORE navigation: `about:`/`data:`/`blob:` are allowed, `http(s)` is
+refused for private/loopback/link-local/metadata addresses (this path value-imports only
+`fetchableUrl`, `isPrivateHost` and `resolvePublicHost` from `src/engine/tools/webfetch/request.ts`),
+`file:` is allowed only in `file` mode and only inside the file's own directory, and any other
+scheme is aborted. `safeFetchUrl` is deliberately NOT called anywhere on it: that helper
+composes `fetchableUrl` with an UNCONDITIONAL private-host refusal and knows nothing about
+`allowedHosts`, so calling it would make an `allowedHosts` entry for a private host impossible
+— the allowlist must outrank the private-host posture, and that ordering is exactly what the
+gate does (`src/engine/tools/browser/playwright.ts:588-601` asks `isHostAllowed`, then
+`allowPrivateHosts`, then `isPrivateHost`, then the resolved-address verdict), with the tool
+body taking the URL shape from `fetchableUrl` and the verdict from the same pair
+(`src/engine/tools/browser/index.ts:814-831`). The blunt override is `allowPrivateHosts: true`;
+`allowedHosts` (an exact host or `*.suffix`, and `*.example.com` does NOT match the apex —
+`isHostAllowed`, `playwright.ts:492`) is the targeted one that keeps "screenshot my dev
 server" an explicit host decision. Service workers are blocked so they cannot bypass the
 route, dialogs are dismissed, downloads cancelled and popups closed, and no harness
-environment variable or credential enters the context. The **DNS-rebinding residual is
-stated fail-open**, in the tool description and here: a public name whose address is
-private is refused whenever names can be resolved here, but a resolver failure is not a
-private verdict, and the second resolution is not the last hop a browser takes. Two
-further residuals are process-level, and the operator owns both: the browser **process**
-inherits the server's environment on `chromium.launch()` (Chromium honours e.g.
+environment variable or credential enters the context. The instance posture reuses every
+primitive rather than forking the policy: the same `createAddressResolver`
+(`playwright.ts:439`, and the toolset now really builds ONE — `createBrowserToolset`
+computes `options.resolver ?? createAddressResolver(configuration.dns)` at
+`src/engine/tools/browser/index.ts:1685` and hands the same factory to the registry and to
+`createScreenshotTool` via `ScreenshotToolOptions.resolver` (`:545-551`, `:1694`), which is what
+the "one DNS stub, one cache, one verdict per host for both postures" line at `:1654-1657`
+promises; before 2026-11-29 (review F5) that sentence described an intention the code did not
+keep — the registry built its own resolver and the screenshot tool built a second one, so a
+capture's top-level check and an instance navigation could ask two caches about one host),
+the same `gatePageUrl` for the navigation
+itself (`src/engine/tools/browser/instances.ts:376-384` for a start and `:455-460` for every
+navigation, with `label: 'browser'` so the sentence names the tool the model is holding), and a
+per-instance `createScreenshotRouteGate` (`src/engine/tools/browser/playwright.ts:653`) installed
+before the first navigation (`playwright.ts:2051-2078`, route at `:2066`). One deliberate
+difference: an instance's route gate records the FIRST refusal and turns it into the navigation's
+failure (`:1985-2002`, translated at `:2109-2110`),
+because a live page whose committed URL is outside the policy would let the model click a
+page the policy never approved; a one-shot capture can instead settle and re-read (the same
+write on that door is at `:1698`, and it never fails the capture — which is why a refused
+subresource on a one-shot render is invisible unless the fit fails). The **DNS
+rebinding residual is stated fail-open**, in the tool description and here: a public name
+whose address is private is refused whenever names can be resolved here, but a resolver
+failure is not a private verdict, and the second resolution is not the last hop a browser
+takes. Two further residuals are process-level, and the operator owns both: the browser
+**process** inherits the server's environment on `chromium.launch()` (Chromium honours e.g.
 `HTTP_PROXY`), even though the fresh context carries no cookies, storage or headers and no
-harness configuration — no keys, no `env` — is passed in, so environment hygiene at the
-process level is a deployment concern; and `closeScreenshotBrowsers()` and the idle-close
-close a browser obtained through `connectOverCDP` too, which on some Playwright versions
-terminates the operator's own Chromium, so a CDP-endpoint host that must not be closed
-cannot rely on the pool's idle timer (tests and CLI hosts calling
-`closeScreenshotBrowsers()` control this themselves).
+harness configuration — no keys, no `env` — is passed in; and a CDP host whose browser must
+not be closed cannot rely on the pool's idle timer, for the measured reason above.
 
-**Server wiring.** `src/server/harnesses/browser.ts` builds the catalogue row (group
-`Browser`) and it is **always listed**, in both opt-in states, because `ToolAvailability`
-has no `'disabled'` arm: the two fixes are carried by the HINT —
-`BROWSER_UNCONFIGURED_HINT` (the flag is off) and `BROWSER_ENGINE_MISSING_HINT` (the flag
-is on and `playwright` cannot be resolved). No `environment` key is emitted: no variable
-enables this row. An `available` state is advertised only when the synchronous
-`createRequire(import.meta.url).resolve('playwright')` probe passes, and a callable `tool`
-is attached under exactly the same condition — an `available` row with no engine would
-promise a capability the machine cannot run. The probe deliberately stops at module
-resolution: `chromium.executablePath()` needs the module's async initializer, and
-"no local binary" is not "cannot render" for a host using `endpoint` (CDP).
+**What the gate does not see, and what the tool then says (2026-11-29 review, F2/F4).** The gate
+judges the address a REQUEST asks for. It does not judge the address a server answers with: a
+302 out of an allowed host into a refused one is followed by Chromium below the route handler,
+and that was MEASURED, on both doors — `Temp/t6-review/probe-c-live.ts` recorded the refused
+host's server serving the hop for the live instance AND for the pre-existing pooled `screenshot`
+door, so the hole is a shared gate limit rather than something the instance family introduced.
+Hardening it means re-checking every redirect hop inside the gate, which is a gate change for
+its own pass; what this pass fixed is the SENTENCE. The configured browser description used to
+claim the private-address rule applied "for the page AND for every subresource it loads" and
+nothing more (`browserDescriptionFor`, `src/engine/tools/browser/index.ts:1223-1233`); it now
+names the residual and tells the model what to trust instead ("the url a call reports is the
+fact, not the url you asked for"), mirrored in the fallback copy
+(`src/engine/tools/runtime/browser.tool.ts:18`) and in the generated manifest.
+
+The second half of the same finding is the one that bit agents. A gate abort does not always
+fail the verb that caused it: clicking an anchor to a refused host, or typing and pressing Enter
+into a form that submits there, returns from Playwright with NO error — the click landed — while
+the page underneath becomes `chrome-error://chromewebdata/`, which loses the cookies, the scroll
+position and the form state the instance was opened to keep. The launcher therefore records the
+gate's first refusal PER OPERATION: `beginOp()` opens the window at the start of every verb that
+can move the page (`src/engine/tools/browser/playwright.ts:2000-2002`, called by `navigateTo`,
+`click` and `type`), the route handler writes it on an abort (`:2071`), and the handle
+exposes it as `blockedNavigation()` (`:2254`, optional on `BrowserInstanceHandle` so a hand-written
+fake stays a one-liner). `src/engine/tools/browser/instances.ts` reads it AFTER `title()` and adds
+a `blockedNavigation` clause to the results of `start`, `navigate`, `userClick` and `userType`
+(`blockedNavigationNote`/`blockedNavigationOf`, `:130-164`; the tool layer forwards it verbatim at
+`src/engine/tools/browser/index.ts:1370-1376` and `:1400-1406`). Two honesty rules are in the wording:
+it names the RULE, never the refused URL (a refused internal address must not leak through a row
+whose posture is that the model does not probe the network), and it does not claim the page is
+dead — a refused stylesheet leaves a working page, hence the conditional clause. The field is
+ABSENT when nothing was refused, so every pre-existing result shape is byte-identical. ONE TIMING
+RESIDUAL, stated rather than fixed (2026-11-29 final review): the refusal is recorded when the
+refused REQUEST arrives, and the page schedules that arrival, so on `userClick`/`userType` it can
+land after the verb has already resolved and the clause rides the NEXT call's result instead — the
+field is BEST-EFFORT on those two doors, while the `start`/`navigate` leg is deterministic because
+`waitUntil: 'load'` settles only after every request that navigation started has been judged
+(the window itself is `playwright.ts:2000-2002`, written by the route at `:2071`). Measured,
+not reasoned: the real-Chromium suite already proves the wiring, because
+`src/engine/tools/browser/instances.smoke.test.ts` starts a page on the allowed host whose
+stylesheet uses the refused `localhost` spelling, and that `start` now returns
+`blockedNavigation: "the browser refused a request this call triggered: the address is private or
+loopback, …"` where it used to return a clean `{id,url,title}`. (A wording wrinkle that pass did
+NOT change: the gate's shared reason strings say "which **screenshot** refuses unless…", so on the
+instance doors the clause names its sibling tool. Renaming them re-pins
+`src/engine/tools/browser/route-gate.test.ts:53-56` and is a copy edit for its own pass.)
+
+**Server wiring.** `src/server/harnesses/browser.ts` builds **one catalogue entry carrying all
+four rows** (`createBrowserCatalogueRows` `:319-405`, the one name list every consumer means
+at `:127-132`) in group `Browser`, and the availability verdict is computed ONCE for all four
+(`browserAvailabilityFor` `:274-317`: a host without Chromium can neither render nor click). It is
+**always listed**, in both opt-in states, because `ToolAvailability` has no `'disabled'` arm: the
+fixes are carried by the HINT — `BROWSER_UNCONFIGURED_HINT` `:111` (flag off),
+`BROWSER_ENGINE_MISSING_HINT` `:117` (flag on, `playwright` unresolvable) and, since 2026-11-29,
+two `available`-but-unverified sentences: `BROWSER_LOCAL_UNVERIFIED_HINT` `:226`,
+`BROWSER_ENDPOINT_UNREACHABLE_HINT` `:235`, `BROWSER_ENDPOINT_PENDING_HINT` `:245`. No
+`environment` key is emitted: no variable enables these rows. A callable `tool` is attached only
+when the module leg passes (`:345-348`, gated on `availability.state`, and the comment there
+explains why a DEAD endpoint keeps its tools) — an `available` row with no engine would promise a
+capability the machine cannot run.
+
+**What the startup capability probe checks — and what it refuses to do (2026-11-29).** The probe
+used to stop at the module resolve, which was the whole answer until the family grew a second
+launch posture: `isPlaywrightInstalled()`
+(`src/server/harnesses/playwright-probe.ts:54`, a synchronous
+`createRequire(import.meta.url).resolve('playwright')`, re-exported at `browser.ts:210-216`)
+settles "is the engine installed" and NOTHING else, so a deployment that shares a running
+Chromium (`browser: { endpoint }`) advertised a clean `available` while its Chromium was down,
+and the operator learned that from the first tool call. `browserAvailabilityFor` therefore takes
+the launch configuration as well as the opt-in and answers **per posture**:
+- **endpoint posture** → an async reachability probe: `GET /json/version` on the endpoint's port,
+  the same question `connectOverCDP` asks first, so ANY HTTP answer (200, 401, 404) proves a
+  process is listening (`probeBrowserEndpoint` `:200-245`, `cdpOriginOf` `:164-184` normalises
+  `ws://`, `wss://`, `http(s)://` and bare `host:port`, and drops the websocket path). Budget
+  2 000 ms (`:125`), verdict cached per endpoint for 30 s (`:130`), one probe per endpoint while
+  one is in flight (`endpointVerdicts` `:152`, `endpointProbes` `:156`, and `endpointProbeCurrent`
+  `:249-255` refuses to start a probe a running one or an unexpired verdict already answers), and
+  the settled answer readable synchronously (`browserEndpointVerdictOf` `:260-261`) — which is
+  what the catalogue needs, because
+  `createToolCatalogue` (`../harnesses/index.ts`) is synchronous and cannot await a socket. So
+  the FIRST read starts the probe and prints the pending hint, and a read whose verdict has aged
+  past the TTL replaces it in the background (`browserAvailabilityFor` `:274-317` — the verdict
+  read is `:297`, the pending arm `:302-306`, the unreachable arm `:314-316`; nothing here throws,
+  because `refreshBrowserEndpointProbe` `:267-278` is fire-and-forget and `probeBrowserEndpoint`
+  never rejects — a malformed endpoint settles `reachable: false` with
+  `detail: 'malformed-endpoint'` and stays an `available` row carrying that hint). **KNOWN LIMIT
+  (2026-11-29 final review): in every
+  shipped wiring that verdict is a build-time snapshot.** `createToolCatalogue()` is called ONCE
+  per process there (`src/server/cli/serve.ts:83`, and `src/server/api.ts:1090` as a default
+  parameter) and neither launcher passes browser rows at all, so what an operator reads is the
+  answer the build produced: the first row after boot carries the pending hint, and a row built
+  while the endpoint was down keeps its `ECONNREFUSED` hint until the rows are REBUILT — the TTL
+  serves a host that rebuilds rows per read, not a row this server already printed
+  (`src/server/harnesses/playwright-probe.ts:110-120` states the same limit where the TTL is
+  defined, and `src/server/harnesses/browser.test.ts` pins the sentence that says so).
+- **local launch posture** → reported UNVERIFIED. Nothing here launches a browser to find out
+  whether one would start.
+
+**Why no probe ever spawns a browser.** That is the design, not a gap: a launch proves "a binary
+was unpacked today" and goes stale with the next image, while costing a real Chromium per boot;
+it says NOTHING about the endpoint posture, where `endpoint` WINS over `executablePath`
+(`../../engine/types/index.ts:3959`) precisely so a shared browser is not duplicated — a launch
+probe would leak the process the posture exists to avoid; and a launch is the TOOL, so a
+capability probe that runs it could not be cheap at startup (`search` costs a key check, `fetch`
+costs nothing, and the browser row keeps that shape). A missing local binary therefore stays
+where it always was: the first call, which fails with the install command, with the same sentence
+stated in advance by `BROWSER_LOCAL_UNVERIFIED_HINT`. `clearBrowserEndpointVerdicts` `:282-285` is the
+seam that keeps the endpoint arms order-independent (`../harnesses/playwright-probe.test.ts` runs
+them against real loopback servers, `../harnesses/browser.test.ts` against seeded verdicts).
+A DEAD endpoint keeps its callable tools on purpose: the verdict is one moment in time, and
+removing the rows would need a restart to restore a browser that came up by itself — which is
+what the posture is for. THE RESIDUAL: the probe gates the catalogue ROW, not the harness
+registration, so a live harness with `toolbox.browser: true`
+(`src/server/harnesses/toolbox.ts:923` `useBrowser`) registers the four doors on the opt-in
+alone, and on a host without the module the model can still reach a door and get the install
+sentence at call time.
+The same four rows are in the generated data manifest the browser build reads
+(`src/engine/core/tool-manifest.ts:2613`/`:2790`/`:2878`/`:2945`, 38 rows in that table), so a
+process that cannot scan still lists and loads them.
 `toolbox.browser` (default **false**, and NOT `?? sharedToolbox` — see the loud comment at
-`src/server/harnesses/toolbox.ts` `useBrowser`) drives registration, `declaredToolboxNames`
-projects `screenshot` into the card's `environmentTools`, and `CORE_ENVIRONMENT_TOOL_NAMES`
-carries the name so an enabled host's card advertises the row it can really run.
-`harnessBootSignature` and the lane blueprint (`LaneToolboxPosture.browser`) both state it;
-the wire carries a BOOLEAN because a launch posture may hold a `capture`/`dns.lookup`
-function, so a lane replica re-enables the row on Chromium **defaults** rather than
-guessing a posture it cannot receive — and a restored registry card does the same
-(`registry.ts` `recordToolbox`): the durable record states only that `screenshot` exists,
-so a card that booted with `browser: { allowedHosts: [...] }` comes back **enabled but
-relaxed** (the allowlist is gone). Restoring the full object is a direct-factory feature
-(a host-supplied `HarnessPreset` or a boot card keeps its posture), and widening the record
-schema for it would be a contract change.
+`src/server/harnesses/toolbox.ts:913-916` `useBrowser`) drives registration; its boot chain
+is stated-wins with a FALSE floor and keeps an inherited OBJECT as the card's value
+(`src/server/harnesses/boot.ts:586-606`), and a card that lists NONE of the four names forces
+`false` even on a browser-on deployment. `CORE_ENVIRONMENT_TOOL_NAMES`
+(`src/server/harnesses/toolbox.ts:271-274`) carries all four so an enabled host's card
+advertises the rows it can really run, and the seven shipped preset cards list all six
+environment names (`src/server/harnesses/presets.ts:229`). `harnessBootSignature` and the
+lane blueprint both state the posture; the wire carries a BOOLEAN because a launch posture may
+hold a `capture`/`dns.lookup` function, so a lane replica re-enables the rows on Chromium
+**defaults** rather than guessing a posture it cannot receive. Workers route them locally:
+`LOCAL_RUNTIME_METHODS` (`src/server/workers/capability.ts:475-486`) lists
+`screenshot`/`browser`/`userClick`/`userType` as harness-lane methods, never `proxy`.
+
+**Restore: an instance is not snapshot state, and nothing respawns one.** The snapshot carries
+the conversation, the tool-discovery state and the created-tool registry — never a browser:
+`src/engine/core/snapshot.ts` has no browser field, and no `BrowserToolConfiguration` value
+serialises an instance. So a restored harness starts with an EMPTY registry, and a
+`browser-1` quoted by the restored transcript answers with the `instance_not_found` sentence
+until the model calls `browser start` again. That is the honest outcome, and it is why the
+family declares `sessionBound: true`: the ids resolve only inside the harness that minted
+them. The same record-schema rule bites on the harness-CARD side: the durable record states
+only that the browser rows EXIST, so a
+card that booted with `browser: { allowedHosts: [...] }` comes back **enabled but relaxed**
+(`src/server/harnesses/registry.ts:1369-1389`): the rows work, the allowlist is gone, because
+the posture object was never part of the record schema. Restoring the full object is a
+direct-factory feature — a host-supplied `HarnessPreset` or a boot card keeps its posture —
+and widening the record schema for it is a contract change. What a session RESET does not do
+is close a browser: `harness.reset()` (`src/engine/harness.ts:19793`) clears conversations,
+the enabled set and the session stores, and the toolset closure was built once at
+construction (`:7274`), so a logged-in page survives a reset even though the transcript that
+found it is gone.
+
+**Session death, and lane death.** `harness.dispose()` runs the registry through
+`harnessDisposers` (`src/engine/harness.ts:2363-2391`, pushed at `:7276` with the label
+`browser-instances`) in REVERSE registration order, swallowing both a synchronous throw and a
+rejected promise so a Chromium that ignores `close()` cannot turn a teardown into an
+unhandled rejection. The emit is synchronous by contract, so the Playwright closes are
+fire-and-forget IN PROCESS; a host that needs them FINISHED before it exits awaits the
+process-wide `closeBrowserInstances()` (`src/engine/tools/browser/instances.ts:683-697`,
+re-exported from `src/engine/harness.ts:20248`) — which is exactly what the lane worker does:
+its dispose frame `await`s `closeOwnedBrowsers()` (`src/server/workers/lane-worker-loop.ts:1993-2010`,
+budget `BROWSER_TEARDOWN_BUDGET_MS` 2 s at `:1961`) before `process.exit(0)` (`:2339-2341`),
+so a lane that dies mid-navigation never leaves an orphaned Chromium behind. THAT await is now
+PINNED offline (2026-11-29 review): `closeOwnedBrowsers` and its budget are exported, and
+`src/server/workers/lane-worker.test.ts` starts an instance through a fake launcher, calls the
+teardown, and asserts the instance closed and `size()` went to zero, that a second call is a
+no-op, and that a Chromium which never answers `close()` still lets the teardown settle inside
+the budget (`budgetMs` is a parameter for exactly that test, so the suite does not wait two
+seconds). The pool's `closeScreenshotBrowsers()` is NOT observable that way: the shared pool
+fixes its module loader at import time, so no test seam can put a fake browser behind it — the
+honest record is that the instance leg is pinned, the pool leg is pinned only by
+`screenshot`'s own pool tests and by `Temp/t6-review/probe-e-exit.ts`, which measures the
+process-level claim ("an un-awaited exit leaves the Chromium alive") against real processes.
+The registry's
+`dispose()` and the pool's `closeScreenshotBrowsers()` are siblings, not one function: an
+instance set and a capture pool have different owners, and merging the doors would couple a
+session's `kill` to every other session's pooled browser.
+
+**The `sessionBound` flag IS the REST gate for these rows — since 2026-11-29.** All three
+instance rows declare `sessionBound: true` (`browser.tool.ts:92-113` states the reasoning and
+the scope) because the ids they mint resolve only inside the harness that minted them and there
+is no standalone body a session-less call could run. Two things had to line up for the flag to
+mean anything at the door, and the browser family is the one family where they do. First, the
+flag has to reach the `CatalogueEntry` the 403 reads (`src/server/api.ts:2911`). Most rows are
+turned into entries by `entryOf` (`src/server/harnesses/index.ts:240-248`), which snapshots
+`name/group/tool/description/tags/visibility/parameters` and NOTHING else — which is why
+`download`'s flag, honest as it is, gates nothing. The four browser rows bypass `entryOf`:
+`createBrowserCatalogueRows` returns entry LITERALS and `src/server/harnesses/index.ts:316-323`
+pushes them into `entries` unchanged, so a field the row builder sets is a field the door can
+read. Second, the row builder has to set it, and `src/server/harnesses/browser.ts` now puts
+`sessionBound: true` on `browser_start`, `browser_click` and `browser_type` UNCONDITIONALLY —
+regardless of whether the harness was even built with `browser: true`, because an un-built
+family's row is no more callable without a session than an idle one, and a row that lies about
+session-ness is worse than a row that refuses. `browser_screenshot` deliberately keeps the flag
+off: its one-shot capture takes a URL, not an instance id, so it really is session-independent,
+and a host that exposes only `browser_screenshot` still gets it with the opt-in `off`.
+What the flag then buys, MEASURED end-to-end through the real route handler
+(`Temp/t7-fixes/probe-f3-route.ts`, run with `yarn vite-node`): with `UNDERLOAD_BROWSER_TOOLSET`
+unset (`'off'`), `GET /api/v1/tools` reports `session_bound: true` for the three instance rows
+and `false` for the screenshot row; `GET /api/v1/tools/browser_start` reports
+`execution.scope: 'session_required'` with `manual: true` (the row keeps its `tool`, because
+`entry.tool` is what the callable map and the call path are keyed on —
+`src/server/harnesses/index.ts:312`, then `src/server/api.ts:2924-2938` — so dropping it would
+delete the row's callability rather than gate it); and `POST /api/v1/tools/browser_start` with
+no session answers **403** naming the session route. Before the flag, that POST answered 200
+`ok:false` for a bad body — and a valid body answered
+`{"ok":true,"result":{"id":"browser-1","url":"about:blank","title":""}}` in 218 ms: the shared
+server engine spun up an orphan Chromium no session owned and no session's dispose could find,
+which was the real defect the declaration papered over. Both halves are on record
+(`Temp/t7-fixes/probe-f3-before.log`, `Temp/t6-review/probe-f-catalogue.ts`).
+
+**Two seams, one purpose: a test never needs a browser.** `screenshot`'s `capture` seam
+(`BrowserToolConfiguration.capture`, `src/engine/types/index.ts:4002`) replaces the render engine
+entirely; the instance half mirrors it with `launch` (`:4003-4013`), and `createBrowserToolset`
+passes both through (`src/engine/tools/browser/index.ts:1618-1651`). With `launch` supplied,
+the registry never loads Playwright at all: it parks whatever the factory returns under a
+`browser-N` id and drives it through `navigate`/`click`/`type`/`capture`, which is how the
+offline suite pins the whole lifecycle — cap, id minting, eviction, teardown — and how
+`src/engine/tools/browser/instances.smoke.test.ts` pins what a fake cannot: one id surviving
+start → navigate → type → click → capture on a real page, the `start` viewport being the pixels
+`screenshot browserId` answers (read from the PNG's own IHDR), a loopback refusal that costs no
+Chromium, and a browser that exits ON ITS OWN. The two seams are deliberately independent:
+`capture` says nothing about instances, because a `browserId` capture runs on the instance
+subsystem — the page it photographs is a page that already exists.
 
 **Direct-route limitation.** The manual HTTP tool route (`POST
-/v1/harness/tools/screenshot/executions`) peels the envelope and answers
-`ToolMediaDescriptor[]` — **a remote HTTP agent does not receive the pixels.** The image is
-a transcript/model channel, not a REST byte channel; a byte route is a separate contract
-change, not a flag on this one. The `toolMedia` path that does deliver is the model one:
-`deliverTask` → `unwrapToolResult` → the transport's post-block flush.
+/v1/harness/tools/{name}/executions`) peels the envelope and answers `ToolMediaDescriptor[]` —
+**a remote HTTP agent does not receive the pixels.** The image is a transcript/model channel,
+not a REST byte channel; a byte route is a separate contract change, not a flag on this one.
+The `toolMedia` path that does deliver is the model one: `deliverTask` → `unwrapToolResult` →
+the transport's post-block flush.
 
-Cross-references: `src/engine/tools/browser/{index,playwright,fit}.ts`,
-`src/engine/tools/runtime/screenshot.tool.ts`, `src/server/harnesses/{browser,toolbox,boot,
-registry}.ts`, `src/server/workers/{capability,protocol}.ts`,
-`docs/tasks/2026-11-28-screenshot-tool.md` (the spec), and the tests
+Cross-references: `src/engine/tools/browser/{index,playwright,instances,fit}.ts`,
+`src/engine/tools/runtime/{screenshot,browser,userClick,userType}.tool.ts`,
+`src/server/harnesses/{browser,index,core,boot,registry,toolbox,presets,playwright-probe}.ts`,
+`src/server/workers/{capability,lane-worker-loop}.ts`, `src/server/api.ts`,
+`docs/tasks/2026-11-28-screenshot-tool.md` (the one-shot spec) and
+`docs/tasks/2026-11-29-browser-tool.md` (the live-instance family), and the tests
+`src/engine/tools/browser/{instances,instance-tools}.test.ts`,
+`src/engine/tools/browser/screenshot-live.test.ts`,
+`src/engine/tools/browser/instances.smoke.test.ts`, `src/engine/harness.instances.test.ts`,
 `src/server/harnesses/browser.test.ts` / `src/server/workers/capability.test.ts`.
 
 ---
@@ -8242,7 +8558,7 @@ table.
 | `GET /v1/harness/agents` | Trusted agent registry (`AgentDescriptor[]` rows), **paged** |
 | `GET /v1/harness/tools` | The host-wide catalogue, **paged**: session-bound core entries (`group: 'Core tools'`, `sessionBound: true`) plus every directly callable tool (including the core file tools); `search` always present with `availability` |
 | `GET /v1/harness/tools/:id` | One catalogue entry with its argument schema. CORRECTED IN PLACE 2026-11-11: this row replaces the deleted `GET /api/tools/bootstrap` alias ("the list the root bootstrap document carries") — the boot document carries no catalogue any more |
-| `POST /v1/harness/tools/:id/executions` | `{ parameters }` (the only accepted body field) → `200 { ok, result \| error, duration_ms, panels?, media? }`, run against the DEPLOYMENT catalogue with no session. A `sessionBound` name is a `403` naming the session route (`src/server/api.ts:2572-2574`); a listed-but-unconfigured tool is `200 { ok: false, error, duration_ms }` carrying the catalogue hint (`:2587-2589`); an unknown name is `404` whatever the body. CORRECTED IN PLACE 2026-11-11: the deleted `POST /api/tools/:name` route took `sessionId` in the BODY instead. See the R8/N4 note below |
+| `POST /v1/harness/tools/:id/executions` | `{ parameters }` (the only accepted body field) → `200 { ok, result \| error, duration_ms, panels?, media? }`, run against the DEPLOYMENT catalogue with no session. A `sessionBound` name is a `403` naming the session route (`src/server/api.ts:2911-2915`); a listed-but-unconfigured tool is `200 { ok: false, error, duration_ms }` carrying the catalogue hint (`:2926-2928`); an unknown name is `404` whatever the body. CORRECTED IN PLACE 2026-11-11: the deleted `POST /api/tools/:name` route took `sessionId` in the BODY instead. See the R8/N4 note below |
 | `GET /v1/harness/sessions/:id/plugins` | ONE conversation's plugin rows, **paged** by the global read's rules (`limit`/`cursor`/`q`; the catalogue itself is not session state — every store is seeded from the same generated manifest, so rows and defaults are identical and only the resolved `enabled`/`values` differ). Identity FIRST: an unknown session is a `404` before any paging parameter is read (`src/server/api.ts:2771`). `X-Harness-Revision` is that session's OWN store counter — 0 until this session accepts a `PATCH`, one bump per accepted write, and it never moves the template counter or vice versa |
 | `GET /v1/harness/sessions/:id/plugins/:plugin_id` | One row of that conversation's store (`src/server/api.ts:2834`) |
 | `PATCH /v1/harness/sessions/:id/plugins/:plugin_id` | `{ settings }` → `{ plugin }`, write-anytime: no idle gate and no `409` path at all, because a settings write moves no registration and removes no schema the model was promised — the same reason the session TOOL switch (`enabled`-only `PATCH …/tools/:tool_id`) is write-anytime since the withheld set; `assertIdleForToolMutation` (`src/server/api.ts`) now gates only the tool writes that replace or remove an implementation (a source/metadata PATCH, and `DELETE`). Unknown session/plugin is `404` BEFORE the body is read; an unknown key, a wrong type or an out-of-range value is the store's `400`, thrown before it mutates, so a refused patch is a no-op on this conversation. Durable before the answer, and honoured from this session's next turn (`src/server/api.ts` `patchSessionPlugin` → `SessionStore.updateSessionPluginSettings`, `src/server/sessions.ts`) |
@@ -8489,8 +8805,8 @@ demand-discovered, not declared). What that flag does NOT do is gate this tool:
 `POST /v1/harness/tools/download/executions` still reaches the entry, because the
 server's 403 gate (`src/server/api.ts:2911`) reads `sessionBound` off a
 `CatalogueEntry`, and only the harness-owned rows built by
-`src/server/harnesses/core.ts:87` carry one — a package-preset row is built by
-`src/server/harnesses/index.ts:195`, which copies metadata only. A sessionless call
+`src/server/harnesses/core.ts:126-127` carry one — a package-preset row is built by
+`src/server/harnesses/index.ts:240-248`, which copies metadata only. A sessionless call
 therefore answers 200 `ok:false` with the tool's own refusal
 ("download needs a session…") instead of running a transfer that can only fail, and
 moving that refusal to the door (403 plus `execution.scope: 'session_required'` on

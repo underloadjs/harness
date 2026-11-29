@@ -46,6 +46,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+    BROWSER_UNCONFIGURED_HINT,
     createHarnessRegistry,
     createToolCatalogue,
     createWebSearchCatalogueEntry,
@@ -182,10 +183,10 @@ const AGENT_NAMES = [
 
 // The whole catalogue, in the order the route emits it: the harness-owned core rows,
 // then the package/app tools, then the environment-backed rows (search, fetch, then the
-// catalogue's Browser row). Each of those three appears EXACTLY ONCE: `createCoreToolEntries()`
-// drops the activations that already have their own catalogue row
+// catalogue's four Browser rows). Each of those appears EXACTLY ONCE:
+// `createCoreToolEntries()` drops the activations that already have their own catalogue row
 // (./harnesses/core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`), so the core/collection split
-// for `screenshot` is the same one `search` and `fetch` already use.
+// for the browser family is the same one `search` and `fetch` already use.
 const TOOL_NAMES = [
     'toolRegistry',
     'toolRequest',
@@ -229,13 +230,19 @@ const TOOL_NAMES = [
     'textSummarize',
     'search',
     'fetch',
-    // The catalogue's third environment-backed row is appended LAST by
-    // `createToolCatalogue` (./harnesses/index.ts:283-300) — listed in both states,
+    // The catalogue's third environment-backed group is appended LAST by
+    // `createToolCatalogue` (./harnesses/index.ts) — listed in both states,
     // callable only with the `browser` opt-in plus an installed `playwright`
-    // (./harnesses/browser.ts). This is the ONE `screenshot` row in the list: the core
-    // block filters the `browser` activation (./harnesses/core.ts), exactly as the
-    // `search`/`fetch` rows above are represented only by their catalogue rows.
-    'screenshot'
+    // (./harnesses/browser.ts). These are the ONLY browser rows in the list: the core
+    // block filters the whole `browser` activation (./harnesses/core.ts), exactly as the
+    // `search`/`fetch` rows above are represented only by their catalogue rows. FOUR rows
+    // because one opt-in backs four doors — the render and the three live-instance tools
+    // that share its instance registry (../../engine/harness.ts `browserOperations`) — and
+    // the order is that registration order (./harnesses/browser.ts `BROWSER_TOOL_NAMES`).
+    'screenshot',
+    'browser',
+    'userClick',
+    'userType'
 ];
 
 // The shared toolbox every real card registers, and the two rows the environment decides. On a
@@ -3740,6 +3747,83 @@ describe('manual tool execution', () => {
             expect(result.wireBytes).toBeLessThanOrEqual(HARNESS_SERVICE_LIMITS.tool_result_bytes);
         } finally {
             await rm(fixture, { recursive: true, force: true });
+        }
+    });
+
+    it('gates the three browser instance rows at the global route, and leaves the capture row global', async () => {
+        // THE FOUR DOORS ARE ONE CAPABILITY ON THE WIRE, and they are NOT four identical rows.
+        // `GET /tools` lists all four as ORDINARY catalogue rows — the core block filters the
+        // whole `browser` activation (./harnesses/core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`) —
+        // but the three instance doors declare `sessionBound` on the row itself
+        // (./harnesses/browser.ts, pushed into the catalogue as literals at ./harnesses/index.ts
+        // 301-308), and `runToolExecution` reads that flag at `:2911` BEFORE it looks at
+        // availability. So a session-less call on them is a 403 naming the session route, while
+        // `browser_screenshot` keeps the ordinary global shape: a one-shot url render has a real
+        // implementation and needs no session, so on this host (opt-in OFF) it answers 200
+        // `ok:false` with the catalogue hint as the message — a tool failure reported as DATA,
+        // the same shape `fetch` takes on a host that turned webfetch off.
+        //
+        // WHY THE THREE ARE GATED AND THAT THIS IS NOT A COP-OUT. Their argument is a `browser-N`
+        // id that resolves only inside the harness that minted it (one registry per harness,
+        // ../../engine/tools/browser/instances.ts). Before the flag, a session-less
+        // `POST /tools/browser` with a valid body answered 200 `ok:true` and STARTED A CHROMIUM ON
+        // THE SHARED SERVER ENGINE — an orphan no session owned and no session's dispose could
+        // find (measured: `Temp/t7-fixes/probe-f3-before.log`). 403 is the cheaper, honest answer.
+        const runtime = createRuntime();
+        const page = await call(runtime, 'GET', HARNESS_ROUTES.tools(), {}, { limit: '100' });
+        const rows = new Map<string, Record<string, any>>(
+            (page.body.items as Record<string, any>[]).map((row) => [row.name as string, row])
+        );
+
+        const INSTANCE_DOORS = ['browser', 'userClick', 'userType'];
+
+        for (const name of ['screenshot', ...INSTANCE_DOORS]) {
+            const row = rows.get(name);
+
+            expect(row).toBeDefined();
+            expect(row!.group).toBe('Browser');
+            expect(row!.visibility).toBe('searchable');
+            expect(row!.enabled).toBe(true);
+            expect(row!.availability).toEqual({ state: 'unconfigured', hint: BROWSER_UNCONFIGURED_HINT });
+            expect(row!.session_bound).toBe(INSTANCE_DOORS.includes(name));
+
+            // The detail read states the same fact in the field a UI greys a button out on: the
+            // scope is the row's flag, and `manual` is whether a CALLABLE implementation exists —
+            // which on this host it does not, for any of the four (./api-reads.ts:1829-1841).
+            const detail = await call(runtime, 'GET', HARNESS_ROUTES.toolsByToolId(name));
+
+            expect(detail.status).toBe(200);
+            expect(detail.body.tool.name).toBe(name);
+            expect(detail.body.tool.execution).toEqual({
+                scope: INSTANCE_DOORS.includes(name) ? 'session_required' : 'global',
+                manual: false
+            });
+
+            const result = await call(runtime, 'POST', HARNESS_ROUTES.toolsByToolIdExecutions(name), {
+                parameters: {}
+            });
+
+            if (!INSTANCE_DOORS.includes(name)) {
+                expect(result.status).toBe(200);
+                expect(Object.keys(result.body).sort()).toEqual(['duration_ms', 'error', 'ok']);
+                expect(result.body.ok).toBe(false);
+                expect(result.body.error).toEqual({ message: BROWSER_UNCONFIGURED_HINT });
+
+                continue;
+            }
+
+            // THE REFUSAL PRECEDES THE AVAILABILITY ANSWER: a session-less call on these three is
+            // refused because of WHO is calling, not because of what this host can run, so the
+            // sentence is the session route rather than the opt-in hint. Pinning the whole body
+            // keeps the two refusals from collapsing into one message.
+            expect(result).toEqual({
+                status: 403,
+                body: {
+                    error: {
+                        message: `Tool "${name}" runs inside a session; call it through /v1/harness/sessions/{session_id}/tools/${name}/executions.`
+                    }
+                }
+            });
         }
     });
 

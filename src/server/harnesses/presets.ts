@@ -205,10 +205,14 @@ const LIVE_CARD_TOOLBOX = { browser: true } as const;
 // inferred from an empty array. Its `environmentTools` line is the same reasoning as
 // every other live preset below: the shared factory opts into `websearch` AND
 // `webfetch`, `search` appears only when a key resolves, and `fetch` registers either
-// way because its native provider needs no key. `screenshot` is the third row, and it
-// is the one that has to be stated TWICE — in this list AND on the factory
+// way because its native provider needs no key. The FOUR browser rows are the ones that
+// have to be stated TWICE — in this list AND on the factory
 // (`LIVE_CARD_TOOLBOX` above): the row's fallback is false, not `sharedToolbox`, and
-// the deployment's posture cannot reach a factory this file ships with a closure.
+// the deployment's posture cannot reach a factory this file ships with a closure. They are
+// stated as four names because that is what one `browser: true` registers
+// (../../engine/harness.ts builds `screenshot`, `browser`, `userClick` and `userType` from
+// it, sharing one instance registry), and ./descriptor.ts advertises a card's environment
+// rows name by name — a door the card omits is a door the card never advertises.
 const general: HarnessPreset = {
     name: 'general',
     title: 'General',
@@ -222,7 +226,7 @@ const general: HarnessPreset = {
     ranks: { general: ENTRY_RANK },
     agents: ['general'],
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -255,7 +259,7 @@ const instruct: HarnessPreset = {
     ranks: instructRanks,
     agents: instructRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -287,7 +291,7 @@ const research: HarnessPreset = {
     ranks: researchRanks,
     agents: researchRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -319,7 +323,7 @@ const workspace: HarnessPreset = {
     ranks: workspaceRanks,
     agents: workspaceRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -351,7 +355,7 @@ const reviewer: HarnessPreset = {
     ranks: reviewerRanks,
     agents: reviewerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -386,7 +390,7 @@ const planner: HarnessPreset = {
     ranks: plannerRanks,
     agents: plannerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',
@@ -418,7 +422,7 @@ const debuggerPreset: HarnessPreset = {
     ranks: debuggerRanks,
     agents: debuggerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot'],
+    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
     builtin: true,
     editable: true,
     template: 'live',

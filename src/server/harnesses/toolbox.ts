@@ -48,10 +48,13 @@
 //                        agentManage/agentResult/actionRequest/threadFork) stay
 //                        searchable, so they wait for toolRequest.
 //
-// "core" is a declaration classification, not a session binding: only the
-// harness-owned set is sessionBound in the server catalogue because only it
-// mutates a session's harness. Core file tools and search keep the ordinary
-// session-less direct-call path.
+// "core" is a declaration classification, not a session binding: the harness-owned
+// set is sessionBound in the server catalogue because only it mutates a session's
+// harness, and since 2026-11-29 the three browser instance rows carry the flag for the
+// sibling reason (./browser.ts) — they act on a `browser-N` id that exists only in one
+// session's harness, so the global route has no state to run them against. Core file
+// tools, search, and `browser_screenshot` keep the ordinary session-less direct-call path:
+// each has a real implementation that needs no session.
 //
 // DELIBERATE EXCEPTIONS
 // ---------------------
@@ -93,7 +96,7 @@
 //   - ../src/harness.ts — `presets: false` + `toolSources` startup compilation
 //   - ../api.ts  — descriptors resolved from the same preset metadata
 
-import { agent, harness, presetTools, SCREENSHOT_TOOL_NAME, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { agent, harness, presetTools, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
 import type {
     Agent,
     AgentConfiguration,
@@ -118,6 +121,14 @@ import { agentInstruction, agentProfile, isAgentProfileName } from '../../engine
 // direction only — ./agent-state.ts imports nothing from here, so there is no cycle.
 import { AgentStateError, effectiveAgentProfile } from './agent-state';
 import { PRESET_DESCRIPTORS, RUNTIME_DESCRIPTORS, isCoreRegistered } from '../../engine/tools/descriptors';
+// THE BROWSER FAMILY'S FOUR WIRE NAMES (`screenshot`, `browser`, `userClick`, `userType`),
+// in the kernel's registration order. They live with the family's catalogue rows
+// (./browser.ts) because that module is where "which names does one `browser` opt-in
+// produce" is defined; this module is where the SERVER projects those names onto a card
+// (`CORE_ENVIRONMENT_TOOL_NAMES`, `declaredToolboxNames`), and ./boot.ts and ./registry.ts
+// read the same list, so no seam can treat "the browser row" as a single name any more than
+// the kernel does (../../engine/harness.ts registers all four from one opt-in).
+import { BROWSER_TOOL_NAMES } from './browser';
 import {
     SHARED_APP_TOOL_FOLDER,
     SHARED_APP_TOOL_NAMES,
@@ -250,10 +261,20 @@ export const CORE_PRESET_TOOL_NAMES: readonly string[] = Object.freeze(
 // rather than a declaration on every request (spec §1) — this list names what the host
 // CAN run, and `coreTools` is the card's "registered and callable" projection, not the
 // wire's declaration list.
+//
+// THE OTHER THREE BROWSER DOORS join the same filter on 2026-11-29 (`browser`, `userClick`,
+// `userType`), and they inherit the rule verbatim because the pairing is unchanged: each
+// name reaches `coreTools` only when the card enabled `browser` AND the catalogue carries a
+// callable row of that exact name (./descriptor.ts filters
+// `preset.environmentTools` against `catalogue.tools`, name by name). Spreading
+// `BROWSER_TOOL_NAMES` rather than restating four strings is what keeps this list,
+// `declaredToolboxNames` below, the catalogue rows in ./browser.ts and the kernel's
+// registration order from drifting apart — a card can never advertise a browser door the
+// harness does not register, because all three lists are the same array.
 export const CORE_ENVIRONMENT_TOOL_NAMES = [
     WEB_SEARCH_TOOL_NAME,
     WEB_FETCH_TOOL_NAME,
-    SCREENSHOT_TOOL_NAME
+    ...BROWSER_TOOL_NAMES
 ] as const;
 
 // Resolve a REQUEST's rank map into the map the harness actually RUNS with: one entry
@@ -408,14 +429,18 @@ export const declaredToolboxNames = (
 
     return {
         tools,
-        // Registration order is the kernel's (search, fetch, then the browser row at
-        // descriptor order 255), and each name appears exactly when the factory will
-        // register it. `screenshot` is the third row and the only one whose fallback is
-        // FALSE, so an untouched toolbox projects exactly the two web rows it did before.
+        // Registration order is the kernel's (search, fetch, then the browser family at
+        // descriptor order 255-258), and each name appears exactly when the factory will
+        // register it. `BROWSER_TOOL_NAMES` is the SAME array the catalogue rows are built
+        // from (./browser.ts) and the same one ./boot.ts cross-checks and ./registry.ts
+        // re-derives the posture from, so the four doors are projected, declared and
+        // restored as one unit. `screenshot` is still the first of them and the whole
+        // family's fallback is FALSE, so an untouched toolbox projects exactly the two web
+        // rows it did before.
         environmentTools: [
             ...(websearch ? [WEB_SEARCH_TOOL_NAME] : []),
             ...(webfetch ? [WEB_FETCH_TOOL_NAME] : []),
-            ...(browser ? [SCREENSHOT_TOOL_NAME] : [])
+            ...(browser ? BROWSER_TOOL_NAMES : [])
         ]
     };
 };
@@ -805,11 +830,13 @@ export type ToolboxHarnessConfiguration = {
     // tool-less card. See `declaredToolboxNames` for the matching card projection.
     websearch?: boolean;
     webfetch?: boolean;
-    // THE BROWSER RENDER (2026-11-28 screenshot spec) — and the ONE environment row whose
-    // default is NOT `sharedToolbox`. Read `useBrowser` below before "fixing" this.
-    // `true` registers `screenshot` with Chromium defaults; an OBJECT is the launch
-    // posture (binary / CDP endpoint / SSRF allowlist / `maxBytes` / capture seam);
-    // `false` or absent registers nothing.
+    // THE BROWSER FAMILY (2026-11-28 screenshot spec, four doors since 2026-11-29) — and the
+    // ONE environment row whose default is NOT `sharedToolbox`. Read `useBrowser` below
+    // before "fixing" this. `true` registers `screenshot`, `browser`, `userClick` and
+    // `userType` with Chromium defaults; an OBJECT is the launch posture (binary / CDP
+    // endpoint / SSRF allowlist / `maxBytes` / `maxInstances` / capture seam); `false` or
+    // absent registers none of them. The opt-in is one field for four tools on purpose — the
+    // four doors share one live-instance registry, so they are enabled as a unit.
     browser?: boolean | BrowserToolConfiguration;
     // Extra SOURCE entries, by package-relative path. Merged after the shared source
     // map and before host `extraTools`, so an extra is still compiled from its editable
@@ -884,6 +911,15 @@ export const createToolboxHarness = (
     //
     // The three-state read (rather than `=== true`) is because the OBJECT form is also an
     // opt-in: `browser: { allowedHosts: ['localhost'] }` means ON with a launch posture.
+    //
+    // ONE GATE, FOUR TOOLS (2026-11-29 instance task). This stays a single boolean because
+    // the capability is single: the engine registers `screenshot`, `browser`, `userClick`
+    // and `userType` together from this one field, sharing one instance registry and one
+    // `maxInstances` cap (../../engine/harness.ts `browserOperations`). Nothing here may
+    // become a per-tool switch — a harness with `browser` ON and `userClick` OFF would hold
+    // a registry `browser` opened and `userClick` could not close. What the gate projects is
+    // the four-name list (`BROWSER_TOOL_NAMES`, imported above), which is the only place
+    // the family is spelled out more than once.
     const useBrowser = configuration.browser !== undefined && configuration.browser !== false;
     const extraToolSources = { ...(configuration.extraToolSources ?? {}) };
     const extraTools = { ...(configuration.extraTools ?? {}) };

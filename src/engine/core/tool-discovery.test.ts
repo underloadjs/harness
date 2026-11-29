@@ -75,6 +75,9 @@ describe('tools folder consolidation (R7)', () => {
             'actionRequest.tool.ts',
             'agentManage.tool.ts',
             'agentResult.tool.ts',
+            // The live-instance lifecycle (2026-11-29 browser-instance task). Sorted with
+            // the rest of the folder listing (a < b < c).
+            'browser.tool.ts',
             'chapters.tool.ts',
             'delegate.tool.ts',
             'fetch.tool.ts',
@@ -104,7 +107,11 @@ describe('tools folder consolidation (R7)', () => {
             'toolList.tool.ts',
             'toolManage.tool.ts',
             'toolRegistry.tool.ts',
-            'toolRequest.tool.ts'
+            'toolRequest.tool.ts',
+            // The two interaction tools of the 2026-11-29 live-instance family. Sorted with
+            // the rest of the folder listing (t < u, and `userClick` < `userType`).
+            'userClick.tool.ts',
+            'userType.tool.ts'
         ]);
     });
 });
@@ -156,7 +163,12 @@ describe('discoverToolMetadata (R8/R9)', () => {
             // AFTER fetch and BEFORE threadSend in registration order, while the
             // group itself declares DESCENDING order (threadList, threadRead,
             // threadSend, threadDelete) so an id is always discoverable first.
+            // The 2026-11-29 live-instance family lands AFTER it: `order` is the primary
+            // key, and 256/257/258 are the next three numbers after this row's 255.
             'threadDelete',
+            'browser',
+            'userClick',
+            'userType',
             'threadSend',
             'threadRead',
             'threadList'
@@ -282,6 +294,23 @@ describe('discoverToolMetadata (R8/R9)', () => {
             answerExtraction: undefined,
             sessionBound: true
         });
+        // The live-instance family declares the SAME session binding as the thread group:
+        // a `browser-N` id resolves only inside the harness that minted it (one registry per
+        // harness, src/engine/tools/browser/instances.ts:264), and the three bodies ARE
+        // harness runtime ops (`runtime.browser|userClick|userType`, src/engine/harness.ts
+        // :4898/:4909/:4920), so a session-less manual call has no implementation and no id
+        // to address. `screenshot` keeps `false` beside them — a one-shot render that DOES
+        // have a standalone implementation on the server catalogue
+        // (src/server/harnesses/browser.ts), which is what a global call runs.
+        for (const name of ['browser', 'userClick', 'userType']) {
+            expect(policy(name)).toEqual({
+                activation: 'browser',
+                pendingOnly: undefined,
+                control: undefined,
+                answerExtraction: undefined,
+                sessionBound: true
+            });
+        }
         expect(policy('read')).toEqual({
             activation: 'always',
             pendingOnly: undefined,
@@ -323,7 +352,12 @@ describe('discoverToolMetadata (R8/R9)', () => {
             // AFTER fetch and BEFORE threadSend in registration order, while the
             // group itself declares DESCENDING order (threadList, threadRead,
             // threadSend, threadDelete) so an id is always discoverable first.
+            // The 2026-11-29 live-instance family lands AFTER it — `order` is the primary
+            // key, and 256/257/258 follow this row's 255.
             'threadDelete',
+            'browser',
+            'userClick',
+            'userType',
             'threadSend',
             'threadRead',
             'threadList'
@@ -516,8 +550,10 @@ describe('generated manifest parity (R9)', () => {
         // `knowledge` runtime entry (order 95, src/tools/runtime/knowledge.tool.ts),
         // and the `sleep` runtime entry (order 145, src/tools/runtime/sleep.tool.ts))
         // plus the `screenshot` runtime entry (order 255, activation `browser`,
-        // src/engine/tools/runtime/screenshot.tool.ts).
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(35);
+        // src/engine/tools/runtime/screenshot.tool.ts), and the three live-instance rows of
+        // the 2026-11-29 browser-instance task (`browser` 256, `userClick` 257, `userType`
+        // 258, same activation, src/engine/tools/runtime/{browser,userClick,userType}.tool.ts).
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(38);
 
         for (const descriptor of BUILTIN_TOOL_DESCRIPTORS) {
             expect(descriptor.origin).toBe('package');

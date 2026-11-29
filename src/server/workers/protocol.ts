@@ -150,14 +150,18 @@ export type LaneToolboxPosture = {
     sharedToolbox: boolean;
     websearch: boolean;
     webfetch: boolean;
-    // THE BROWSER ROW (2026-11-28 screenshot spec), materialized with its OWN rule:
-    // stated-and-not-false. It does NOT follow `sharedToolbox`, and it is a BOOLEAN rather
-    // than the launch posture because `BrowserToolConfiguration` may carry functions
-    // (`capture`, `dns.lookup`) — a closure cannot cross, and a replica that received a
-    // partial object would silently render with a different SSRF allowlist than the
-    // canonical harness. A lane therefore registers `screenshot` on Chromium defaults,
-    // which is the same reconstruction a durable restore makes (./../harnesses/registry.ts
-    // `recordToolbox`), and the posture that cannot travel stays with the inline path.
+    // THE BROWSER FAMILY (2026-11-28 screenshot spec; four doors since 2026-11-29),
+    // materialized with its OWN rule: stated-and-not-false. It does NOT follow
+    // `sharedToolbox`, and it is a BOOLEAN rather than the launch posture because
+    // `BrowserToolConfiguration` may carry functions (`capture`, `dns.lookup`) — a closure
+    // cannot cross, and a replica that received a partial object would silently render with a
+    // different SSRF allowlist than the canonical harness. A lane therefore registers all
+    // four doors (`screenshot`, `browser`, `userClick`, `userType`) on Chromium defaults —
+    // one boolean is the whole family, because the four share one instance registry — which
+    // is the same reconstruction a durable restore makes (./../harnesses/registry.ts
+    // `recordToolbox`), and the posture that cannot travel stays with the inline path. A
+    // lane that opens an instance reaps it in its `dispose` frame
+    // (./lane-worker-loop.ts `closeOwnedBrowsers`).
     browser: boolean;
     // A finite budget, or `Infinity` when the card deliberately states it. Omitted
     // means the card states none (the factory default).

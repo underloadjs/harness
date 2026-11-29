@@ -93,6 +93,7 @@ configuration satisfies, in `order` (scan order):
 | `threads` | the session opens its first independent thread |
 | `websearch` | `websearch` is configured AND a provider key resolved (`createWebSearchTool` returned a tool) |
 | `webfetch` | `webfetch` is configured (the factory always returns a tool: the `native` provider needs no key) |
+| `browser` | `configuration.browser` is set to anything other than `false`. ONE `createBrowserToolset()` per harness (`src/engine/harness.ts:7278`) registers FOUR rows over one instance registry — `screenshot` 255, `browser` 256, `userClick` 257, `userType` 258 — and, like the web rows, a host-registered tool of the same wire name wins and the configured operation replaces the entry's description, tags, schema and visibility at registration. Chromium is NOT probed at registration: a missing module or binary fails the first CALL with the install-command sentence, which is the honest posture for a deployment dependency |
 
 For both web rows a host-registered tool of the same wire name wins, and the
 provider surface (description, tags, and the per-harness `provider` enum)
@@ -112,6 +113,22 @@ request - the gate is activation, never a discovery round. The server mirrors th
 pair with one catalogue module per name (`src/server/harnesses/websearch.ts` and
 `webfetch.ts`), and `describeHarness` advertises each environment name only when that
 catalogue carries an executable definition for it.
+The `browser` activation is the family case of that same rule, and the only activation that
+registers FOUR rows: `screenshot.tool.ts`, `browser.tool.ts`, `userClick.tool.ts` and
+`userType.tool.ts` at orders 255-258 — neighbours in the catalogue because they are one
+capability ordered by cost (open the window, photograph it, click it, type in it). All four are
+`visibility: searchable`: a Chromium call costs seconds, so the family is reached through
+`toolRequest` (or a session's `enableAllTools` seed), never declared on every request. The state
+they share belongs to ONE `createBrowserToolset()` closure: one instance registry
+(`src/engine/tools/browser/instances.ts:264`) mints every `browser-N` id, caps a harness at four
+live instances (`:76`), and is released by a per-harness disposer pushed beside the registration
+(`src/engine/harness.ts:7276`) — an instance has no idle timer, so nothing else in this package
+would ever close one. The rows split on `sessionBound`: `screenshot` declares `false` (a one-shot
+render with a real server-catalogue implementation, so a session-less call has something to run)
+and the three instance rows declare `true` (their ids resolve only inside the harness that minted
+them, and there is no standalone body for a session-less call). What that flag does NOT do yet is
+gate the global route — the scope is recorded in `docs/tasks/2026-11-29-browser-tool.md` §9.5 and
+in the `download` note in `knowledge.md`, which is in the same position.
 The `knowledge` row (`src/tools/runtime/knowledge.tool.ts`) is the runtime-group
 counterpart of the `download` sentence: `group: runtime`, `activation: always`, `order: 95`
 (after the five per-session stores at 55-90 and before `agentManage` 100 — registration order
@@ -202,7 +219,13 @@ install; that read is the production model, not a fallback to a generated file.
 The opt-in web tools also ship independently as `tools/runtime/search.tool.ts`
 and `tools/runtime/fetch.tool.ts`; their editable provider implementations are shipped
 too — `tools/websearch/` (`exa.ts`, `tavily.ts`, `linkup.ts`) and
-`tools/webfetch/` (`native.ts`, `exa.ts`, `linkup.ts`). The registered entries
+`tools/webfetch/` (`native.ts`, `exa.ts`, `linkup.ts`). The browser family ships the same way:
+four zero-import entries (`tools/runtime/screenshot.tool.ts`, `browser.tool.ts`,
+`userClick.tool.ts`, `userType.tool.ts`) plus `tools/browser/` (`index.ts`, `playwright.ts`,
+`instances.ts`, `fit.ts`), the launch posture, instance registry and SSRF posture all living in
+the harness closure instead of in the entry — which is what
+`scripts/check-package-tools.ts:131-138` pins when it compiles those four rows and asserts
+`dependencies: []`. The registered entries
 delegate provider/credential operations to the harness that owns them; startup
 supplies the configured metadata/runtime closure. `download` is different:
 `tools/webdownload/download.tool.ts` is a self-contained preset entry with no

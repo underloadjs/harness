@@ -869,7 +869,13 @@ describe('tool description discovery contract', () => {
     // "`page.hasMore`") has been in both live sentences since F2 — the word simply was not
     // a needle until the 35th descriptor advertised the tag, which is also why the pre-F2
     // sentences, which predate the paging wording, still never answer it.
-    const POST_BASELINE_VOCABULARY: readonly string[] = ['page'];
+    //
+    // `session` and `text` arrived the same way on 2026-11-29, and neither is a reword: the
+    // live-instance family of the browser-instance task advertises them (`browser`'s tag list
+    // carries `session` — an instance IS a session's browser — and `userType`'s carries
+    // `text`), and the two pinned rows have always said "a session's tool list" and "text".
+    // The rows did not change; the vocabulary they are scored against grew.
+    const POST_BASELINE_VOCABULARY: readonly string[] = ['page', 'session', 'text'];
 
     // The pre-F2 cross-check, restated for the grown needle set (T9). Its purpose is to
     // catch an ACCIDENTAL reword of a pinned row, and a spec-mandated tag on a DIFFERENT
@@ -910,6 +916,12 @@ describe('tool description discovery contract', () => {
             'page',
             'process',
             'registry',
+            // `session` and `text`: the same two-directional rule as `page` above — the live
+            // sentence is unchanged, and the words became needles when the 2026-11-29
+            // live-instance family advertised the `session` (`browser`) and `text`
+            // (`userType`) tags.
+            'session',
+            'text',
             'time',
             'tool',
             'write'

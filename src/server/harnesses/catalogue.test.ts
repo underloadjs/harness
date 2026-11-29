@@ -168,12 +168,20 @@ describe('tool catalogue', () => {
             // environment-backed core pair, so a card can only advertise the
             // declaration its harness will really make because this entry exists.
             'fetch',
-            // The browser row LAST: it is the third environment-backed entry, and a client
-            // that executes the list without reading `availability` must not meet a
+            // THE BROWSER FAMILY LAST: these are the third environment-backed group, and a
+            // client that executes the list without reading `availability` must not meet a
             // non-callable row in the middle of it. Listed always, callable only under
             // `browser: true` + an installed `playwright` — see ./browser.test.ts for the
-            // exact availability pins.
-            'screenshot'
+            // exact availability pins. The order is the kernel's registration order
+            // (./browser.ts `BROWSER_TOOL_NAMES`), and it is FOUR rows because one `browser`
+            // opt-in registers the render AND the three live-instance doors
+            // (../../engine/harness.ts `browserOperations`); each appears exactly once,
+            // because `createCoreToolEntries()` filters the whole `browser` activation
+            // (./core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`).
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
         ]);
 
         // Existing tools keep working exactly as before; only the two web rows carry
@@ -184,11 +192,14 @@ describe('tool catalogue', () => {
         // Fetch needs no key: the default entry is executable (native provider).
         expect(catalogue.find('fetch')?.availability?.state).toBe('available');
         expect(catalogue.tools.fetch).toBeDefined();
-        // THE BROWSER DEFAULT IS OFF. The row is listed like the other two, but with no
-        // `browser` opt-in there is nothing to call — the opposite default from `fetch`,
-        // which is the whole point of the divergence documented in ./browser.ts.
-        expect(catalogue.find('screenshot')?.availability?.state).toBe('unconfigured');
-        expect(catalogue.tools.screenshot).toBeUndefined();
+        // THE BROWSER DEFAULT IS OFF — for every door. The four rows are listed like the
+        // other two, but with no `browser` opt-in there is nothing to call — the opposite
+        // default from `fetch`, which is the whole point of the divergence documented in
+        // ./browser.ts.
+        for (const name of ['screenshot', 'browser', 'userClick', 'userType']) {
+            expect(catalogue.find(name)?.availability?.state).toBe('unconfigured');
+            expect(catalogue.tools[name]).toBeUndefined();
+        }
     });
 
     it('advertises fetch on a live card only while the catalogue can run it', () => {

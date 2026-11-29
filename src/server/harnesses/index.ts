@@ -36,10 +36,11 @@ import { createWebSearchCatalogueEntry } from './websearch';
 import type { WebSearchCatalogueEntry } from './websearch';
 import { createWebFetchCatalogueEntry } from './webfetch';
 import type { WebFetchCatalogueEntry } from './webfetch';
-// The third environment-backed row: `screenshot`, gated by the `browser` opt-in AND by
-// whether the optional `playwright` module resolves here (./browser.ts).
-import { createBrowserCatalogueEntry } from './browser';
-import type { BrowserCatalogueEntry } from './browser';
+// The browser rows: the whole family (`screenshot`, `browser`, `userClick`, `userType`),
+// gated by the `browser` opt-in AND by whether the optional `playwright` module resolves
+// here (./browser.ts). One builder, one instance registry, four always-listed rows.
+import { createBrowserCatalogueRows } from './browser';
+import type { BrowserCatalogueRows } from './browser';
 import type { CatalogueEntry, HarnessPreset, ToolGroup } from './types';
 
 export { presets, harnessTools, PRESET_MAX_ITERATIONS };
@@ -121,18 +122,34 @@ export type { WebSearchCatalogueEntry, WebSearchCatalogueOptions } from './webse
 // entry through `createToolCatalogue({ webfetch })` exactly like websearch.
 export { createWebFetchCatalogueEntry, WEBFETCH_ENVIRONMENT, WEBFETCH_UNCONFIGURED_HINT } from './webfetch';
 export type { WebFetchCatalogueEntry, WebFetchCatalogueOptions } from './webfetch';
-// The browser row (2026-11-28 screenshot spec). Both hints are exported because they are
-// two DIFFERENT fixes (turn the flag on / install the engine), and the availability state
-// alone cannot tell them apart. `browserAvailabilityFor`/`isPlaywrightInstalled` let a
-// host report the same verdict its catalogue row carries.
+// The browser rows (2026-11-28 screenshot spec, widened to the four-door family on
+// 2026-11-29). Both hints are exported because they are two DIFFERENT fixes (turn the flag
+// on / install the engine), and the availability state alone cannot tell them apart.
+// `browserAvailabilityFor`/`isPlaywrightInstalled` let a host report the same verdict its
+// rows carry, and `BROWSER_TOOL_NAMES` is the one list of the four wire names every consumer
+// of "the browser row" means (./toolbox.ts projects it, ./registry.ts re-derives the posture
+// from it, ./boot.ts cross-checks a card against it). The endpoint leg (2026-11-29) is
+// exported for the same reason a hint is: `probeBrowserEndpoint`/`refreshBrowserEndpointProbe`
+// let an operator drive or refresh the reachability verdict from a script,
+// `browserEndpointVerdictOf` reads the settled answer without starting a socket,
+// `clearBrowserEndpointVerdicts` resets the process cache, and the three posture hints are the
+// sentences a dashboard prints for the arms `state: 'available'` alone cannot distinguish.
 export {
     browserAvailabilityFor,
     BROWSER_ENGINE_MISSING_HINT,
+    BROWSER_ENDPOINT_PENDING_HINT,
+    BROWSER_ENDPOINT_UNREACHABLE_HINT,
+    BROWSER_LOCAL_UNVERIFIED_HINT,
+    BROWSER_TOOL_NAMES,
     BROWSER_UNCONFIGURED_HINT,
-    createBrowserCatalogueEntry,
-    isPlaywrightInstalled
+    browserEndpointVerdictOf,
+    clearBrowserEndpointVerdicts,
+    createBrowserCatalogueRows,
+    isPlaywrightInstalled,
+    probeBrowserEndpoint,
+    refreshBrowserEndpointProbe
 } from './browser';
-export type { BrowserCatalogueEntry, BrowserCatalogueOptions } from './browser';
+export type { BrowserCatalogueRows, BrowserCatalogueOptions, BrowserToolName } from './browser';
 export type {
     CatalogueEntry,
     HarnessPreset,
@@ -203,15 +220,18 @@ export type ToolCatalogueOptions = {
     // never opts in: fetch stays listed with an actionable `unconfigured` state and
     // no card advertises it.
     webfetch?: WebFetchCatalogueEntry;
-    // The browser render row (2026-11-28 screenshot spec). Defaults to the DISABLED
-    // entry, which is the deliberate opposite of `webfetch` above: `browser` is a
-    // server-wide default-off opt-in because Chromium is a deployment dependency, and
-    // every caller that builds the production rows (../api.ts, ../cli/index.ts,
-    // ../cli/serve.ts, ../dev.ts) states no toolbox posture of its own, so the default
-    // IS the right answer for an unconfigured host — a listed row with the opt-in hint.
-    // A host that enabled the browser passes
-    // `createBrowserCatalogueEntry({ enabled: true, configuration })`.
-    browser?: BrowserCatalogueEntry;
+    // The browser rows (2026-11-28 screenshot spec, four doors since 2026-11-29). Defaults
+    // to the DISABLED family, which is the deliberate opposite of `webfetch` above:
+    // `browser` is a server-wide default-off opt-in because Chromium is a deployment
+    // dependency, and every caller that builds the production rows (../api.ts,
+    // ../cli/index.ts, ../cli/serve.ts, ../dev.ts) states no toolbox posture of its own, so
+    // the default IS the right answer for an unconfigured host — four listed rows with the
+    // opt-in hint. A host that enabled the browser passes
+    // `createBrowserCatalogueRows({ enabled: true, configuration })`; the configuration is not
+    // only forwarded to the tools, it decides the AVAILABILITY arm as well — an `endpoint`
+    // posture gets a reachability verdict, a local one is reported as unverified
+    // (./browser.ts `browserAvailabilityFor`).
+    browser?: BrowserCatalogueRows;
 };
 
 // Copy a Tool into a catalogue entry. The metadata is snapshotted so a disabled
@@ -283,22 +303,28 @@ export const createToolCatalogue = (options: ToolCatalogueOptions = {}): ToolCat
 
     if (webfetch.tool !== undefined) tools[webfetch.entry.name] = webfetch.tool;
 
-    // THE BROWSER ROW (2026-11-28 screenshot spec): always listed, callable only when the
-    // host opted in AND `playwright` resolves here. It comes last because the display order
-    // is grouped by provenance — package presets, app tools, the two credential/flag-backed
-    // web rows, then the capability that needs a browser binary — and because a client that
-    // ignores `availability` must not suddenly find a non-callable row in the middle of the
-    // list it executes.
-    const browser = options.browser ?? createBrowserCatalogueEntry();
+    // THE BROWSER ROWS (2026-11-28 screenshot spec, four doors since 2026-11-29): always
+    // listed, callable only when the host opted in AND `playwright` resolves here. They come
+    // last because the display order is grouped by provenance — package presets, app tools,
+    // the two credential/flag-backed web rows, then the capability that needs a browser
+    // binary — and because a client that ignores `availability` must not suddenly find a
+    // non-callable row in the middle of the list it executes. Inside the family the order is
+    // the kernel's registration order (./browser.ts `BROWSER_TOOL_NAMES`), so the Tools tab
+    // and a live harness's `tools` record read the same way.
+    const browser = options.browser ?? createBrowserCatalogueRows();
 
-    if (seen.has(browser.entry.name)) {
-        throw new Error(`The tool catalogue has two entries named "${browser.entry.name}".`);
+    for (const entry of browser.entries) {
+        if (seen.has(entry.name)) {
+            throw new Error(`The tool catalogue has two entries named "${entry.name}".`);
+        }
+
+        seen.add(entry.name);
+        entries.push(entry);
     }
 
-    seen.add(browser.entry.name);
-    entries.push(browser.entry);
-
-    if (browser.tool !== undefined) tools[browser.entry.name] = browser.tool;
+    // A row's callable tool comes from the SAME builder that produced the row, so a name is
+    // in the call map exactly when its row was advertised as `available` (./browser.ts).
+    for (const [name, tool] of Object.entries(browser.tools)) tools[name] = tool;
 
     return {
         entries,

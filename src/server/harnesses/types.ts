@@ -103,21 +103,25 @@ export type HarnessToolboxDefaults = {
     // toolbox that keeps only the shared file tools can still disable `fetch`/`search`.
     websearch?: boolean;
     webfetch?: boolean;
-    // THE BROWSER RENDER OPT-IN (2026-11-28 screenshot spec) — and the ONE environment row
-    // that does NOT follow `sharedToolbox`. `websearch`/`webfetch` fall back to the shared
-    // flag because neither needs a deployment dependency (search skips itself without a
-    // key, the native `fetch` needs no credential); `browser` defaults to FALSE because
-    // Chromium is a binary this machine may not have, so a shared toolbox must not
-    // advertise a capability it cannot run (spec §11). `true` = Chromium defaults; an
-    // OBJECT is the launch posture (binary/CDP endpoint/SSRF allowlist/`maxBytes`), and
-    // `false`/absent registers nothing. See ./toolbox.ts `createToolboxHarness`.
+    // THE BROWSER FAMILY OPT-IN (2026-11-28 screenshot spec; four doors since the
+    // 2026-11-29 browser-instance task) — and the ONE environment row that does NOT follow
+    // `sharedToolbox`. `websearch`/`webfetch` fall back to the shared flag because neither
+    // needs a deployment dependency (search skips itself without a key, the native `fetch`
+    // needs no credential); `browser` defaults to FALSE because Chromium is a binary this
+    // machine may not have, so a shared toolbox must not advertise a capability it cannot
+    // run (spec §11). `true` = Chromium defaults; an OBJECT is the launch posture
+    // (binary/CDP endpoint/SSRF allowlist/`maxBytes`/`maxInstances`), and `false`/absent
+    // registers nothing. ONE field, FOUR tools: the kernel registers `screenshot`, `browser`,
+    // `userClick` and `userType` from it over one shared instance registry
+    // (../../engine/harness.ts `browserOperations`), so this is not a per-tool switch.
+    // See ./toolbox.ts `createToolboxHarness`.
     //
     // NOT EVERY OBJECT CROSSES A THREAD: `BrowserToolConfiguration` is plain data except
     // `capture` and `dns.lookup`, which are functions. That is why the lane posture
     // (../workers/protocol.ts `LaneToolboxPosture.browser`) carries a BOOLEAN, and why a
     // restored card (./registry.ts `recordToolbox`) rebuilds a boolean: a lane replica
-    // re-enables `screenshot` on Chromium defaults rather than guessing a launch posture
-    // it cannot receive.
+    // re-enables the whole family on Chromium defaults rather than guessing a launch
+    // posture it cannot receive.
     browser?: boolean | BrowserToolConfiguration;
     // Extra EDITABLE tool sources, merged after the shared source map (or used alone
     // with `sharedToolbox: false`). Keys are tool names, values package-relative paths.
@@ -493,11 +497,14 @@ export type HarnessPreset = {
 // session. R18: the core FILE tools stay in 'Package presets' and are directly
 // callable, because 'core' visibility does not imply a session binding.
 //
-// 'Browser' (2026-11-28 screenshot spec) is the third environment-backed group, and it
-// is deliberately NOT folded in with the web pair: `screenshot` is SEARCHABLE rather
-// than core (a browser binary and seconds per call), and its gate is a deployment
-// dependency instead of a credential, so its availability story is different in both
-// directions. It is also the only group whose entry DEFAULTS to disabled.
+// 'Browser' (2026-11-28 screenshot spec, four doors since 2026-11-29) is the third
+// environment-backed group, and it is deliberately NOT folded in with the web pair: the
+// family is SEARCHABLE rather than core (a browser binary and seconds per call), and its
+// gate is a deployment dependency instead of a credential, so its availability story is
+// different in both directions. It is also the only group whose entries DEFAULT to
+// disabled, and the only one whose rows are one capability: ./browser.ts lists
+// `screenshot`, `browser`, `userClick` and `userType` together, under one verdict, because
+// one `browser` opt-in registers all four.
 export type ToolGroup =
     | 'Package presets'
     | 'Harness tools'
@@ -526,13 +533,20 @@ export type ToolAvailability = {
 // entry is executable: a credential-dependent tool with no key has no callable
 // definition, which is what keeps "listed" from meaning "pretends to work".
 //
-// `sessionBound` marks the harness-owned CORE tools (R8): toolRegistry,
-// toolRequest, toolCreate, task, delegate. They have no `tool` and can never be called with a
-// dummy implementation: they run inside a session's harness, so the server requires
-// a `sessionId` and forwards the call to `harness.executeTool`. R18 keeps the flag
-// off the core file tools and search: they have real implementations and run
-// statelessly. Listing the harness-owned set is what lets the UI's Tools tab show
-// it and run it against the selected session.
+// `sessionBound` marks an entry the GLOBAL route must refuse (R8, and R18 for the
+// exclusions). It is read by `POST /api/v1/tools/{name}` (`../api.ts:2911`, 403 naming the
+// session route) and projected as `session_bound` / `execution.scope` on the reads
+// (`../api-reads.ts:1824` and `:1829-1837`). Two families carry it today, for two different
+// reasons. The harness-owned CORE tools (R8) — toolRegistry, toolRequest, toolCreate, task,
+// delegate — have no `tool` at all and can never be called with a dummy implementation: they
+// run inside a session's harness, so the server requires a `sessionId` and forwards the call
+// to `harness.executeTool`. The three BROWSER instance doors (`./browser.ts`) DO have a real
+// `tool`, and are still refused, because what they take is a `browser-N` id that resolves only
+// inside the harness that minted it — running one on the shared server engine does not fail
+// cleanly, it opens a Chromium no session owns. R18 keeps the flag off the core file tools,
+// `search`, and `browser_screenshot`: those have real stateless implementations, which is
+// exactly what a session-less call needs. Listing the harness-owned set is what lets the UI's
+// Tools tab show it and run it against the selected session.
 export type CatalogueEntry = {
     name: string;
     group: ToolGroup;

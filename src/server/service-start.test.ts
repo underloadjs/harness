@@ -224,12 +224,18 @@ const TOOL_NAMES = [
     'search',
     // R9-R11: the web core pair is listed together (src/server/harnesses/webfetch.ts).
     'fetch',
-    // 2026-11-28 spec: the catalogue's Browser row is appended LAST by
-    // `createToolCatalogue` (./harnesses/index.ts:283-300), listed in both the
-    // configured and the unconfigured state (./harnesses/browser.ts). It is the ONLY
-    // `screenshot` row over HTTP: the core block filters the `browser` activation
-    // (./harnesses/core.ts), mirroring the single `search`/`fetch` rows above.
-    'screenshot'
+    // 2026-11-28 spec: the catalogue's Browser rows are appended LAST by
+    // `createToolCatalogue` (./harnesses/index.ts), listed in both the
+    // configured and the unconfigured state (./harnesses/browser.ts). They are the ONLY
+    // browser rows over HTTP: the core block filters the whole `browser` activation
+    // (./harnesses/core.ts), mirroring the single `search`/`fetch` rows above. FOUR rows
+    // since 2026-11-29, because one opt-in registers the render and the three
+    // live-instance doors, in that registration order (./harnesses/browser.ts
+    // `BROWSER_TOOL_NAMES`).
+    'screenshot',
+    'browser',
+    'userClick',
+    'userType'
 ];
 
 const parseSse = (text: string): SessionStreamItem[] => {

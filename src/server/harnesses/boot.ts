@@ -79,9 +79,15 @@
 //   - ../../../../service/src/server/harness-warmup.ts — `variables.harness` forwarding
 
 import type { AgentRank } from '../../engine/types';
-// The two environment-backed row names the kernel registers. They are the vocabulary an
+// The environment-backed row names the kernel registers. They are the vocabulary an
 // explicit `environmentTools` array is resolved against (see `compilePreset`).
-import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME, SCREENSHOT_TOOL_NAME } from '../../engine/harness';
+import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+// The browser family's four wire names (./browser.ts), read as ONE unit by the per-card
+// cross-check below: since 2026-11-29 a single `browser` opt-in registers `screenshot`,
+// `browser`, `userClick` and `userType`, so "does this card want the browser row?" is
+// "does its stated list name ANY of these four?". ./toolbox.ts and ./registry.ts read the
+// same array; restating the names here would let the boot gate and the projection disagree.
+import { BROWSER_TOOL_NAMES } from './browser';
 import type {
     BrowserToolConfiguration,
     HarnessCommandConfiguration,
@@ -513,11 +519,20 @@ const resolvePresetDeclaration = (
         statedEnvironment === undefined ? undefined : statedEnvironment.includes(WEB_SEARCH_TOOL_NAME);
     const wantsFetch =
         statedEnvironment === undefined ? undefined : statedEnvironment.includes(WEB_FETCH_TOOL_NAME);
-    // The browser row (2026-11-28 screenshot spec). Same authoritative-list rule; the
-    // comparison below is the only place it differs, because `browser` has three states and
-    // `true`/an object are both "this row is on".
-    const wantsScreenshot =
-        statedEnvironment === undefined ? undefined : statedEnvironment.includes(SCREENSHOT_TOOL_NAME);
+    // THE BROWSER FAMILY (2026-11-28 screenshot spec; four doors since 2026-11-29). Same
+    // authoritative-list rule, with the two differences this row has always had: `browser`
+    // has THREE states (`true` and an OBJECT both mean "on"), and one opt-in now backs FOUR
+    // names, so the stated list is read with `some` — a card that lists ANY of
+    // `screenshot` / `browser` / `userClick` / `userType` is a card whose factory must have
+    // had `browser` on, because the kernel registers all four together from that one field
+    // (../../engine/harness.ts `browserOperations`, and ./toolbox.ts
+    // `declaredToolboxNames` projects exactly the same array). Reading only `screenshot`
+    // would let a card declare `environmentTools: ['userClick']` beside `browser: false`
+    // and ship a tool its factory never registers.
+    const wantsBrowserRows =
+        statedEnvironment === undefined
+            ? undefined
+            : BROWSER_TOOL_NAMES.some((row) => statedEnvironment.includes(row));
 
     // A contradictory pair is a configuration bug with two possible "winners"; refuse it
     // rather than persist a card whose declaration and factory disagree.
@@ -537,24 +552,30 @@ const resolvePresetDeclaration = (
         );
     }
 
-    // THE SAME CONTRADICTION RULE FOR THE BROWSER ROW, with the three-state comparison it
-    // needs: `browser: { allowedHosts: [...] }` ENABLES the row, so pairing it with an
-    // `environmentTools` that omits `screenshot` is the same contradiction as
+    // THE SAME CONTRADICTION RULE FOR THE BROWSER FAMILY, with the three-state comparison it
+    // needs: `browser: { allowedHosts: [...] }` ENABLES the rows, so pairing it with an
+    // `environmentTools` that omits them is the same contradiction as
     // `webfetch: true` with a list that omits `fetch`, and `browser: false` beside a list
-    // that NAMES it is the other way round. A boolean compare would call the object form a
-    // contradiction and refuse a valid card. The compared value is `cardBrowser`, i.e. the
-    // top-level statement OR the card's own recorded `creation.toolbox` posture (see above):
-    // a card that rebuilds through a recorded map must not be allowed to declare a row that
-    // map turns off.
+    // that NAMES one of them is the other way round. A boolean compare would call the object
+    // form a contradiction and refuse a valid card. The compared value is `cardBrowser`, i.e.
+    // the top-level statement OR the card's own recorded `creation.toolbox` posture (see
+    // above): a card that rebuilds through a recorded map must not be allowed to declare a
+    // row that map turns off.
+    //
+    // ONE POSTURE, FOUR NAMES, ONE COMPARISON. `browser` is still a single switch, so the
+    // family's four names are checked as a unit (`wantsBrowserRows` is true when the stated
+    // list holds ANY of them): a card that lists one door is a card whose factory had the
+    // whole family on, and a card that lists none of them is a card with the family off. A
+    // per-name comparison would have to invent four postures the kernel does not have.
     if (
-        wantsScreenshot !== undefined &&
+        wantsBrowserRows !== undefined &&
         cardBrowser !== undefined &&
-        browserEnabled(cardBrowser) !== wantsScreenshot
+        browserEnabled(cardBrowser) !== wantsBrowserRows
     ) {
         throw new Error(
             `The harness boot configuration ${where} ("${name}") sets browser to ${browserStateOf(cardBrowser)} but its environmentTools ${
-                wantsScreenshot ? 'lists' : 'does not list'
-            } "${SCREENSHOT_TOOL_NAME}". State the row once: list "${SCREENSHOT_TOOL_NAME}" in environmentTools when browser is enabled, or omit the browser override.`
+                wantsBrowserRows ? 'lists' : 'does not list'
+            } the browser rows (${BROWSER_TOOL_NAMES.map((row) => `"${row}"`).join(', ')}). State the row once: list all four browser rows in environmentTools when browser is enabled, or omit the browser override.`
         );
     }
 
@@ -565,25 +586,25 @@ const resolvePresetDeclaration = (
     const websearch = wantsSearch ?? statedWebsearch ?? bootToolbox.websearch ?? sharedToolbox;
     const webfetch = wantsFetch ?? statedWebfetch ?? bootToolbox.webfetch ?? sharedToolbox;
     // THE BROWSER CHAIN, same stated-wins order and a FALSE floor. Three differences from
-    // the two lines above, all of them the row's documented semantics:
+    // the two lines above, all of them the family's documented semantics:
     //   1. the last resort is `false`, never `sharedToolbox` — a shared toolbox does not
     //      imply a Chromium binary (./toolbox.ts `createToolboxHarness`, spec §11);
     //   2. an inherited OBJECT is kept as the card's value, so a deployment posture of
     //      `browser: { allowedHosts: [...] }` reaches the compiled factory instead of
     //      collapsing to `true` — `environmentTools` states WHICH rows are on, not how a
     //      row launches;
-    //   3. an explicit list that omits `screenshot` forces `false` even when the deployment
-    //      enabled the row, exactly as `[]` clears the web pair.
-    // With `wantsScreenshot === false` handled first, the chain below only ever sees
+    //   3. an explicit list that names NONE of the four browser rows forces `false` even
+    //      when the deployment enabled the family, exactly as `[]` clears the web pair.
+    // With `wantsBrowserRows === false` handled first, the chain below only ever sees
     // `true` or `undefined`, so it resolves to the stated posture, the deployment's, or off.
     // `cardBrowser` (not `statedBrowser`) is the second link so a SHIPPED card's own recorded
     // `creation.toolbox` outranks the deployment floor — that is what keeps `chat` off a
     // browser-on deployment while a card that records `browser: true` (the seven live cards)
-    // keeps its row whatever the floor says.
+    // keeps its rows whatever the floor says.
     const browser: boolean | BrowserToolConfiguration =
-        wantsScreenshot === false
+        wantsBrowserRows === false
             ? false
-            : cardBrowser ?? bootToolbox.browser ?? wantsScreenshot ?? false;
+            : cardBrowser ?? bootToolbox.browser ?? wantsBrowserRows ?? false;
 
     const toolbox: HarnessToolboxDefaults = {
         sharedToolbox,

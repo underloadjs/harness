@@ -25,6 +25,9 @@ import {
     assessWorkerToolSurface,
     isAuthorityRuntimeMethod,
     isNestedRunTool,
+    // The shared-state predicate: the browser family must NOT be in that set, which is what
+    // keeps its tool bodies lane-local (see the placement assertions below).
+    isSharedStateTool,
     laneWorkerEnvironment,
     laneWorkerUnsupportedMessage,
     NESTED_RUN_LIMITATION_CODE,
@@ -235,6 +238,24 @@ describe('assessWorkerToolSurface', () => {
         // `harness.runtime.screenshot` must be classifiable or the hello fails for EVERY
         // lane worker, browser-enabled card or not.
         expect(assessWorkerToolSurface({ name: 'screenshot', source: 'x' }).placement).toBe('lane-local');
+        // THE OTHER THREE BROWSER DOORS (2026-11-29 instance task) are the same class for the
+        // same two reasons: a live instance is a child process of the LANE (its id rides back
+        // in the lane's own tool result), and no record-store write happens anywhere. Routing
+        // them to the authority instead would put Chromium on the coordinator's CPU - the
+        // isolation worker mode exists to prevent - and strand the instance in a registry the
+        // lane cannot reach. Pinned as an explicit list (all four, exact placement) so a fifth
+        // row under the `browser` activation cannot be classified silently in one direction
+        // and forgotten in the other.
+        for (const name of ['browser', 'userClick', 'userType']) {
+            expect(assessWorkerToolSurface({ name, source: 'x' }).placement).toBe('lane-local');
+        }
+
+        // The browser family is NOT one of the shared-state tools: none of its four names is
+        // in `SHARED_STATE_TOOL_NAMES`, so a lane body that calls one is never rewritten into
+        // an authority proxy.
+        for (const name of ['screenshot', 'browser', 'userClick', 'userType']) {
+            expect(isSharedStateTool(name)).toBe(false);
+        }
     });
 
     it('names the nested-run refusal on delegate and threadFork without blocking the hello', () => {
@@ -276,10 +297,32 @@ describe('assessWorkerToolSurface', () => {
         // (../../engine/harness.ts builds it beside `search`/`fetch`), and the render writes
         // no canonical state. An unclassified key here fails
         // ./lane-worker-loop.ts's hello guard for every lane worker.
-        expect(LOCAL_RUNTIME_METHODS).toEqual(['delegate', 'search', 'fetch', 'screenshot']);
+        //
+        // THE OTHER THREE BROWSER DOORS join the SAME list on 2026-11-29 (`browser`,
+        // `userClick`, `userType`), and they are the reason this pin is a full exact list
+        // rather than a membership check: the engine registers all four from one opt-in, so
+        // an unclassified fourth key would refuse the hello for every lane worker in the
+        // build - which is exactly the failure this suite caught when the family landed.
+        // Order is the kernel's registration order, so a reader can diff this array against
+        // ../../engine/harness.ts `browserOperations` and see they agree.
+        expect(LOCAL_RUNTIME_METHODS).toEqual([
+            'delegate',
+            'search',
+            'fetch',
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType'
+        ]);
         expect(isAuthorityRuntimeMethod('threadSend')).toBe(true);
         expect(isAuthorityRuntimeMethod('delegate')).toBe(false);
         expect(isAuthorityRuntimeMethod('screenshot')).toBe(false);
+        // None of the instance doors is authority-routed: an instance belongs to the harness
+        // that opened it, so a routed `browser`/`userClick`/`userType` would act on the
+        // coordinator's registry and the lane could never kill its own browser.
+        expect(isAuthorityRuntimeMethod('browser')).toBe(false);
+        expect(isAuthorityRuntimeMethod('userClick')).toBe(false);
+        expect(isAuthorityRuntimeMethod('userType')).toBe(false);
         expect(isAuthorityRuntimeMethod('whatever')).toBe(false);
     });
 

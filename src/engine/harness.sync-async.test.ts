@@ -255,6 +255,11 @@ describe('tool turn policy (R2)', () => {
             // call until its owner answers"). src/harness.action-request-hold.test.ts pins
             // the behaviour; this row is what stops the declaration drifting from it.
             'actionRequest:sync',
+            // The live-instance lifecycle STATES 'sync' (src/engine/tools/runtime/browser.tool.ts
+            // `registration.mode`), like its three siblings: an action returns the id, the
+            // live roster, or the kill receipt that the NEXT turn acts on, so the round
+            // cannot continue without it.
+            'browser:sync',
             'delegate:async',
             // R3/R4: `download` declares 'sync' because the file IS the input to
             // the next turn (same reasoning as read/search/fetch).
@@ -278,7 +283,14 @@ describe('tool turn policy (R2)', () => {
             // default, because its caller needs the receipt (`removedThreadIds`) in the
             // tool message of the same turn.
             'threadDelete:sync',
-            'threadFork:async'
+            'threadFork:async',
+            // The two interaction tools of the 2026-11-29 live-instance family STATE 'sync'
+            // (src/engine/tools/runtime/{userClick,userType}.tool.ts `registration.mode`):
+            // the page's state after the click or the keystrokes — including a navigation
+            // either can cause — is what the next turn reads, so a round that continued
+            // without it would act blind.
+            'userClick:sync',
+            'userType:sync'
         ]);
 
         // The two controls state OPPOSITE policies, and each dispatch honours its own:

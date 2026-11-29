@@ -167,6 +167,9 @@ describe('registration (R1)', () => {
             'url',
             'html',
             'file',
+            // R4 (2026-11-29 browser-instance task): a live instance is a fourth SOURCE, so
+            // the registered row carries it in the same position the factory declares it.
+            'browserId',
             'baseUrl',
             'viewport',
             'fullPage',
@@ -277,10 +280,13 @@ describe('discovery and enablement (R2)', () => {
 
         const report = JSON.parse((toolMessages(brain.messages)[0] as { content: string }).content);
 
-        // §2's point: the model asks for the CAPABILITY and gets the tool. `screenshot` is the
-        // only row carrying `browser`, so the answer is a one-item list rather than a menu.
-        expect(report.enabled).toEqual(['screenshot']);
-        expect(report.matched).toBe(1);
+        // §2's point: the model asks for the CAPABILITY and gets the tool. Since the
+        // 2026-11-29 browser-instance task, FOUR rows carry the `browser` tag — `screenshot`,
+        // `browser`, `userClick`, `userType` — and that is the right answer to "give me the
+        // browser capability": the whole family, in the alphabetical order discovery reports
+        // it. A one-item list would have hidden the three tools the tag also opens.
+        expect(report.enabled).toEqual(['browser', 'screenshot', 'userClick', 'userType']);
+        expect(report.matched).toBe(4);
     });
 
     it('answers a call that arrives before enablement with the guidance to call `toolRequest`', async () => {

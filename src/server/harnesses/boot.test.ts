@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agent, SCREENSHOT_TOOL_NAME, tool, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
+import { agent, tool, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness';
 import type { HarnessCommandConfiguration, HarnessPlugin, HarnessProgress } from '../../engine/harness';
 import { agentProfiles } from '../../engine/agents';
 import { BUILTIN_PLUGINS } from '../../engine/plugin/manifest';
@@ -38,6 +38,10 @@ import {
 } from './agent-state';
 import { harnessBootSignature, resolveHarnessBootConfiguration } from './boot';
 import type { HarnessBootConfiguration, HarnessBootPresetConfiguration } from './boot';
+// The four browser wire names, read as ONE unit by the per-card cross-check below: since
+// 2026-11-29 a card that lists ANY of them wants the whole family, and one `browser` posture
+// turns all four on or off.
+import { BROWSER_TOOL_NAMES } from './browser';
 import { createCoreToolEntries, createToolCatalogue, describeHarness } from './index';
 import { presets } from './presets';
 import { createHarnessRegistry } from './registry';
@@ -511,6 +515,86 @@ describe('R-boot 2b — an explicit empty override is empty, not inherited', () 
         );
     });
 
+    it('reads the WHOLE browser family in the environmentTools cross-check', () => {
+        // ONE POSTURE, FOUR NAMES. `browser` is a single switch and the kernel registers
+        // `screenshot`, `browser`, `userClick` and `userType` from it
+        // (../../engine/harness.ts `browserOperations`), so a stated list that names ANY door
+        // is a card whose factory had the family on. Before 2026-11-29 this gate read
+        // `screenshot` only, so the second case below — a card declaring `browser: false`
+        // beside a list that names `browser` — passed and shipped a harness that registers
+        // four tools behind an `environmentTools` entry that promises none.
+        expect(() =>
+            resolveHarnessBootConfiguration(
+                environmentCard({ environmentTools: [WEB_FETCH_TOOL_NAME, 'userClick'], browser: false })
+            )
+        ).toThrow(
+            'The harness boot configuration presets[0] ("env-card") sets browser to false but its environmentTools lists the browser rows ("screenshot", "browser", "userClick", "userType"). State the row once: list all four browser rows in environmentTools when browser is enabled, or omit the browser override.'
+        );
+
+        // A door that is NOT `screenshot` trips the same gate — the arm the single-name check
+        // could not see.
+        expect(() =>
+            resolveHarnessBootConfiguration(
+                environmentCard({ environmentTools: ['browser'], browser: false })
+            )
+        ).toThrow(
+            'The harness boot configuration presets[0] ("env-card") sets browser to false but its environmentTools lists the browser rows ("screenshot", "browser", "userClick", "userType"). State the row once: list all four browser rows in environmentTools when browser is enabled, or omit the browser override.'
+        );
+
+        // THE OTHER DIRECTION: a stated list naming none of the four rows clears the family,
+        // even against a boot posture that enabled it. This is the `[]`-clears-the-web-pair
+        // rule, applied to a deployment-level opt-in.
+        const cleared = resolveHarnessBootConfiguration({
+            presets: [
+                {
+                    name: 'env-card',
+                    agents: ['general'],
+                    entry: 'general',
+                    ranks: { general: 'A' },
+                    sharedToolbox: false,
+                    environmentTools: [WEB_FETCH_TOOL_NAME]
+                }
+            ],
+            toolbox: { sharedToolbox: false, webfetch: true, browser: true }
+        }).presets[0];
+
+        expect(cleared.environmentTools).toEqual([WEB_FETCH_TOOL_NAME]);
+
+        const clearedTools = Object.keys(cleared.create(SETTINGS, progress).tools);
+
+        for (const name of BROWSER_TOOL_NAMES) {
+            expect(clearedTools).not.toContain(name);
+        }
+
+        // AND THE AGREEING PAIR: the OBJECT posture is an opt-in, so a card that states one
+        // beside a list that names a browser row is consistent (a boolean compare would have
+        // called it a contradiction). The stated list stays authoritative for the DECLARATION,
+        // while the factory registers the whole family the posture enabled.
+        const agreed = resolveHarnessBootConfiguration(
+            environmentCard({
+                environmentTools: [WEB_FETCH_TOOL_NAME, 'screenshot'],
+                browser: { allowedHosts: ['localhost'] }
+            })
+        ).presets[0];
+
+        expect(agreed.creation).toEqual({
+            factory: 'profiled',
+            toolbox: {
+                sharedToolbox: false,
+                websearch: false,
+                webfetch: true,
+                browser: { allowedHosts: ['localhost'] }
+            }
+        });
+        expect(agreed.environmentTools).toEqual([WEB_FETCH_TOOL_NAME, 'screenshot']);
+
+        const agreedTools = Object.keys(agreed.create(SETTINGS, progress).tools);
+
+        for (const name of BROWSER_TOOL_NAMES) {
+            expect(agreedTools).toContain(name);
+        }
+    });
+
     it('tools: [] stays an empty declaration while omission derives from the shared posture', () => {
         const sharedCard = (preset: Partial<HarnessBootPresetConfiguration> = {}): HarnessPreset =>
             resolveHarnessBootConfiguration({
@@ -845,28 +929,41 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         expect(chatTools).not.toContain('read');
         expect(chatTools).not.toContain(WEB_SEARCH_TOOL_NAME);
         expect(chatTools).not.toContain(WEB_FETCH_TOOL_NAME);
-        expect(chatTools).not.toContain(SCREENSHOT_TOOL_NAME);
+        // No browser DOOR either — all four, because one `browser` opt-in is what registers
+        // them and this card records `browser: false`.
+        for (const name of BROWSER_TOOL_NAMES) {
+            expect(chatTools).not.toContain(name);
+        }
 
-        // The seven real cards keep the shared set AND all three rows they declare. Since
-        // 2026-11-29 the shipped live cards STATE the browser row on their own factory
+        // The seven real cards keep the shared set AND every environment row they declare.
+        // Since 2026-11-29 the shipped live cards STATE the browser rows on their own factory
         // (./presets.ts `LIVE_CARD_TOOLBOX`), because boot preserves a shipped `create`
         // closure verbatim and only a factory's own toolbox decides what its harness
         // registers — so the compiled posture carries `browser: true` even under a floor that
-        // states nothing, and the declaration (the list below) agrees with the factory.
+        // states nothing, and the declaration (the list below) agrees with the factory. It
+        // agrees as FOUR names: `browser: true` registers `screenshot`, `browser`,
+        // `userClick` and `userType` from one instance registry
+        // (../../engine/harness.ts `browserOperations`), and a declaration that named one of
+        // them while the harness registered four would be the same split this resolver
+        // exists to prevent.
         expect(general.tools).toEqual([...SHARED_TOOL_NAMES]);
         expect(general.environmentTools).toEqual([
             WEB_SEARCH_TOOL_NAME,
             WEB_FETCH_TOOL_NAME,
-            SCREENSHOT_TOOL_NAME
+            ...BROWSER_TOOL_NAMES
         ]);
         expect(general.creation).toEqual({
             factory: 'profiled',
             toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: true }
         });
-        expect(Object.keys(general.create(SETTINGS, progress).tools)).toContain('read');
-        expect(Object.keys(general.create(SETTINGS, progress).tools)).toContain(
-            SCREENSHOT_TOOL_NAME
-        );
+
+        const generalTools = Object.keys(general.create(SETTINGS, progress).tools);
+
+        expect(generalTools).toContain('read');
+        // DECLARATION = REGISTRATION, door by door.
+        for (const name of BROWSER_TOOL_NAMES) {
+            expect(generalTools).toContain(name);
+        }
     });
 
     it('an advanced factory declares only what the host stated', () => {

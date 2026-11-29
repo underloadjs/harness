@@ -16,7 +16,7 @@
 export const metadata = {
     name: 'screenshot',
     description:
-        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, or `file`; the result is the image, not a text summary. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
+        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. `browserId` is a live browser instance the `browser` tool opened — the page it is showing, its cookies and its scroll position — and it replaces the render source. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
     tags: [
         'browser',
         'screenshot',
@@ -43,6 +43,17 @@ export const metadata = {
                 type: 'string',
                 description:
                     'Path to a local .html/.htm/.xhtml file, relative to the working directory.'
+            },
+
+            // A live `browser` instance to capture instead of rendering a page. It sits in
+            // the same `oneOf` as the three render sources because it IS a source and the
+            // shapes are mutually exclusive; the tool body refuses the combinations the
+            // schema cannot see (`browserId` + `baseUrl`, `browserId` + `viewport`).
+            browserId: {
+                type: 'string',
+                pattern: '^browser-[0-9]+$',
+                description:
+                    'Live browser instance to capture, by the id the `browser` tool reported ("browser-1"). Mutually exclusive with url, html, and file.'
             },
 
             baseUrl: {
@@ -78,7 +89,12 @@ export const metadata = {
         // (`../../core/schema-validation.ts`), which is what makes two sources a
         // refusal rather than a precedence rule; the tool body repeats the check for a
         // raw Tool-object call, which bypasses validation entirely.
-        oneOf: [{ required: ['url'] }, { required: ['html'] }, { required: ['file'] }]
+        oneOf: [
+            { required: ['url'] },
+            { required: ['html'] },
+            { required: ['file'] },
+            { required: ['browserId'] }
+        ]
     }
 };
 

@@ -1265,8 +1265,8 @@ export const registration = {
     // ../../core/tool-manifest.ts:2533 → ../../core/tool-discovery.ts:102), and the ONE
     // routing consumer is ../server/api.ts:2911 — which reads it off a `CatalogueEntry`, and
     // the only entries that ever carry it are the harness-owned rows built by
-    // ../server/harnesses/core.ts:87 (the runtime group). A PACKAGE PRESET row is built by
-    // ../server/harnesses/index.ts:195 `entryOf`, which copies name/group/metadata only, so
+    // ../server/harnesses/core.ts:126-127 (the runtime group). A PACKAGE PRESET row is built by
+    // ../server/harnesses/index.ts:240-248 `entryOf`, which copies name/group/metadata only, so
     // this flag does NOT make `POST /v1/harness/tools/download/executions` answer 403: that
     // route still runs the entry, and the caller gets the entry's own refusal as a 200
     // `ok:false` tool error (../server/api.ts:2941). Making the door honest is a SERVER

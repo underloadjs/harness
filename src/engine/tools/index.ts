@@ -209,31 +209,62 @@ export type {
     WebFetchResult
 } from '../types';
 
-// The browser render sits beside the web pair for the same reason: it is opt-in per
+// The browser family sits beside the web pair for the same reason: each tool is opt-in per
 // harness, and what it closes over is that harness's launch posture (binary or CDP
-// endpoint, SSRF allowlist, concurrency, and the optional `capture` seam) rather than a
-// credential. It is NOT in `presetTools` — a preset is shared by every harness, and a
-// browser is a deployment dependency the default harness must not advertise.
+// endpoint, SSRF allowlist, concurrency, the optional `capture` seam, and the cap on live
+// instances) rather than a credential. None of them is in `presetTools` — a preset is
+// shared by every harness, and a browser is a deployment dependency the default harness
+// must not advertise.
 //
-// The factory itself imports nothing external: Playwright, `node:path`, `node:url`, and
-// `node:dns/promises` all load lazily inside `./playwright`, because this line makes the
-// module statically reachable from `src/engine/browser.ts`.
+// The factories themselves import nothing external: Playwright, `node:path`, `node:url`,
+// and `node:dns/promises` all load lazily inside `./playwright`, because this line makes
+// the module statically reachable from `src/engine/browser.ts`.
 export {
+    BROWSER_METADATA,
+    BROWSER_TOOL_NAME,
+    closeBrowserInstances,
     closeScreenshotBrowsers,
+    createBrowserTool,
+    createBrowserToolset,
+    createUserClickTool,
+    createUserTypeTool,
     createScreenshotTool,
     SCREENSHOT_METADATA,
-    SCREENSHOT_TOOL_NAME
+    SCREENSHOT_TOOL_NAME,
+    USER_CLICK_METADATA,
+    USER_CLICK_TOOL_NAME,
+    USER_TYPE_METADATA,
+    USER_TYPE_TOOL_NAME
 } from './browser';
 export type {
+    BrowserInstanceAction,
+    BrowserInstanceHandle,
+    BrowserInstanceLauncher,
+    BrowserInstanceSummary,
+    BrowserInstanceViewport,
+    BrowserParameters,
     BrowserToolConfiguration,
+    BrowserToolResult,
     ScreenshotCapture,
     ScreenshotCaptureSpec,
     ScreenshotCapturedImage,
     ScreenshotParameters,
     ScreenshotResolvedRequest,
     ScreenshotTile,
-    ScreenshotViewport
+    ScreenshotViewport,
+    UserClickParameters,
+    UserClickResult,
+    UserTypeParameters,
+    UserTypeResult
 } from '../types';
+export type {
+    BrowserInstanceRegistry,
+    BrowserInstanceRegistryOptions,
+    BrowserToolOptions,
+    BrowserToolset,
+    BrowserToolsetOptions,
+    ScreenshotToolOptions
+} from './browser';
 
 // `download` IS in `presetTools` (no credential, no per-harness closure), but its
 // types are re-exported here like the web tools' so a direct caller can type the

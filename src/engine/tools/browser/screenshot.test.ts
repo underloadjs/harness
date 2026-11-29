@@ -151,11 +151,16 @@ const jpegBytes = (bytes: number): number[] => [
 // model reads: the posture, the escape hatch this harness actually configured, the tile
 // shape of the result, and who owns the request policy.
 const DESCRIPTION_LEAD =
-    'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, or `file`; the result is the image, not a text summary. Private and loopback URLs are blocked unless the host allows them.';
+    'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. Private and loopback URLs are blocked unless the host allows them.';
 const DESCRIPTION_POSTURE =
     'Only public pages are rendered: loopback and private address forms are refused for the page AND for every subresource it loads, and a public name whose address is private is refused too whenever names can be resolved here. The check runs before the browser connects, so a name that answers differently a moment later can still rebind.';
 const DESCRIPTION_TILES =
     'A page taller than the capture ceiling comes back as up to 4 stacked images in reading order; a page that needs more fails and asks for a section capture.';
+// The 2026-11-29 browser-instance task (R4) added a fourth source, and the description
+// states it between the tile shape and the context posture: what the tool can look at,
+// then what it does not carry into the page.
+const DESCRIPTION_LIVE =
+    'Pass `browserId` (an id the `browser` tool reported, like "browser-1") to capture a browser instance that is already open — the page it is showing, its cookies and its scroll position — instead of rendering a page; the id replaces `url`, `html`, or `file`, and the image ladder is the same one a one-shot render runs.';
 const DESCRIPTION_POINTERS =
     'For the TEXT of a page use `fetch`; for raw bytes of a file use `download` — a screenshot is for what only pixels can answer.';
 const DESCRIPTION_UNTRUSTED =
@@ -166,7 +171,7 @@ const ENGINE_DEFAULT = 'Each capture is a fresh anonymous browser context: no co
 const ENGINE_SEAM = 'This harness renders through an injected capture implementation, which owns its own request policy.';
 
 const descriptionOf = (escape: string, engine: string): string =>
-    [DESCRIPTION_LEAD, DESCRIPTION_POSTURE, escape, DESCRIPTION_TILES, engine, DESCRIPTION_POINTERS, DESCRIPTION_UNTRUSTED].join(' ');
+    [DESCRIPTION_LEAD, DESCRIPTION_POSTURE, escape, DESCRIPTION_TILES, DESCRIPTION_LIVE, engine, DESCRIPTION_POINTERS, DESCRIPTION_UNTRUSTED].join(' ');
 
 // ---------------------------------------------------------------------------
 // 1. The declared surface (§3 + §1: searchable, sync, and honest about its posture)
@@ -248,6 +253,7 @@ describe('the declared tool surface', () => {
             'url',
             'html',
             'file',
+            'browserId',
             'baseUrl',
             'viewport',
             'fullPage',
@@ -261,9 +267,24 @@ describe('the declared tool surface', () => {
         // `additionalProperties: false` is what makes a hallucinated argument fail loudly
         // rather than silently doing the wrong render.
         expect(parameters.additionalProperties).toBe(false);
-        // The exclusivity is a `oneOf` of three `required` branches, i.e. exactly one of
-        // url/html/file may match — the form the validator actually enforces.
-        expect(parameters.oneOf).toEqual([{ required: ['url'] }, { required: ['html'] }, { required: ['file'] }]);
+        // The exclusivity is a `oneOf` of four `required` branches, i.e. exactly one of
+        // url/html/file/browserId may match — the form the validator actually enforces.
+        // R4 made a live instance a SOURCE, not a modifier, so it sits in this list rather
+        // than beside it.
+        expect(parameters.oneOf).toEqual([
+            { required: ['url'] },
+            { required: ['html'] },
+            { required: ['file'] },
+            { required: ['browserId'] }
+        ]);
+        // The id is the shape the `browser` tool issues, and the pattern is what refuses a
+        // hallucinated id before a registry lookup can mistake it for a dead instance.
+        expect((parameters.properties as Record<string, unknown>).browserId).toEqual({
+            type: 'string',
+            pattern: '^browser-[0-9]+$',
+            description:
+                'Live browser instance to capture, by the id the `browser` tool reported ("browser-1"). Mutually exclusive with url, html, and file.'
+        });
 
         const viewport = (parameters.properties as Record<string, unknown>).viewport as {
             additionalProperties: boolean;
@@ -370,9 +391,9 @@ describe('argument validation in the tool body (spec §3)', () => {
         ]);
 
         expect(messages).toEqual({
-            'no source': 'screenshot needs exactly one of "url", "html", or "file".',
-            'two sources': 'screenshot accepts only one source: pass one of "url", "html", or "file".',
-            'three sources': 'screenshot accepts only one source: pass one of "url", "html", or "file".',
+            'no source': 'screenshot needs exactly one of "url", "html", "file", or "browserId".',
+            'two sources': 'screenshot accepts only one source: pass one of "url", "html", "file", or "browserId".',
+            'three sources': 'screenshot accepts only one source: pass one of "url", "html", "file", or "browserId".',
             'width low': 'screenshot "viewport.width" must be between 320 and 4096; received 319.',
             'width high': 'screenshot "viewport.width" must be between 320 and 4096; received 4097.',
             'height low': 'screenshot "viewport.height" must be between 240 and 4096; received 239.',
@@ -420,7 +441,9 @@ describe('argument validation in the tool body (spec §3)', () => {
         }
 
         expect(error).toBeInstanceOf(HarnessError);
-        expect((error as HarnessError).message).toBe('screenshot needs exactly one of "url", "html", or "file".');
+        expect((error as HarnessError).message).toBe(
+            'screenshot needs exactly one of "url", "html", "file", or "browserId".'
+        );
     });
 
     it('takes the bare URL a direct caller passes, the same ergonomic `fetch` keeps', async () => {

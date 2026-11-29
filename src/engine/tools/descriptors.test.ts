@@ -135,6 +135,12 @@ const ALL_PACKAGE_NAMES = [
     'screenshot',
     // Issue 0027: the 'threads'-group release door, order 255.
     'threadDelete',
+    // The live-instance family (2026-11-29 browser-instance task), same activation as
+    // `screenshot`. `order` is the primary key of registration order, so 256/257/258 land
+    // right after the 255 rows above: open the instance, click in it, type into it.
+    'browser',
+    'userClick',
+    'userType',
     'threadSend',
     'threadRead',
     'threadList'
@@ -167,14 +173,16 @@ describe('live Node descriptor catalogue (T24)', () => {
         expect(BUILTIN_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name)).not.toContain(
             'syntax'
         );
-        // The generated manifest ships 35 package rows (the historical entries, plus
+        // The generated manifest ships 38 package rows (the historical entries, plus
         // the `threadDelete` runtime entry at order 255, the `knowledge`
-        // runtime entry at order 95, the `sleep` runtime entry at order 145 and the
-        // `screenshot` browser render at order 255); the
-        // filter above removes `syntax`, so 34 is the stale table this simulation really
+        // runtime entry at order 95, the `sleep` runtime entry at order 145, the
+        // `screenshot` browser render at order 255, and the live-instance family of the
+        // 2026-11-29 browser-instance task — `browser` 256, `userClick` 257, `userType`
+        // 258); the
+        // filter above removes `syntax`, so 37 is the stale table this simulation really
         // contains. Kept exact on purpose: a row count that silently moves is how a
         // new `.tool.ts` stops being covered by this file.
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(34);
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(37);
 
         // The live scan still reports the whole package tree, in scan order. The
         // generated table is one row shorter: it lost `syntax` to the filter above.
@@ -327,8 +335,13 @@ describe('live Node descriptor catalogue (T24)', () => {
         'threadFork',
         // The browser render is listable (`listed: true`) with the NEW `browser`
         // activation, the LAST entry of `ACTIVATION_ORDER` (descriptors.ts:305-315),
-        // so it sorts after every other capability row.
+        // so it sorts after every other capability row. The 2026-11-29 live-instance
+        // family joined that same activation and sorts after `screenshot` by its own
+        // `order` values (256/257/258): open the instance, click in it, type in it.
         'screenshot',
+        'browser',
+        'userClick',
+        'userType',
         ]);
         // A package catalogue can never contain a host-folder row.
         expect(EXTERNAL_DESCRIPTORS).toEqual([]);
