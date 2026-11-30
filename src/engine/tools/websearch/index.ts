@@ -274,6 +274,56 @@ const readDomains = (value: unknown, name: string): string[] | undefined => {
     return domains.length > 0 ? domains : undefined;
 };
 
+// D2 — the include/exclude combination that can never match. A caller that puts
+// the same domain in both lists asks for a contradiction: Exa and Tavily intersect
+// the two filters, so every row from that domain is admitted and refused at once
+// and the provider answers `results: []` with no explanation; Linkup ignores the
+// domain filters entirely (see ./linkup), so the caller's intent is silently lost
+// as well. Nothing is charged for a query that cannot succeed, so the invocation
+// is refused before dispatch, the same policy as the inverted-date check in
+// readInvocation.
+//
+// COMPARISON IS EXACT-STRING ONLY. The two lists arrive normalized by readDomains
+// (trimmed, lowercased, scheme and one trailing slash removed; wildcards, paths and
+// ports preserved literally), and only those normalized strings are compared. No
+// parent/subdomain, wildcard/apex, path-prefix, port or IDN semantics are invented
+// here: `nature.com` vs `*.nature.com` is NOT treated as a clash, because whether
+// those two filters cancel out is the provider's rule, not this guard's, and a
+// refusal the provider cannot justify loses a legal query. (The same reason F11
+// gated Exa's category combinations on the resolved provider.)
+//
+// PARTIAL OVERLAP IS LEGAL and must reach the provider: only a non-empty include
+// list whose EVERY unique entry is also excluded is refused. `["nature.com",
+// "science.org"]` against `["nature.com"]` still has science.org to match.
+//
+// Returns the clashing normalized domains in first-occurrence order, each named
+// once (a duplicated include entry must not repeat in the message), or undefined
+// when the combination is legal. Both arguments are already-validated lists:
+// readDomains returns undefined for an absent list and throws for an empty or
+// malformed one, so `undefined` here means "no contradiction", never "empty list".
+const fullyExcludedDomains = (
+    includeDomains: string[] | undefined,
+    excludeDomains: string[] | undefined
+): string[] | undefined => {
+    if (includeDomains === undefined || excludeDomains === undefined) return undefined;
+
+    const excluded = new Set(excludeDomains);
+    const clashes: string[] = [];
+    const named = new Set<string>();
+
+    for (const domain of includeDomains) {
+        if (excluded.has(domain) && !named.has(domain)) {
+            named.add(domain);
+            clashes.push(domain);
+        }
+    }
+
+    // Every unique include entry is excluded. Comparing against the unique include
+    // count (not the array length) keeps a duplicated include entry from making a
+    // fully excluded list look partially covered.
+    return clashes.length > 0 && clashes.length === new Set(includeDomains).size ? clashes : undefined;
+};
+
 // A date filter is an ISO-8601 date or datetime, validated rather than passed
 // through: Exa rejects a malformed one with a 400 that would otherwise arrive as
 // an opaque "Exa search failed", costing the turn twice.
@@ -413,6 +463,30 @@ const readInvocation = (
     if (provider === 'exa' && category === 'people' && excludeDomains !== undefined) {
         throw new HarnessError(
             'search category "people" does not support "excludeDomains". Drop the category or the domain filter.'
+        );
+    }
+
+    // D2 — provider-independent, pre-dispatch refusal for the one include/exclude
+    // combination that provably cannot match: every unique included domain is also
+    // excluded (see fullyExcludedDomains above). Deliberately placed AFTER the field
+    // reads and the Exa-only gates above so an existing, more precise error keeps
+    // its precedence: a malformed domain still names the offending entry, and
+    // `category: "people"` + `excludeDomains` still explains the category conflict
+    // rather than blaming a list overlap the caller could not act on first.
+    //
+    // Not gated on the resolved provider: Exa and Tavily intersect the lists (empty
+    // answer), and Linkup drops the domain filters (silent intent loss). All three
+    // would spend a paid request to return nothing usable, so the refusal is the
+    // same for all three — unlike F11's category rules, which only Exa enforces.
+    const excludedIncludes = fullyExcludedDomains(includeDomains, excludeDomains);
+
+    if (excludedIncludes !== undefined) {
+        // Quote each clashing normalized domain so the caller can match it against
+        // the list entries it sent; comma-separated in first-occurrence order.
+        const quoted = excludedIncludes.map((domain) => `"${domain}"`).join(', ');
+
+        throw new HarnessError(
+            `search includeDomains and excludeDomains overlap on ${quoted}; every included domain is excluded, so no result can match. Remove the overlapping domains from one of the lists.`
         );
     }
 

@@ -24,6 +24,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BROWSER_ID_PATTERN, BROWSER_METADATA, USER_CLICK_METADATA, USER_TYPE_METADATA, createBrowserToolset } from './index';
+// The zero-import static entry: the manifest carries THIS description/schema, so the local
+// source/extension claims must be true of both copies.
+import { metadata as STATIC_BROWSER_METADATA } from '../runtime/browser.tool';
 
 // The surface-id grammar, asserted as a LITERAL rather than imported: ../surface/router.ts owns
 // the exported constant (§6.2), and ./user-alias.test.ts is where the three copies — the router's,
@@ -37,6 +40,7 @@ import type {
     BrowserToolConfiguration,
     ScreenshotCaptureSpec,
     ScreenshotCapturedImage,
+    ScreenshotLocalSource,
     Tool
 } from '../../types';
 
@@ -48,6 +52,7 @@ import type {
 // defaults the tool fills in are part of the contract being pinned.
 type RecordedCall =
     | { op: 'navigate'; options: Record<string, unknown> }
+    | { op: 'navigateSource'; source: ScreenshotLocalSource; options: Record<string, unknown> }
     | { op: 'click'; options: Record<string, unknown> }
     | { op: 'type'; options: Record<string, unknown> }
     | { op: 'close' };
@@ -75,6 +80,16 @@ const createFakeHandle = (page: { url?: string; title?: string } = {}): FakeHand
         navigate: async (options) => {
             pageUrl = options.url;
             await verb('navigate', options as unknown as Record<string, unknown>);
+        },
+        // The real capability's shape, always present in THIS fake: the tool-layer pins are
+        // about what reaches a launcher that can render local sources. The URL-only refusal
+        // lives in ./instances.test.ts, where the missing capability is the subject.
+        navigateSource: async (source, options = {}) => {
+            calls.push({ op: 'navigateSource', source, options: options as unknown as Record<string, unknown> });
+
+            if (closed) throw new Error('Target page, context or browser has been closed');
+
+            pageUrl = source.mode === 'html' ? 'about:blank' : source.url;
         },
         click: (options) => verb('click', options as unknown as Record<string, unknown>),
         type: (options) => verb('type', options as unknown as Record<string, unknown>),
@@ -241,11 +256,20 @@ describe('the declared surface', () => {
         ]);
     });
 
-    it('declares the `browser` schema: five properties, one required, and the action enum', () => {
+    it('declares the `browser` schema: eight properties, one required, and the action enum', () => {
         const parameters = BROWSER_METADATA.parameters as Record<string, unknown>;
         const properties = parameters.properties as Record<string, Record<string, unknown>>;
 
-        expect(Object.keys(properties)).toEqual(['action', 'id', 'url', 'viewport', 'timeoutMs']);
+        expect(Object.keys(properties)).toEqual([
+            'action',
+            'id',
+            'url',
+            'html',
+            'file',
+            'baseUrl',
+            'viewport',
+            'timeoutMs'
+        ]);
         expect(parameters.additionalProperties).toBe(false);
         expect(parameters.required).toEqual(['action']);
         // The action vocabulary, in the order the body's sentences quote it.
@@ -255,7 +279,22 @@ describe('the declared surface', () => {
         // string is for the provider and `BROWSER_ID_EXPRESSION` is the door that bites.
         expect(properties.id!.pattern).toBe(BROWSER_ID_PATTERN);
         expect(BROWSER_ID_PATTERN).toBe('^browser-[0-9]+$');
+        // R1/R2/R3: the three source arguments exist on the wire, and the file one states the
+        // shared extension policy (`.svg` included).
+        expect(properties.url!.description).toContain('Http(s) only');
+        expect(properties.html!.description).toContain('setContent');
+        expect(properties.file!.description).toContain('.html/.htm/.xhtml/.svg');
+        expect(properties.baseUrl!.description).toContain('With "html" only');
         expect((properties.viewport as Record<string, unknown>).additionalProperties).toBe(false);
+
+        // The STATIC entry the manifest ships advertises the same arguments and extension
+        // policy: a model that reads the catalogue before a harness exists cannot learn a
+        // narrower surface than the configured row.
+        const staticProperties = (STATIC_BROWSER_METADATA.parameters as { properties: Record<string, Record<string, unknown>> }).properties;
+
+        expect(Object.keys(staticProperties)).toEqual(Object.keys(properties));
+        expect(staticProperties.file!.description).toBe(properties.file!.description);
+        expect(STATIC_BROWSER_METADATA.description).toContain('.html, .htm, .xhtml, or .svg');
     });
 
     it('declares the interaction schemas: `selector` required, the two id spellings in a root oneOf', () => {
@@ -358,6 +397,16 @@ describe('the schema door', () => {
         expect(resolveToolParameters(schema, navigate, 'model')).toEqual(navigate);
         expect(resolveToolParameters(schema, { action: 'list' }, 'model')).toEqual({ action: 'list' });
 
+        // R1/R2: the new source arguments are schema-legal on both source-bearing actions.
+        const html = { action: 'start', html: '<p>hi</p>', baseUrl: 'https://cdn.example/' };
+
+        expect(resolveToolParameters(schema, html, 'model')).toEqual(html);
+        expect(resolveToolParameters(schema, { action: 'navigate', id: 'browser-1', file: 'docs/report.svg' }, 'model')).toEqual({
+            action: 'navigate',
+            id: 'browser-1',
+            file: 'docs/report.svg'
+        });
+
         // `pattern` is documentation for this validator, so the id shape is the BODY's job —
         // pinned as a refusal in section 3. The schema still declares it, which is what tells
         // a provider-side validator to refuse it.
@@ -420,19 +469,49 @@ describe('the per-action argument rules', () => {
             ['start with an id', { action: 'start', id: 'browser-1' }],
             ['start with maxBytes', { action: 'start', maxBytes: 1_000 }],
             ['start with an empty url', { action: 'start', url: '   ' }],
+            ['start with two sources', { action: 'start', url: 'https://example.com/x', html: '<p/>' }],
+            ['start with html and file', { action: 'start', html: '<p/>', file: 'a.html' }],
+            ['start with url and file', { action: 'start', url: 'https://example.com/x', file: 'a.svg' }],
+            ['start with three sources', { action: 'start', url: 'https://example.com/x', html: '<p/>', file: 'a.svg' }],
+            ['start with baseUrl but no html', { action: 'start', baseUrl: 'https://cdn.example/' }],
+            ['start with baseUrl and url', { action: 'start', url: 'https://example.com/x', baseUrl: 'https://cdn.example/' }],
+            ['start with empty html', { action: 'start', html: '' }],
+            ['start with bad baseUrl', { action: 'start', html: '<p/>', baseUrl: 'not-a-url' }],
+            ['start with baseUrl credentials', { action: 'start', html: '<p/>', baseUrl: 'https://user:pw@cdn.example/' }],
+            ['start with an empty file', { action: 'start', file: '' }],
+            ['start with a non-document file', { action: 'start', file: 'notes.txt' }],
+            ['start with an image file', { action: 'start', file: 'photo.png' }],
+            ['start with a compressed svg', { action: 'start', file: 'drawing.svgz' }],
+            ['start with a file NUL', { action: 'start', file: 'a\u0000.svg' }],
             ['start with a bad viewport', { action: 'start', viewport: { width: 319 } }],
             ['start with a bad dpr', { action: 'start', viewport: { deviceScaleFactor: 4 } }],
             ['start with a bad timeout', { action: 'start', timeoutMs: 999 }],
             ['navigate without an id', { action: 'navigate', url: 'https://example.com/x' }],
             ['navigate with a malformed id', { action: 'navigate', id: 'instance-1', url: 'https://example.com/x' }],
-            ['navigate without a url', { action: 'navigate', id: 'browser-1' }],
+            ['navigate without a source', { action: 'navigate', id: 'browser-1' }],
+            ['navigate with two sources', { action: 'navigate', id: 'browser-1', url: 'https://example.com/x', html: '<p/>' }],
+            ['navigate with url and file', { action: 'navigate', id: 'browser-1', url: 'https://example.com/x', file: 'a.svg' }],
+            ['navigate with three sources', { action: 'navigate', id: 'browser-1', url: 'https://example.com/x', html: '<p/>', file: 'a.svg' }],
+            ['navigate with html and file', { action: 'navigate', id: 'browser-1', html: '<p/>', file: 'a.svg' }],
             ['navigate with a viewport', { action: 'navigate', id: 'browser-1', url: 'https://example.com/x', viewport: { width: 800 } }],
+            ['navigate with baseUrl but no html', { action: 'navigate', id: 'browser-1', url: 'https://example.com/x', baseUrl: 'https://cdn.example/' }],
+            ['navigate with empty html', { action: 'navigate', id: 'browser-1', html: '' }],
             ['list with an id', { action: 'list', id: 'browser-1' }],
             ['list with a url', { action: 'list', url: 'https://example.com/x' }],
+            ['list with html', { action: 'list', html: '<p/>' }],
+            ['list with a file', { action: 'list', file: 'a.svg' }],
+            ['list with baseUrl', { action: 'list', baseUrl: 'https://cdn.example/' }],
             ['list with a viewport', { action: 'list', viewport: { width: 800 } }],
             ['kill without an id', { action: 'kill' }],
             ['kill with a url', { action: 'kill', id: 'browser-1', url: 'https://example.com/x' }],
+            ['kill with html', { action: 'kill', id: 'browser-1', html: '<p/>' }],
+            ['kill with a file', { action: 'kill', id: 'browser-1', file: 'a.svg' }],
+            ['kill with baseUrl', { action: 'kill', id: 'browser-1', baseUrl: 'https://cdn.example/' }],
             ['killAll with an id', { action: 'killAll', id: 'browser-1' }],
+            ['killAll with a url', { action: 'killAll', url: 'https://example.com/x' }],
+            ['killAll with html', { action: 'killAll', html: '<p/>' }],
+            ['killAll with a file', { action: 'killAll', file: 'a.svg' }],
+            ['killAll with baseUrl', { action: 'killAll', baseUrl: 'https://cdn.example/' }],
             ['list with a bad timeout', { action: 'list', timeoutMs: 120_001 }]
         ] as const;
 
@@ -441,21 +520,60 @@ describe('the per-action argument rules', () => {
             'start with an id': 'browser action "start" issues its own id; "id" names an instance to "navigate", "kill", `userClick`, or `userType`.',
             'start with maxBytes': 'browser "maxBytes" belongs to `screenshot`; an action "start" returns an id, not an image.',
             'start with an empty url': 'browser "url" must be a non-empty http(s) URL.',
+            'start with two sources':
+                'browser action "start" accepts only one page source: pass at most one of "url", "html", or "file".',
+            'start with html and file':
+                'browser action "start" accepts only one page source: pass at most one of "url", "html", or "file".',
+            'start with url and file':
+                'browser action "start" accepts only one page source: pass at most one of "url", "html", or "file".',
+            'start with three sources':
+                'browser action "start" accepts only one page source: pass at most one of "url", "html", or "file".',
+            'start with baseUrl but no html': 'browser "baseUrl" is only accepted with "html"; a url or file is already its own base.',
+            'start with baseUrl and url': 'browser "baseUrl" is only accepted with "html"; a url or file is already its own base.',
+            'start with empty html': 'browser "html" must be a non-empty HTML string.',
+            'start with bad baseUrl': 'browser "baseUrl" must be an absolute http(s) URL without credentials.',
+            'start with baseUrl credentials': 'browser "baseUrl" must be an absolute http(s) URL without credentials.',
+            'start with an empty file': 'browser "file" must be a path to a local .html, .htm, .xhtml, or .svg file.',
+            'start with a non-document file': 'browser "file" must end in .html, .htm, .xhtml, or .svg.',
+            'start with an image file': 'browser "file" must end in .html, .htm, .xhtml, or .svg.',
+            'start with a compressed svg': 'browser "file" must end in .html, .htm, .xhtml, or .svg.',
+            'start with a file NUL': 'browser "file" must not contain a NUL character.',
             'start with a bad viewport': 'browser "viewport.width" must be between 320 and 4096; received 319.',
             'start with a bad dpr': 'browser "viewport.deviceScaleFactor" must be between 1 and 3; received 4.',
             'start with a bad timeout': 'browser "timeoutMs" must be between 1000 and 120000; received 999.',
             'navigate without an id': 'browser "id" needs an instance id like "browser-1"; the browser tool\'s action "list" reports the live ids.',
             'navigate with a malformed id':
                 'browser "id" must be an instance id this harness issued, like "browser-1"; the browser tool\'s action "list" reports the live ids.',
-            'navigate without a url': 'browser action "navigate" needs a "url" to open in the instance.',
+            'navigate without a source': 'browser action "navigate" needs exactly one page source: pass one of "url", "html", or "file".',
+            'navigate with two sources':
+                'browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".',
+            'navigate with url and file':
+                'browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".',
+            'navigate with three sources':
+                'browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".',
+            'navigate with html and file':
+                'browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".',
             'navigate with a viewport':
                 'browser "viewport" belongs to action "start"; action "navigate" keeps the viewport the instance opened with.',
+            'navigate with baseUrl but no html':
+                'browser "baseUrl" is only accepted with "html"; a url or file is already its own base.',
+            'navigate with empty html': 'browser "html" must be a non-empty HTML string.',
             'list with an id': 'browser action "list" reports every live instance and takes no other argument.',
             'list with a url': 'browser action "list" reports every live instance and takes no other argument.',
+            'list with html': 'browser action "list" reports every live instance and takes no other argument.',
+            'list with a file': 'browser action "list" reports every live instance and takes no other argument.',
+            'list with baseUrl': 'browser action "list" reports every live instance and takes no other argument.',
             'list with a viewport': 'browser action "list" reports every live instance and takes no other argument.',
             'kill without an id': 'browser "id" needs an instance id like "browser-1"; the browser tool\'s action "list" reports the live ids.',
             'kill with a url': 'browser action "kill" closes one instance by "id" and takes no other argument.',
+            'kill with html': 'browser action "kill" closes one instance by "id" and takes no other argument.',
+            'kill with a file': 'browser action "kill" closes one instance by "id" and takes no other argument.',
+            'kill with baseUrl': 'browser action "kill" closes one instance by "id" and takes no other argument.',
             'killAll with an id': 'browser action "killAll" closes every live instance and takes no other argument.',
+            'killAll with a url': 'browser action "killAll" closes every live instance and takes no other argument.',
+            'killAll with html': 'browser action "killAll" closes every live instance and takes no other argument.',
+            'killAll with a file': 'browser action "killAll" closes every live instance and takes no other argument.',
+            'killAll with baseUrl': 'browser action "killAll" closes every live instance and takes no other argument.',
             // `timeoutMs` is read BEFORE the action dispatches (./index.ts:1314), so a bad
             // figure is refused for `list` too — an unused argument is still a wrong argument.
             'list with a bad timeout': 'browser "timeoutMs" must be between 1000 and 120000; received 120001.'
@@ -507,6 +625,68 @@ describe('the `browser` results', () => {
             title: 'A'
         });
         expect(handles[0]!.calls).toEqual([{ op: 'navigate', options: { url: 'https://example.com/b', timeoutMs: 60_000 } }]);
+    });
+
+    it('starts an injected HTML source from a blank launch, with the base and no leak of a url', async () => {
+        const { toolset, handles, launches } = createHarnessTools();
+
+        expect(
+            await callBrowser(toolset.browser, {
+                action: 'start',
+                html: '<p>injected</p>',
+                baseUrl: 'HTTPS://CDN.Example/base/',
+                viewport: { width: 800, height: 600 },
+                timeoutMs: 45_000
+            })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: 'a page' });
+
+        // The launch options keep their URL-only shape: a local source is NOT smuggled through
+        // `url`, so an existing custom launcher cannot silently ignore it.
+        expect(launches).toEqual([{ viewport: { width: 800, height: 600 }, timeoutMs: 45_000 }]);
+        expect(Object.keys(launches[0]!)).toEqual(['viewport', 'timeoutMs']);
+        // The source reaches the capability with the baseUrl NORMALISED by `fetchableUrl`.
+        expect(handles[0]!.calls).toEqual([
+            {
+                op: 'navigateSource',
+                source: { mode: 'html', html: '<p>injected</p>', baseUrl: 'https://cdn.example/base/' },
+                options: { timeoutMs: 45_000 }
+            }
+        ]);
+    });
+
+    it('starts and navigates a FILE source, and accepts .svg case-insensitively', async () => {
+        const { toolset, handles, launches } = createHarnessTools();
+
+        expect(await callBrowser(toolset.browser, { action: 'start', file: 'docs/Figure.SVG' })).toEqual({
+            id: 'browser-1',
+            url: `file://${process.cwd()}/docs/Figure.SVG`,
+            title: 'a page'
+        });
+        // The `file` argument is resolved ONCE (page + url + directory), and the launch stays
+        // blank: the source capability owns the navigation.
+        expect(launches[0]!.url).toBeUndefined();
+        expect(handles[0]!.calls[0]).toEqual({
+            op: 'navigateSource',
+            source: {
+                mode: 'file',
+                path: `${process.cwd()}/docs/Figure.SVG`,
+                url: `file://${process.cwd()}/docs/Figure.SVG`,
+                directory: `${process.cwd()}/docs`
+            },
+            options: { timeoutMs: 30_000 }
+        });
+
+        expect(await callBrowser(toolset.browser, { action: 'navigate', id: 'browser-1', html: '<p>next</p>', baseUrl: 'https://cdn.example/' })).toEqual({
+            id: 'browser-1',
+            url: 'about:blank',
+            title: 'a page'
+        });
+        expect(handles[0]!.calls[1]).toEqual({
+            op: 'navigateSource',
+            source: { mode: 'html', html: '<p>next</p>', baseUrl: 'https://cdn.example/' },
+            options: { timeoutMs: 30_000 }
+        });
+        expect(handles[0]!.closeCount()).toBe(0);
     });
 
     it('list reports the live ids with their url, title and start time, in start order', async () => {
@@ -655,6 +835,22 @@ describe('userClick and userType', () => {
             // An empty `text` is legal and means "focus the field" — the schema has no
             // `minLength` for exactly that reason, and the tool sends the empty string.
             { op: 'type', options: { selector: '#q', text: '', pressEnter: true, timeoutMs: 1_000 } }
+        ]);
+    });
+
+    it('accepts the timeout bounds themselves, 1000 and 120000, and forwards them (R7)', async () => {
+        // The per-call `timeoutMs` was already configurable and R7 does not change it. The two
+        // ENDPOINTS of the documented range are the interesting values: 999/120001 are refused
+        // above, and these must reach the handle as given.
+        const { toolset, handles } = createHarnessTools({}, { pages: [{ url: 'https://example.com/form', title: 'Form' }] });
+
+        await callBrowser(toolset.browser, { action: 'start', url: 'https://example.com/form' });
+        await toolset.userClick({ browserId: 'browser-1', selector: '#go', timeoutMs: 1_000 });
+        await toolset.userType({ browserId: 'browser-1', selector: '#q', text: 'x', timeoutMs: 120_000 });
+
+        expect(handles[0]!.calls).toEqual([
+            { op: 'click', options: { selector: '#go', button: 'left', doubleClick: false, timeoutMs: 1_000 } },
+            { op: 'type', options: { selector: '#q', text: 'x', pressEnter: false, timeoutMs: 120_000 } }
         ]);
     });
 

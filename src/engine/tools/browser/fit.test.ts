@@ -35,6 +35,7 @@ import {
     MAX_TILES,
     TILE_CAP_MESSAGE,
     clampTarget,
+    fitLabelsForTarget,
     fitScreenshot,
     planTiles,
     tileCountFor
@@ -679,5 +680,73 @@ describe('fitScreenshot — the `labels` hook', () => {
                 labels: undefined
             })
         ).rejects.toThrow(FIT_FAILURE_MESSAGE);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The target-aware sentence (R6, 2026-11-30 diagnostics pass)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS: the profile sentence names "the attachment limit", which is only the truth
+// when the ladder was planned against the profile. A per-call or configured `maxBytes` below
+// it is the limit the image actually missed, and blaming the profile sends the model to a
+// media-profile change it cannot make. `fitLabelsForTarget` is the ONE decision, chosen by the
+// EFFECTIVE numeric target (`clampTarget`'s answer at every browser call site), never by "did
+// the caller pass an argument".
+
+describe('fitLabelsForTarget — the limit the sentence names (R6)', () => {
+    it('names maxBytes and the target when the target is below the profile', async () => {
+        expect(fitLabelsForTarget(3_000, MAX_DOWNLOAD_ATTACHMENT_BYTES)).toEqual({
+            fitFailure:
+                'screenshot could not fit the page under "maxBytes" (3000); raise it or narrow the viewport.',
+            // R6 changes only the fit sentence: the tile cap is a geometry refusal and keeps
+            // its exact wording.
+            tileCap: TILE_CAP_MESSAGE
+        });
+
+        // And it is the sentence the fitter actually throws when the caller passes these
+        // labels: one capture over target on every rung, so the whole viewport ladder runs
+        // and the refusal is the target-aware one.
+        const box = recorder((spec) => image(3_001, spec.type));
+
+        await expect(
+            fitScreenshot({
+                targetBytes: 3_000,
+                width: 1_280,
+                height: 720,
+                fullPage: false,
+                capture: box.capture,
+                labels: fitLabelsForTarget(3_000, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+            })
+        ).rejects.toThrow(
+            'screenshot could not fit the page under "maxBytes" (3000); raise it or narrow the viewport.'
+        );
+        expect(box.specs).toEqual(RUNGS);
+    });
+
+    it('keeps the profile wording when the effective target IS the profile', () => {
+        // Equality is the profile (exactly what `clampTarget` returns for an omitted/0
+        // request), so the sentence names the attachment limit again — byte for byte the
+        // default pair, not a copy.
+        expect(fitLabelsForTarget(MAX_DOWNLOAD_ATTACHMENT_BYTES, MAX_DOWNLOAD_ATTACHMENT_BYTES)).toEqual(
+            DEFAULT_FIT_LABELS
+        );
+        expect(
+            fitLabelsForTarget(MAX_DOWNLOAD_ATTACHMENT_BYTES, MAX_DOWNLOAD_ATTACHMENT_BYTES).fitFailure
+        ).toBe(FIT_FAILURE_MESSAGE);
+    });
+
+    it('clamps an invented target down to the profile wording, and leaves an unset 0 alone', () => {
+        // An explicit value AT or ABOVE the profile is clamped by `clampTarget` to the
+        // profile, so the wording must follow the clamped value, not the argument: a model
+        // asking for 500 MiB did not invent a smaller limit.
+        expect(fitLabelsForTarget(MAX_DOWNLOAD_ATTACHMENT_BYTES + 1, MAX_DOWNLOAD_ATTACHMENT_BYTES)).toEqual(
+            DEFAULT_FIT_LABELS
+        );
+        expect(fitLabelsForTarget(500_000_000, MAX_DOWNLOAD_ATTACHMENT_BYTES)).toEqual(DEFAULT_FIT_LABELS);
+        // `0` is "unset" everywhere above this module (`clampTarget` maps it to the profile);
+        // a direct caller that skips the clamp still reads the profile sentence rather than
+        // being told to raise `maxBytes` to 0.
+        expect(fitLabelsForTarget(0, MAX_DOWNLOAD_ATTACHMENT_BYTES)).toEqual(DEFAULT_FIT_LABELS);
     });
 });

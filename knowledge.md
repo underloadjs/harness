@@ -2103,7 +2103,12 @@ const engine = createRecordEngine();   // collections + the single id counter + 
   the read list is a set, so one row comes back and one slot of the cap is spent — and the
   bodies it names are charged to the response budget like a page, which is why `offset`
   pages THAT list and a cut read continues at `page.nextOffset`), and
-  `offset`/`limit`/`afterId`/`since` shape the answer. No
+  `offset`/`limit`/`afterId`/`since` shape the answer. A non-mutating, non-empty `ids`
+  read cannot also send `afterId`: the answer is exactly the named records, so the cursor
+  would be ignored and the pair is refused as `invalid-input`. The boundary is the
+  LOOKUP, not the key: `ids: []` is not a lookup and remains an ordinary keyset page, and
+  a mutating add, patch, or remove still answers with the projected page, which
+  `afterId` shapes normally. No
   arguments (or `{}`) is a read. An entry **without** `id` adds a task (`text`
   required); an entry **with** a known `id` patches it — `text` and/or `completed`,
   whichever are sent; omitted fields are unchanged. An unknown id, an entry with
@@ -2193,13 +2198,27 @@ const engine = createRecordEngine();   // collections + the single id counter + 
   (`TASK_MAX_RECORDS`/`TASK_MAX_TEXT`, `src/core/task.ts:35-36`). The whole description —
   this key set included — is pinned byte-for-byte by `src/harness.metadata.test.ts:388-389`
   against `src/tools/runtime/tasks.tool.ts:61`.
+- **Boolean facets are THREE-STATE on an optional field, and `where` is strict equality.**
+  A `count: { key, complement }` boolean facet counts only records whose stored value is
+  `true`; `complement` is `total - n`, so a record whose field is ABSENT lands in the
+  complement exactly like an explicit `false`. `where` is strict equality: an absent field
+  never matches any term, and `null` is not a valid term. So `counts.pending` and
+  `where: { completed: false }` agree only because tasks declares `completed` with
+  `default: false`; a `define`d optional boolean needs that same default (or another
+  materialized value) when a two-state facet/filter pair is wanted. `tasks` is the
+  defaulted control, and `src/core/records.test.ts` pins the optional and defaulted shapes
+  side by side.
 - **Two cursors, deliberately different.** `offset` is an index; `afterId` is a
   keyset cursor over the numeric ids ("everything after id 7"), which cannot skip or
   repeat a record when another agent deletes one mid-walk. The walk runs in **id
   order**, which on a `sortable` collection is NOT the page order, and one walk may not
   mix the two modes: passing an EXPLICIT
   `offset` alongside `afterId` is a rejection, and a keyset page reports `afterId`
-  plus `nextAfterId` while `hasMore` — never `nextOffset`.
+  plus `nextAfterId` while `hasMore` — never `nextOffset`. A non-mutating, non-empty
+  `ids` read is the other rejected pairing: its answer is the named records themselves
+  (one → `entry`, several → `entries`), so `afterId` would be inert and is refused rather
+  than silently ignored. `ids: []` is not a lookup and stays a keyset page, and a
+  mutating call still answers with the projected page, which `afterId` bounds.
 - **The change feed** is the cheap alternative to re-reading: `since: <storeRev>`
   adds FIVE keys, and nothing else adds any of them — `changes` (the events after that
   revision, oldest first — each one an EVENT ENVELOPE, not a diff: `{ rev, id, op, by?, threadId?,
@@ -2654,8 +2673,9 @@ drift from what the engine returns and adding a collection adds no validator.
   de-duplication, naming both counts when they differ, and `field-out-of-range` for an integer
   past its `max` (`num10 "n" is 99; its magnitude limit is 10.`) — and an array whose NORMALIZED
   form fits is no longer rejected for the size of the raw one: the count moved behind the
-  pipeline, the pipeline itself is unchanged, and an accepted write that still dropped input
-  reports it as `droppedEntries` instead of leaving the caller to diff the echo.
+  pipeline, the pipeline itself is unchanged, and an addition, or a patch that changed at least
+  one field, that still dropped input reports it as `droppedEntries` (a wholly no-op patch stores
+  nothing and reports none) instead of leaving the caller to diff the echo.
 - **The store-full refusal sizes the job.** An over-cap call is refused BEFORE any id is
   consumed, with the advice computed for THIS call: `tasks would hold 201 tasks; the maximum
   is 200. Remove one before adding.`, and `Remove 2 more before adding.` at two over — the
@@ -3610,7 +3630,7 @@ list (`enableAllTools`, see [Tool discovery](#tool-discovery)).
 | `grep` | `({ pattern, patterns?, paths?, maxResults? })` | `{ matches: [{ path, line, text, textTruncated, bytes }], truncated, bytes, contentBudget }` (required `pattern`; 1 KiB snippet per line; the WHOLE result is bounded by the shared 32 KiB delivery budget — escaped payload bytes of the serialized result, `MODEL_TOOL_RESULT_BUDGET_BYTES` — spent from a page allowance left after the result's measured scaffolding (`grepResultOverhead` / `grepPageAllowance`), and `contentBudget` reports that cap) |
 | `shell` | `({ command, cwd?, timeoutMs?, input?, saveOutput? })` | `{ exitCode, stdout, stderr, truncated, stdoutTruncated, stderrTruncated, stdoutBytes, stderrBytes, stdoutDroppedBytes, stderrDroppedBytes, outputPath, timedOut, aborted, exitSignal, durationMs, linesChained }`; stdout 128 KiB / stderr 16 KiB **head+tail** with an in-band `[... N bytes omitted ...]` marker (`./boundedOutput`, because build and test output is read from the end) and the full stream teed to `outputPath` when either was cut; timeout 1..600000 ms (default 120000), process tree killed best-effort (`taskkill /T` cannot reach detached/reparented descendants), and a run that finished on its own is never reported `timedOut`; stdin is closed by default and `input` feeds it; on Windows a multi-line `command` is chained with `&&` because cmd.exe otherwise executes only its first line; `exitCode` is normalised to the signed convention |
 | `gitDiff` | `({ ref?, staged?, paths?, cwd? })` | `{ exitCode, stdout, stderr, truncated, timedOut, stderrTruncated, aborted }`; `paths` is one path or a non-empty array |
-| `download` | `({ url, name?, path? })` — absolute `http(s)`, no userinfo, URL ≤2 048 chars, and a **public** address on the first hop and on every redirect hop; `path` is relative to the session downloads folder (absolute, a drive colon or any `..` is refused) | a `toolMedia()` **envelope**, not a plain value: `{ content: { url, finalUrl, contentType, kind, name, bytes, declaredBytes?, media: 'attached', mediaId, saved, path?, saveError?, searchable, note }, __toolMedia: [attachment] }` — the summary text is what the model reads, the bytes ride on the tool message, AND the same bytes are written into the harness session's own `downloads/` folder (20 MiB cap, 60 s, one attempt, ≤5 hand-followed redirects, no folder ⇒ the call refuses) |
+| `download` | `({ url, name?, path? })` — absolute `http(s)`, no userinfo, URL ≤2 048 chars, and a **public** address on the first hop and on every redirect hop; `path` is relative to the session downloads folder and names a FILE (absolute, a drive colon, any `..`, or a folder-shaped value such as `raw/` or `.` is refused) | a `toolMedia()` **envelope**, not a plain value: `{ content: { url, finalUrl, contentType, kind, name, bytes, declaredBytes?, contentEncoding?, media: 'attached', mediaId, saved, path?, saveError?, searchable, note }, __toolMedia: [attachment] }` — the summary text is what the model reads, the bytes ride on the tool message, AND the same bytes are written into the harness session's own `downloads/` folder (20 MiB cap, 60 s, one attempt, ≤5 hand-followed redirects, no folder ⇒ the call refuses) |
 
 Implementation notes worth keeping:
 
@@ -4421,12 +4441,22 @@ change for its own pass. `path` is a subpath INSIDE
 that folder: absolute, a drive colon, or any `..` segment is refused rather than
 normalized — also before the transfer, so 20 MiB is never paid for a wrong
 argument — while `raw/report.csv` is fine and `writeUnique` mkdirs the leaf's
-parent so the subfolder exists. The name is sanitized (no separators, no
-`<>:"|?*`, no control characters, percent-decoded, ≤200 chars);
+parent so the subfolder exists. A FOLDER-shaped path is refused by the same
+pre-transfer check (D5): a trailing separator or a `.` leaf — `raw/`, `raw/.`,
+`.` — names no file, and without the check the destination would only fail at
+`writeUnique` as an EISDIR `saveError` after the whole transfer was paid for; the
+argument names a FILE, and the refusal sentence says so. The name is sanitized
+(no separators, no `<>:"|?*`, no control characters, percent-decoded, ≤200 chars);
 `content-disposition` is parsed as a QUOTED-STRING first, so a `;` inside a
 filename survives instead of cutting the name, and RFC 5987 `filename*` wins over
 `filename` (an unterminated quote keeps the legacy bare-token behaviour). The
-default name is the URL basename plus the MIME-derived extension.
+default name is the URL basename, and the MIME-derived extension is a FALLBACK
+added only when the chosen name has no extension of its own (D1): `CHANGELOG.md`
+served as `text/plain` keeps its name instead of gaining a second suffix, any
+existing suffix (`.ico`, `.webmanifest`) wins, and a dotfile-style `.env` already
+counts as suffixed. `name` is the provider/attachment LABEL; `path` is the disk
+destination and may gain a `-1` collision suffix, so the two are not required to
+be equal.
 `path` in the result is ABSOLUTE — a relative path was only ever meaningful
 inside whatever directory the process happened to start in. Writing never breaks
 a download that already succeeded: an errno lands in `saveError` with
@@ -4440,8 +4470,8 @@ deliberately different sizes:
 - `content` is the small JSON summary the tool itself describes — the saved ABSOLUTE
   `path`, whether the file is `searchable` by grep (text and under 1 MiB) or only
   addressable, and the counts (`url`, `finalUrl`, `contentType`, `kind`, `name`,
-  `bytes`, `declaredBytes?`, `media: 'attached'`, `mediaId`, `saved`, `path?`,
-  `saveError?`, `note`) — a few hundred bytes, and still bounded as a small result
+  `bytes`, `declaredBytes?`, `contentEncoding?`, `media: 'attached'`, `mediaId`,
+  `saved`, `path?`, `saveError?`, `note`) — a few hundred bytes, and still bounded as a small result
   by the STANDARD tool-result cap (./core `MODEL_TOOL_RESULT_BUDGET_BYTES`, 32 KiB
   of escaped payload bytes — the retired per-tool 64 KiB figure no longer exists),
   so the budget never bites a successful download; the payload itself never rides
@@ -4450,7 +4480,11 @@ deliberately different sizes:
   `DOWNLOAD_ATTACHMENT_LIMITS`); `note` is the sentence that tells the model how to
   point `glob`/`grep`/`read` at the saved file (a root named EXPLICITLY is walked
   even when an enclosing `.gitignore` ignores that folder, which is what makes a
-  session download reachable);
+  session download reachable). The two size fields keep their meanings on an
+  encoded response (D3): `declaredBytes` is the `content-length` the host
+  declared — the WIRE size — `contentEncoding` is the normalized transfer
+  encoding (present only when the host declared one), and `bytes` is the DECODED
+  body length this call delivered and capped;
 - the bytes go on the committed `tool` message's `attachments`
   (`HarnessMessage` tool branch), which is what makes them survive history,
   snapshot restore, and forks;
@@ -4534,7 +4568,7 @@ harness must not advertise a dead tool.
 |---|---|
 | Wire names / visibility | `screenshot`, `browser`, `userClick`, `userType` — all four **`searchable`** (NOT `core` like `search`/`fetch`): they need a browser and cost seconds per call, so they are reached by `toolRequest` — or the server session's `enableAllTools` seed — instead of riding every request's declarations. |
 | Registration | `src/engine/tools/runtime/{screenshot,browser,userClick,userType}.tool.ts`, all four `{ group: 'runtime', activation: 'browser', mode: 'sync', alwaysDeclared: false, listed: true }` at orders **255-258** — neighbours in the catalogue, ordered by cost (open the window, photograph it, click it, type in it). Zero imports each: the launch posture is harness-owned. `sessionBound` is `false` for `screenshot` (`screenshot.tool.ts:118`) and `true` for the three instance tools (`browser.tool.ts:113`, `userClick.tool.ts:64`, `userType.tool.ts:68`) — see the honesty note below. |
-| Sources | `screenshot`'s `oneOf` is now FOUR arms — exactly one of `url` / `html` / `file` / `browserId` (`src/engine/tools/browser/index.ts:415-424`), enforced by the schema validator and repeated in the tool body for a raw `Tool`-object call. `baseUrl` is accepted only with `html`; `file` must end in `.html`/`.htm`/`.xhtml` (case-insensitive), resolve against `process.cwd()`, and carry no NUL. |
+| Sources | `screenshot`'s `oneOf` is FOUR arms — exactly one of `url` / `html` / `file` / `browserId` (`src/engine/tools/browser/index.ts:415-424`), enforced by the schema validator and repeated in the tool body for a raw `Tool`-object call. `baseUrl` is accepted only with `html`; `file` must end in `.html`/`.htm`/`.xhtml`/`.svg` (case-insensitive since R3, 2026-11-30), resolve against `process.cwd()`, and carry no NUL. `browser start` accepts ZERO OR ONE of `url`/`html`/`file` (zero stays `about:blank`); `browser navigate` requires EXACTLY ONE of them. `url` stays http(s)-only, so `file:` through `url` is still refused; `html` renders with `page.setContent()` on a FRESH `about:blank` page in the same context (the previous page closes on success, and the fresh page is why an allowed `baseUrl`'s relative assets are really fetched — a `setContent` document created after an explicit `about:blank` navigation is refused by Chromium's Private Network Access posture), and its optional `baseUrl` is a validated absolute http(s) URL that is not itself a navigation. The local `file` extension policy is ONE exported list (`LOCAL_DOCUMENT_EXTENSIONS`) shared by `screenshot` and `browser`. |
 | Defaults | viewport 1280×720 at DPR 1, `fullPage: false`, `waitUntil: 'load'`, `delayMs: 300`, `timeoutMs: 30_000`, `colorScheme: 'light'`, `maxBytes: 0` (no tool target beyond the harness media profile); an instance opens with the SAME viewport and timeout defaults (`src/engine/tools/browser/playwright.ts:1841-1848`) and at most **4 live instances per harness** (`DEFAULT_BROWSER_MAX_INSTANCES`, `src/engine/tools/browser/instances.ts:76`). |
 | Tags | `screenshot`: `browser`, `screenshot`, `snapshot`, `render`, `visual`, `page`, `html`, `url`, `image`, `eyes` (`eyes` is the verb a model reaches for when it wants to LOOK). `browser` adds `instance`/`session`/`tabs`; `userType` adds `text`. |
 
@@ -4559,6 +4593,18 @@ than `MAX_CAPTURE_HEIGHT_CSS_PIXELS` (16,384 CSS px, `src/engine/tools/browser/f
 tiles vertically into at most `MAX_TILES` (4) bands, and a fifth tile is
 `TILE_CAP_MESSAGE` (`fit.ts:75`) — a refusal naming the limit and a section capture, never a
 silently dropped image. Lifting four is a core media-profile change, not a tool change.
+
+**A fit failure names the limit it actually missed (R6, 2026-11-30).** The profile sentence is
+used only when the EFFECTIVE target IS the profile: `clampTarget` maps an absent/0 `maxBytes` to
+the profile and clamps anything at or above it down to the profile. When a per-call or configured
+`maxBytes` is lower, the fitter throws
+`screenshot could not fit the page under "maxBytes" (<n>); raise it or narrow the viewport.`
+instead (`fitLabelsForTarget`, `src/engine/tools/browser/fit.ts:124`), because that argument — not
+the operator's media profile — is the lever the caller owns. All three browser call sites choose
+by the effective numeric target through the existing `labels` hook — the pooled one-shot
+(`src/engine/tools/browser/index.ts:617`), the injected `capture` seam (`:932`), and the live
+`browserId` capture (`src/engine/tools/browser/instances.ts:804`). `CANVAS_FIT_LABELS` and
+`TILE_CAP_MESSAGE` are unchanged, and an omitted or 0 `maxBytes` still means "the profile".
 
 **Size policy: a target, never a truncation.**
 `target = min(perCallMaxBytes || configuration.maxBytes || profile, profile)`, and the
@@ -4662,7 +4708,20 @@ route gate installs BEFORE navigation: `about:`/`data:`/`blob:` are allowed, `ht
 refused for private/loopback/link-local/metadata addresses (this path value-imports only
 `fetchableUrl`, `isPrivateHost` and `resolvePublicHost` from `src/engine/tools/webfetch/request.ts`),
 `file:` is allowed only in `file` mode and only inside the file's own directory, and any other
-scheme is aborted. `safeFetchUrl` is deliberately NOT called anywhere on it: that helper
+scheme is aborted. The `file:` boundary is checked TWICE: the historical URL-prefix rule, then
+`fileURLToPath` + `realpath` of BOTH the request target and the granted directory compared with
+path-aware containment (`path.relative`, exposed as `isPathInside`). The second check is what closes the
+symlink bypass (`link.css -> ../outside/secret.css` has an in-grant URL and reads an outside
+file): an in-grant symlink whose real target stays inside remains legal, while a file OR
+directory symlink whose target escapes is aborted with the file-scope sentence, as is any
+target the filesystem cannot resolve (fail closed). The same rule covers one-shot captures and
+live instances. The chosen top-level semantics are therefore: the grant root is
+`realpath(source.directory)`, so an explicitly selected source FILE whose real target escapes
+that resolved directory is refused, while a source reached through an escaping DIRECTORY
+symlink is accepted — the symlink target's real directory becomes the effective containment
+root and legitimate siblings inside it may load. `resolveFileSource` stays pure and logical,
+and the real-path answer is the gate's. A TOCTOU window between the check and
+Chromium's open remains (the check is not a sandbox). `safeFetchUrl` is deliberately NOT called anywhere on it: that helper
 composes `fetchableUrl` with an UNCONDITIONAL private-host refusal and knows nothing about
 `allowedHosts`, so calling it would make an `allowedHosts` entry for a private host impossible
 — the allowlist must outrank the private-host posture, and that ordering is exactly what the
@@ -4703,6 +4762,68 @@ takes. Two further residuals are process-level, and the operator owns both: the 
 `HTTP_PROXY`), even though the fresh context carries no cookies, storage or headers and no
 harness configuration — no keys, no `env` — is passed in; and a CDP host whose browser must
 not be closed cannot rely on the pool's idle timer, for the measured reason above.
+
+**The live route scope is PER EXPLICIT SOURCE (R1/R3, 2026-11-30).** A URL, blank, or HTML
+page lives in the safe non-file scope: `file:` requests are refused by the same gate that
+serves a one-shot capture. Only an explicit `file` source grants its own directory, and the
+grant is replaced on the next explicit file source and CLEARED before a URL/HTML navigation.
+The launcher distinguishes its own pending top-level file navigation (the only request that
+skips the frame check, because the frame still shows the previous document) from the pending
+document's initial subresources (main frame, inside the grant) and from every later `file:`
+request, which must come from a frame that is itself an in-grant file document
+(`request.frame().url()`, fail-closed). The two refusal wordings are distinct: outside the
+directory is the containment sentence, an out-of-grant frame is
+`a file: request did not come from the active file document`. Source-changing operations
+(URL `navigate`, HTML `setContent`, file `goto`) are serialized on the UNDERLYING Playwright
+promise, with the caller's abort raced outside; a queued operation whose caller left before
+its turn never runs, and a failed navigation resets the scope to safe while the pending
+window is always cleared in `finally`. An HTML source is rendered on a FRESH page in the same
+context (R2/T8): the route scope is reset before that page loads, the new page is adopted
+only after `setContent` succeeds, the previous page then closes, a failed `setContent` closes
+the new page and leaves the instance on its previous document, and a kill during the render
+never adopts the page or resurrects the instance. The live gate's four reason sentences are
+parameterized by tool label (`browser` for an instance, `screenshot` for a capture), so a
+`browser` refusal no longer tells the model a `screenshot` rule refused it.
+
+**A missing local file is an actionable sentence, not Chromium's error (R4).**
+`resolveFileSource` stays pure (the injected `capture` seam may serve virtual files); the real
+Playwright doors run `assertFileSourceReadable`, which lazily imports `node:fs/promises`,
+`stat`s then `access(R_OK)`s the path, and classifies the failure: `ENOENT`/`ENOTDIR` →
+`<tool> "file" does not exist: <path>`, `EACCES`/`EPERM` → `<tool> "file" is not readable:
+<path>`, a non-regular path → `<tool> "file" is not a regular file: <path>`, and any other I/O
+→ a bounded `<tool> "file" could not be read (<errno>): <path>`. The screenshot engine checks
+BEFORE the pool is acquired; a live file navigation checks BEFORE the pending grant or the
+goto, so a failed local start closes the blank Chromium it already opened and registers no
+instance. A small TOCTOU residual after the check is accepted rather than parsing Chromium's
+own message.
+
+**Failure sentences that name the lever (R5/R7/R8, 2026-11-30).** Three diagnostic shapes were
+replaced because they sent the reader to the wrong lever:
+
+- **`waitForSelector` (R5).** `settlePage` wraps ONLY the selector wait and reports
+  `screenshot "waitForSelector" never matched "<selector>" within <n> ms.` for Playwright's own
+  deadline (`error.name === 'TimeoutError'`, never a message parse) and for the call watchdog:
+  the watchdog starts before navigation, aborts the merged controller and closes the context,
+  so Chromium rejects the pending wait with a closed-target error rather than a timeout. The
+  distinct caller-abort predicate (`PageCaptureBindings.callerAborted`, threaded into both the
+  one-shot and the live bindings in `src/engine/tools/browser/playwright.ts`) is asked FIRST, so
+  a cancelled call keeps `screenshot was cancelled.` Non-timeout crashes, invalid selectors,
+  navigation failures and settle-delay/watchdog timeouts keep their pre-existing generic
+  sentences.
+- **`userClick`/`userType` timeouts (R7).** The per-call `timeoutMs` was already configurable
+  (1000–120000, default 30 000 ms) and is unchanged; the failure shaping is what changed
+  (`interactionFailure`, `src/engine/tools/browser/instances.ts`): a Playwright timeout (name
+  first, with a narrow `/Timeout \d+ms exceeded/` fallback for a re-wrapped plain `Error`)
+  reports `userClick timed out after <n> ms waiting for "<selector>" in browser-N; raise
+  "timeoutMs" or check the selector and the element's state.` — no `Call log`, no locator dump.
+  `HarnessError` pass-through and caller-abort precedence are unchanged.
+- **Strict-mode violations (R8).** Detected from the ORIGINAL untruncated message, before the
+  200-character detail slice. The count is read from `resolved to N elements` and the sentence
+  is `userClick "<selector>" matched N elements in browser-N; use a more specific selector.`;
+  when the count cannot be parsed it says "matched more than one element" and still suppresses
+  the dump. The `userType` wording matches, and its `pressEnter` leg runs through the same
+  catch. No extra `locator.count()` round trip. Caller abort outranks a strict-looking error,
+  and every other failure keeps the bounded generic detail.
 
 **What the gate does not see, and what the tool then says (2026-11-29 review, F2/F4).** The gate
 judges the address a REQUEST asks for. It does not judge the address a server answers with: a

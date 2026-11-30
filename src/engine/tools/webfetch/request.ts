@@ -775,6 +775,14 @@ export const safeFetchUrl = (value: unknown): string | undefined => {
 // A host that injects `resolve` closes the rebinding hole; a host that does not
 // keeps today's behaviour and the documented limitation stays honest.
 //
+// SCOPE OF THE PASS: it guards every provider's INITIAL target. Native runs it
+// through `assertPublicFetchTarget` for its first hop and revalidates every
+// redirect hop itself; ./index runs the same helper before Exa or Linkup
+// receives the URL. A hosted service then fetches the page (and may follow
+// redirects) on its own infrastructure, which this harness cannot inspect: the
+// pass restores the initial-target policy for hosted providers, not
+// native-equivalent control of their hops.
+//
 // WHAT "OPTIONAL" MEANS EXACTLY (F16, honesty only — no behaviour change):
 // `resolve === undefined` returns `{ blocked: false }` as the FIRST statement of
 // `resolvePublicHost`, so with no resolver wired the second gate does not run at
@@ -832,6 +840,54 @@ export const resolvePublicHost = async (
     }
 
     return { blocked: false };
+};
+
+// The ONE refusal wording for a blocked fetch target. Shared by native's first
+// hop and by the hosted-provider boundary in ./index so the same policy can
+// never drift into two sentences. `detail` is the resolved address when the
+// resolver found one; a spelling-only refusal (no resolver, or a literal
+// address) carries no detail.
+const refuseFetchTarget = (detail?: string): HarnessError =>
+    new HarnessError(
+        `fetch refuses this URL: it is not a public absolute http(s) address (loopback and private addresses are not fetched)${
+            detail === undefined ? '' : ` — ${detail} resolves to a non-public address`
+        }.`
+    );
+
+// Gate a provider's INITIAL target, returning the normalized URL. Two passes,
+// in this order and for this reason:
+//   1. `safeFetchUrl` ALWAYS, and FIRST: absolute http(s), no userinfo, bounded,
+//      and not a loopback/private/metadata address FORM. This runs even with DNS
+//      off, so a literal `http://127.0.0.1/` or `http://169.254.169.254/` is
+//      refused in every configuration.
+//   2. `resolvePublicHost` with the injected resolver: a public NAME whose
+//      record is private. Optional and fail-open exactly as that function
+//      documents — no resolver means this pass does not run at all.
+//
+// Native's `requestPage` uses this for its first hop; ./index uses it for the
+// hosted providers before Exa/Linkup receive the URL. It deliberately knows
+// nothing about redirects: native revalidates every hop itself (see the
+// redirect block in `requestPage`), and a hosted crawler follows redirects on
+// its own infrastructure, which this harness cannot see. What this helper
+// restores is the initial-target policy for every provider, not native-
+// equivalent control inside the hosted services.
+export const assertPublicFetchTarget = async (
+    url: string,
+    resolve?: DnsLookup
+): Promise<string> => {
+    const target = safeFetchUrl(url);
+
+    if (target === undefined) {
+        throw refuseFetchTarget();
+    }
+
+    const firstHop = await resolvePublicHost(new URL(target).hostname, resolve);
+
+    if (firstHop.blocked) {
+        throw refuseFetchTarget(firstHop.address ?? new URL(target).hostname);
+    }
+
+    return target;
 };
 
 // Best-effort release of a body that is rejected before it is read (a failing
@@ -1122,27 +1178,16 @@ export const requestPage = async (
         }
     };
 
-    // Refusal wording shared by the first hop and every redirect, so a blocked
-    // target always says which address was the problem when a resolver found one.
-    const refuse = (detail?: string): HarnessError =>
-        new HarnessError(
-            `fetch refuses this URL: it is not a public absolute http(s) address (loopback and private addresses are not fetched)${
-                detail === undefined ? '' : ` — ${detail} resolves to a non-public address`
-            }.`
-        );
-
+    // Refusal wording is owned by `refuseFetchTarget`/`assertPublicFetchTarget`
+    // (above), which the hosted providers use too. The redirect block below keeps
+    // its own sentences on purpose: a redirect refusal names the hop explicitly,
+    // and rewriting it as an initial-target refusal would hide that the risk
+    // arrived mid-chain.
     try {
-        let target = safeFetchUrl(url);
-
-        if (target === undefined) {
-            throw refuse();
-        }
-
-        // Second gate: the name may be public while the address behind it is not.
-        const firstHop = await resolvePublicHost(new URL(target).hostname, resolve);
-        if (firstHop.blocked) {
-            throw refuse(firstHop.address ?? new URL(target).hostname);
-        }
+        // First hop through the shared initial-target gate. Every redirect hop is
+        // still revalidated separately below, so this call does not weaken the
+        // per-hop checks.
+        let target = await assertPublicFetchTarget(url, resolve);
 
         let response: Response | undefined;
         let redirects = 0;

@@ -1257,9 +1257,10 @@ const readExpects = (label: string, value: unknown): Map<string, number> => {
 //   - a non-required text accepts '' , which is how `notes`/`content` get CLEARED;
 //   - `strings` entries are trimmed and de-duplicated. `maxItems` is checked against the
 //     NORMALIZED list (finding 3), so it measures the array that would actually store,
-//     and an accepted write whose normalization dropped input entries says so through
-//     `droppedEntries`; a blank entry is an error rather than a silent drop, because the
-//     stored record would then differ from what the model sent;
+//     and an addition, or a patch that actually stores at least one changed field, whose
+//     normalization dropped input entries says so through `droppedEntries`; a wholly no-op
+//     patch stores nothing and reports none. A blank entry is an error rather than a silent
+//     drop, because the stored record would then differ from what the model sent;
 //   - `enum` values are checked against the closed set, so a typo cannot create a
 //     value the counts do not know about;
 //   - `integer` values must be safe integers within `max`.
@@ -1397,10 +1398,12 @@ const normalizeFieldValue = (
             );
         }
 
-        // Finding 3 — an ACCEPTED write that still dropped input (a duplicate, or an entry
-        // that trims onto an earlier one) used to be invisible: the response echoed the
-        // shorter array and the caller had to diff it against what it sent. The count goes
-        // in the out-param `readPlan` owns, and it leaves the response as `droppedEntries`.
+        // Finding 3 — an addition, or a patch that actually stores at least one changed
+        // field, that still dropped input (a duplicate, or an entry that trims onto an
+        // earlier one) used to be invisible: the response echoed the shorter array and the
+        // caller had to diff it against what it sent. The count goes in the out-param
+        // `readPlan` owns, and it leaves the response as `droppedEntries`; a wholly no-op
+        // patch stores nothing, so it charges nothing and reports none.
         if (drops !== undefined && items.length < raw.length) {
             drops[field.key] = (drops[field.key] ?? 0) + (raw.length - items.length);
         }
@@ -3889,6 +3892,24 @@ export const createRecordEngine = (): RecordEngine => {
             },
             callerBatchKey
         );
+
+        // R2 — `afterId` beside a NON-MUTATING `ids` lookup would be inert, so it is a
+        // refusal rather than a silent ignore. `readIds` below REPLACES the projected page
+        // with exactly the records the caller named (one id → `entry`, several →
+        // `entries`), so `project` has already consumed `afterId` by the time that answer
+        // is built and the cursor never shapes what comes back. The pair is accepted only
+        // where the cursor still means something:
+        //   - `ids: []` is no lookup at all, so the call is an ordinary keyset page;
+        //   - a MUTATING call still answers with the projected page (`project` below), so
+        //     `afterId` shapes the rows beside its write echo.
+        // Both boundaries are deliberate and pinned: the rule is about the named-id
+        // answer, never a blanket "ids and afterId cannot be combined".
+        if (afterId !== undefined && !plan.mutates && plan.lookups.length > 0) {
+            throw recordError(
+                RECORD_ERROR_CODES.invalidInput,
+                `${label} "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.`
+            );
+        }
 
         // A pure read: `ids` (one → `entry`) or the current page.
         if (!plan.mutates) {

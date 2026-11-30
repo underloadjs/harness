@@ -28,7 +28,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_BROWSER_MAX_INSTANCES, closeBrowserInstances, createBrowserInstanceRegistry } from './instances';
-import { FIT_FAILURE_MESSAGE, TILE_CAP_MESSAGE } from './fit';
+import { TILE_CAP_MESSAGE } from './fit';
 import { PLAYWRIGHT_INSTALL_MESSAGE } from './playwright';
 import { HarnessError } from '../../util/errors';
 import type { DnsLookup } from '../webfetch/request';
@@ -39,10 +39,12 @@ import type {
     BrowserInstanceLaunchOptions,
     BrowserInstanceNavigateOptions,
     BrowserInstanceSettleOptions,
+    BrowserInstanceSourceNavigateOptions,
     BrowserInstanceTypeOptions,
     BrowserToolConfiguration,
     ScreenshotCaptureSpec,
-    ScreenshotCapturedImage
+    ScreenshotCapturedImage,
+    ScreenshotLocalSource
 } from '../../types';
 
 // ---------------------------------------------------------------------------
@@ -54,6 +56,7 @@ import type {
 // against this object, so a stray or missing key fails.
 type RecordedCall =
     | { op: 'navigate'; options: BrowserInstanceNavigateOptions }
+    | { op: 'navigateSource'; source: ScreenshotLocalSource; options: BrowserInstanceSourceNavigateOptions }
     | { op: 'click'; options: BrowserInstanceClickOptions }
     | { op: 'type'; options: BrowserInstanceTypeOptions }
     | { op: 'settle'; options: BrowserInstanceSettleOptions }
@@ -66,18 +69,23 @@ type FakeHandleOptions = {
     // the values every result assertion below compares against.
     url?: string;
     title?: string;
+    // THE LOCAL-SOURCE CAPABILITY (R1/R2). A fake WITHOUT this option is the pre-existing
+    // URL-only handle, which is how the registry's explicit `navigateSource` refusal is
+    // pinned. A fake WITH it records the call and updates the reported url exactly as the
+    // real launcher does (`html` → about:blank, `file` → its file URL).
+    navigateSource?: (source: ScreenshotLocalSource, options: BrowserInstanceSourceNavigateOptions) => Promise<void> | void;
     // The document box `measure()` answers — the tile planner's input for a `fullPage` run.
     box?: { width: number; height: number };
     // One §7 rung's answer. Its size decides which rung the ladder stops on, so one table of
     // sizes per clip drives the whole ladder deterministically.
     image?: (spec: ScreenshotCaptureSpec) => ScreenshotCapturedImage;
-    // The three ways a handle misbehaves, each of which the registry has to survive.
+    // The ways a handle misbehaves, each of which the registry has to survive.
     closeRejects?: boolean;
     titleRejects?: boolean;
     urlThrows?: boolean;
     // A verb that fails. A plain Error becomes the registry's own sentence; a `HarnessError`
     // keeps its own words (./instances.ts:114).
-    rejects?: Partial<Record<'navigate' | 'click' | 'type' | 'settle' | 'measure', Error>>;
+    rejects?: Partial<Record<'navigate' | 'navigateSource' | 'click' | 'type' | 'settle' | 'measure', Error>>;
 };
 
 type FakeHandle = {
@@ -130,6 +138,28 @@ const createFakeHandle = (options: FakeHandleOptions = {}): FakeHandle => {
         navigate: (input) =>
             verb('navigate', { options: input }, () => {
                 pageUrl = input.url;
+            }),
+        ...(options.navigateSource === undefined
+            ? {}
+            : {
+                // The real capability's shape: record, fail once closed, apply the optional
+                // per-verb failure, then report the document the source produces.
+                navigateSource: async (
+                    source: ScreenshotLocalSource,
+                    input: BrowserInstanceSourceNavigateOptions = {}
+                ): Promise<void> => {
+                    calls.push({ op: 'navigateSource', source, options: input });
+
+                    if (closed) throw new Error('Target page, context or browser has been closed');
+
+                    const rejection = options.rejects?.navigateSource;
+
+                    if (rejection !== undefined) throw rejection;
+
+                    await options.navigateSource?.(source, input);
+
+                    pageUrl = source.mode === 'html' ? 'about:blank' : source.url;
+                }
             }),
         click: (input) => verb('click', { options: input }, () => undefined),
         type: (input) => verb('type', { options: input }, () => undefined),
@@ -482,6 +512,7 @@ describe('the launch posture (R6)', () => {
             ['not http', 'ftp://example.com/x'],
             ['file scheme', 'file:///srv/page.html'],
             ['script scheme', 'javascript:alert(1)'],
+            ['data scheme', 'data:text/html,<p>x</p>'],
             ['relative', '/report']
         ] as const;
 
@@ -494,6 +525,7 @@ describe('the launch posture (R6)', () => {
             'not http': 'browser "url" must be an absolute http(s) URL without credentials.',
             'file scheme': 'browser "url" must be an absolute http(s) URL without credentials.',
             'script scheme': 'browser "url" must be an absolute http(s) URL without credentials.',
+            'data scheme': 'browser "url" must be an absolute http(s) URL without credentials.',
             relative: 'browser "url" must be an absolute http(s) URL without credentials.'
         };
 
@@ -591,6 +623,203 @@ describe('the launch posture (R6)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 3b. Local sources (R1/R2) — the capability the URL-only contract never had
+// ---------------------------------------------------------------------------
+
+// Two literal sources, reused across the table below. The file one is a resolved shape (the
+// tool resolves it); the registry only forwards it to the handle.
+const HTML_SOURCE: ScreenshotLocalSource = { mode: 'html', html: '<p>local</p>', baseUrl: 'https://cdn.example/' };
+const FILE_SOURCE: ScreenshotLocalSource = {
+    mode: 'file',
+    path: '/srv/pages/report.svg',
+    url: 'file:///srv/pages/report.svg',
+    directory: '/srv/pages'
+};
+
+describe('local sources (R1/R2)', () => {
+    it('starts a local source from a BLANK launch and needs the handle capability', async () => {
+        const fake = createFakeHandle({ navigateSource: async () => undefined });
+        const launches: BrowserInstanceLaunchOptions[] = [];
+        const registry = createBrowserInstanceRegistry({
+            configuration: {},
+            launch: async (input) => {
+                launches.push(input);
+
+                return fake.handle;
+            }
+        });
+
+        expect(
+            await registry.start({
+                source: HTML_SOURCE,
+                viewport: { width: 800, height: 600 },
+                timeoutMs: 5_000
+            })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: 'a page' });
+
+        // THE CONSERVATIVE INTERFACE: the launch options keep their original url-only shape,
+        // so no existing launcher can silently accept and ignore a `source`.
+        expect(launches).toEqual([{ viewport: { width: 800, height: 600 }, timeoutMs: 5_000 }]);
+        expect(Object.keys(launches[0]!)).toEqual(['viewport', 'timeoutMs']);
+        // The source and the per-op options reach the capability unchanged.
+        expect(fake.calls).toEqual([
+            { op: 'navigateSource', source: HTML_SOURCE, options: { timeoutMs: 5_000 } }
+        ]);
+    });
+
+    it('starts a FILE source and reports the document url the handle committed', async () => {
+        const fake = createFakeHandle({ navigateSource: async () => undefined });
+        const registry = createBrowserInstanceRegistry({ configuration: {}, launch: async () => fake.handle });
+
+        expect(await registry.start({ source: FILE_SOURCE, viewport: { width: 1_280, height: 720 } })).toEqual({
+            id: 'browser-1',
+            url: FILE_SOURCE.mode === 'file' ? FILE_SOURCE.url : '',
+            title: 'a page'
+        });
+        // `signal` is ABSENT, not undefined, exactly as the URL path passes it.
+        expect(fake.calls[0]).toEqual({ op: 'navigateSource', source: FILE_SOURCE, options: {} });
+    });
+
+    it('closes a URL-only handle and refuses a local start instead of opening the wrong page', async () => {
+        const { registry, handles } = createRegistry();
+
+        expect(await messageOf(registry.start({ source: HTML_SOURCE, viewport: { width: 1_280, height: 720 } }))).toBe(
+            'browser action "start" cannot render a local page here: the configured browser launcher has no `navigateSource` capability; pass a "url" or no source to start on about:blank.'
+        );
+        // R1's no-leak rule on the capability leg: the blank Chromium is closed and no entry
+        // survives. The id is consumed, exactly like any other failed launch.
+        expect(handles[0]!.closeCount()).toBe(1);
+        expect(registry.size()).toBe(0);
+        expect(await registry.list()).toEqual({ instances: [] });
+        expect((await registry.start(startInput())).id).toBe('browser-2');
+    });
+
+    it('closes the handle and keeps the actionable sentence when a local start fails', async () => {
+        const missing = createBrowserInstanceRegistry({
+            configuration: {},
+            launch: async () =>
+                createFakeHandle({
+                    navigateSource: async () => undefined,
+                    rejects: { navigateSource: new HarnessError('browser "file" does not exist: /srv/pages/report.svg') }
+                }).handle
+        });
+
+        // A `HarnessError` is already the model-facing sentence (the preflight diagnostic), so
+        // `opFailure` passes it through untouched.
+        expect(await messageOf(missing.start({ source: FILE_SOURCE, viewport: { width: 1_280, height: 720 } }))).toBe(
+            'browser "file" does not exist: /srv/pages/report.svg'
+        );
+        expect(missing.size()).toBe(0);
+
+        const broken = createRegistry({
+            factory: () =>
+                createFakeHandle({
+                    navigateSource: async () => undefined,
+                    rejects: { navigateSource: new Error('net::ERR_FAILED') }
+                })
+        });
+
+        expect(await messageOf(broken.registry.start({ source: HTML_SOURCE, viewport: { width: 1_280, height: 720 } }))).toBe(
+            'browser could not start an instance — action "start" launches a dedicated Chromium, so check that the browser is installed and the url is reachable (net::ERR_FAILED).'
+        );
+        expect(broken.handles[0]!.closeCount()).toBe(1);
+        expect(broken.registry.size()).toBe(0);
+    });
+
+    it('navigates a local source through the capability, and reports where it landed', async () => {
+        const { registry, handles } = createRegistry({
+            factory: () => createFakeHandle({ navigateSource: async () => undefined })
+        });
+
+        await registry.start(startInput('https://example.com/before'));
+        handles[0]!.calls.length = 0;
+
+        expect(await registry.navigate({ id: 'browser-1', source: HTML_SOURCE, timeoutMs: 9_000 })).toEqual({
+            id: 'browser-1',
+            url: 'about:blank',
+            title: 'a page'
+        });
+        expect(handles[0]!.calls).toEqual([
+            { op: 'navigateSource', source: HTML_SOURCE, options: { timeoutMs: 9_000 } }
+        ]);
+
+        expect(await registry.navigate({ id: 'browser-1', source: FILE_SOURCE })).toEqual({
+            id: 'browser-1',
+            url: 'file:///srv/pages/report.svg',
+            title: 'a page'
+        });
+        expect(handles[0]!.closeCount()).toBe(0);
+    });
+
+    it('refuses a local navigate on a URL-only instance WITHOUT killing it', async () => {
+        const { registry, handles } = createRegistry();
+
+        await registry.start(startInput('https://example.com/before'));
+
+        expect(await messageOf(registry.navigate({ id: 'browser-1', source: HTML_SOURCE }))).toBe(
+            'browser cannot open a local page in browser-1: the configured browser launcher has no `navigateSource` capability; the instance is still on its current page.'
+        );
+        // The refusal is about the LAUNCHER, not the page: the instance is still live, not
+        // closed, and can still take a url.
+        expect(registry.size()).toBe(1);
+        expect(handles[0]!.closeCount()).toBe(0);
+        expect((await registry.list()).instances.map((row) => row.id)).toEqual(['browser-1']);
+
+        expect(await registry.navigate({ id: 'browser-1', url: 'https://example.com/after' })).toEqual({
+            id: 'browser-1',
+            url: 'https://example.com/after',
+            title: 'a page'
+        });
+    });
+
+    it('leaves a failed local navigate registered, with the instance sentence and its own page', async () => {
+        const { registry, handles } = createRegistry({
+            factory: () =>
+                createFakeHandle({
+                    navigateSource: async () => undefined,
+                    rejects: { navigateSource: new Error('Timeout 30000ms exceeded') }
+                })
+        });
+
+        await registry.start(startInput('https://example.com/before'));
+
+        expect(await messageOf(registry.navigate({ id: 'browser-1', source: FILE_SOURCE }))).toBe(
+            'browser could not render the local page in browser-1 (Timeout 30000ms exceeded).'
+        );
+        expect(registry.size()).toBe(1);
+        expect(handles[0]!.closeCount()).toBe(0);
+    });
+
+    it('refuses two sources, no navigate source, and an invalid local source at the registry door', async () => {
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ navigateSource: async () => undefined })
+        });
+
+        await registry.start(startInput());
+
+        expect(await messageOf(registry.start({ url: 'https://example.com/x', source: HTML_SOURCE, viewport: { width: 1_280, height: 720 } }))).toBe(
+            'browser action "start" accepts either a "url" or a local page source, not both.'
+        );
+        expect(await messageOf(registry.navigate({ id: 'browser-1' }))).toBe(
+            'browser action "navigate" needs exactly one page source: "url", "html", or "file".'
+        );
+        expect(
+            await messageOf(registry.navigate({ id: 'browser-1', url: 'https://example.com/x', source: HTML_SOURCE }))
+        ).toBe('browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".');
+        // A direct caller can hand a runtime shape the type forbids; the registry refuses it
+        // rather than forwarding a `url` source to a capability that only accepts local ones.
+        expect(
+            await messageOf(
+                registry.navigate({
+                    id: 'browser-1',
+                    source: { mode: 'url', url: 'https://example.com/x' } as unknown as ScreenshotLocalSource
+                })
+            )
+        ).toBe('browser action "navigate" accepts an "html" or "file" local source, or a "url".');
+    });
+});
+
+// ---------------------------------------------------------------------------
 // 4. Dispatch by id (R3)
 // ---------------------------------------------------------------------------
 
@@ -669,7 +898,7 @@ describe('dispatch by id (R3)', () => {
         });
     });
 
-    it('names the failing op, the selector or url, and the instance when the handle refuses', async () => {
+    it('names the failing op, and shapes the two interaction timeouts as one actionable sentence', async () => {
         const { registry } = createRegistry({
             factory: () =>
                 createFakeHandle({
@@ -683,17 +912,197 @@ describe('dispatch by id (R3)', () => {
 
         await registry.start(startInput());
 
-        // The detail rides in parentheses so the actionable word (`Timeout`, `net::ERR_`)
-        // survives, and each sentence says WHICH verb and WHICH instance to fix.
+        // Navigate keeps the generic sentence: the detail rides in parentheses so the
+        // actionable word (`net::ERR_`) survives. R7 shapes click/type instead: a timeout is
+        // named with its tool, selector, instance and EFFECTIVE deadline, and the remedy is
+        // the two levers the caller owns. A plain `Error` (no `name`) is detected through the
+        // narrow `Timeout Nms exceeded` clause, which a re-wrapping host keeps.
         expect(await messagesFor([
             ['navigate', registry.navigate({ id: 'browser-1', url: 'https://example.com/x' })],
             ['click', registry.click({ id: 'browser-1', selector: '#go' })],
             ['type', registry.type({ id: 'browser-1', selector: '#field', text: 'x' })]
         ])).toEqual({
             navigate: 'browser could not open "https://example.com/x" in browser-1 (net::ERR_CONNECTION_REFUSED).',
-            click: 'userClick could not click "#go" in browser-1 (Timeout 30000ms exceeded).',
-            type: 'userType could not type into "#field" in browser-1 (Timeout 30000ms exceeded).'
+            click: 'userClick timed out after 30000 ms waiting for "#go" in browser-1; raise "timeoutMs" or check the selector and the element\'s state.',
+            type: 'userType timed out after 30000 ms waiting for "#field" in browser-1; raise "timeoutMs" or check the selector and the element\'s state.'
         });
+    });
+
+    it('names the caller-supplied timeout for both interaction tools, stripping Playwright\'s Call log (R7)', async () => {
+        // The real shape Playwright throws: `name === 'TimeoutError'`, and a payload that is a
+        // `Call log` plus a locator dump. None of that belongs in the model's sentence.
+        const timeout = new Error(
+            [
+                "locator.click: Timeout 1234ms exceeded.",
+                'Call log:',
+                "  - waiting for locator('#go')",
+                '  - locator resolved to <button id="go">Go</button>'
+            ].join('\n')
+        );
+
+        timeout.name = 'TimeoutError';
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { click: timeout } })
+        });
+
+        await registry.start(startInput());
+
+        const clickMessage = await messageOf(
+            registry.click({ id: 'browser-1', selector: '#go', timeoutMs: 1_234 })
+        );
+
+        expect(clickMessage).toBe(
+            'userClick timed out after 1234 ms waiting for "#go" in browser-1; raise "timeoutMs" or check the selector and the element\'s state.'
+        );
+        expect(clickMessage).not.toContain('Call log');
+        expect(clickMessage).not.toContain('locator resolved');
+
+        // The same shape through `userType`, with its own effective deadline — the wording is
+        // the tool's, and the number is the caller's.
+        const typeTimeout = new Error('locator.pressSequentially: Timeout 7500ms exceeded.\nCall log:\n  - waiting for locator(\'#field\')');
+
+        typeTimeout.name = 'TimeoutError';
+
+        const typed = createRegistry({
+            factory: () => createFakeHandle({ rejects: { type: typeTimeout } })
+        });
+
+        await typed.registry.start(startInput());
+
+        const typeMessage = await messageOf(
+            typed.registry.type({ id: 'browser-1', selector: '#field', text: 'x', timeoutMs: 7_500 })
+        );
+
+        expect(typeMessage).toBe(
+            'userType timed out after 7500 ms waiting for "#field" in browser-1; raise "timeoutMs" or check the selector and the element\'s state.'
+        );
+        expect(typeMessage).not.toContain('Call log');
+        expect(typeMessage).not.toContain('locator');
+    });
+
+    it('reports a strict-mode violation with the element count, never the element dump (R8)', async () => {
+        const strict = new Error(
+            [
+                "locator.click: Error: strict mode violation: locator('p') resolved to 6 elements:",
+                '    1) <p class="one">one</p> aka getByText(\'one\')',
+                '    2) <p class="two">two</p> aka getByText(\'two\')',
+                'Call log:',
+                "  - waiting for locator('p')"
+            ].join('\n')
+        );
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { click: strict } })
+        });
+
+        await registry.start(startInput());
+
+        // The count is read from the ORIGINAL message, before any 200-character slice.
+        const message = await messageOf(registry.click({ id: 'browser-1', selector: 'p' }));
+
+        expect(message).toBe('userClick "p" matched 6 elements in browser-1; use a more specific selector.');
+        expect(message).not.toContain('Call log');
+        expect(message).not.toContain('<p');
+    });
+
+    it('applies the userType wording to a strict violation on the pressEnter leg too (R8)', async () => {
+        const strict = new Error(
+            "locator.pressSequentially: Error: strict mode violation: locator('#q') resolved to 2 elements:\nCall log:\n  - waiting for locator('#q')"
+        );
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { type: strict } })
+        });
+
+        await registry.start(startInput());
+
+        // ONE registry catch wraps typing and Enter, so a strict violation on the Enter leg is
+        // shaped exactly like one on the keystrokes.
+        const message = await messageOf(
+            registry.type({ id: 'browser-1', selector: '#q', text: 'x', pressEnter: true })
+        );
+
+        expect(message).toBe('userType "#q" matched 2 elements in browser-1; use a more specific selector.');
+        expect(message).not.toContain('Call log');
+    });
+
+    it('falls back to "more than one element" when the strict count cannot be parsed (R8)', async () => {
+        const strict = new Error(
+            "locator.pressSequentially: Error: strict mode violation: locator('#note') resolved to several elements\nCall log:\n  - waiting for locator('#note')"
+        );
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { type: strict } })
+        });
+
+        await registry.start(startInput());
+
+        const message = await messageOf(registry.type({ id: 'browser-1', selector: '#note', text: 'x' }));
+
+        expect(message).toBe('userType "#note" matched more than one element in browser-1; use a more specific selector.');
+        expect(message).not.toContain('Call log');
+    });
+
+    it('lets caller cancellation outrank a timeout or a strict-looking failure (R7/R8)', async () => {
+        const strict = new Error("strict mode violation: locator('#go') resolved to 3 elements");
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { click: strict } })
+        });
+
+        await registry.start(startInput());
+
+        const controller = new AbortController();
+
+        controller.abort();
+
+        // The caller's verdict wins over any message shape: a cancelled call is never told to
+        // raise `timeoutMs` or narrow a selector.
+        expect(
+            await messageOf(
+                registry.click({ id: 'browser-1', selector: '#go', signal: controller.signal })
+            )
+        ).toBe('userClick in browser-1 was cancelled.');
+
+        // The timeout shape, through `userType`, for the same reason: the sentence would
+        // recommend `timeoutMs` to a caller who stopped the call.
+        const timeout = new Error('Timeout 30000ms exceeded');
+
+        timeout.name = 'TimeoutError';
+
+        const timed = createRegistry({
+            factory: () => createFakeHandle({ rejects: { type: timeout } })
+        });
+
+        await timed.registry.start(startInput());
+
+        expect(
+            await messageOf(
+                timed.registry.type({
+                    id: 'browser-1',
+                    selector: '#q',
+                    text: 'x',
+                    signal: controller.signal
+                })
+            )
+        ).toBe('userType in browser-1 was cancelled.');
+    });
+
+    it('keeps the bounded generic detail for an unrelated interaction failure', async () => {
+        const noisy = new Error('y'.repeat(250));
+
+        const { registry } = createRegistry({
+            factory: () => createFakeHandle({ rejects: { click: noisy } })
+        });
+
+        await registry.start(startInput());
+
+        // Exactly the pre-existing shape: the registered sentence plus the collapsed message
+        // cut at 200 characters — and 201 in total only because of the wrapper punctuation.
+        expect(await messageOf(registry.click({ id: 'browser-1', selector: '#go' }))).toBe(
+            `userClick could not click "#go" in browser-1 (${'y'.repeat(200)}).`
+        );
     });
 
     it('reports an unreadable url as an empty string rather than failing the op', async () => {
@@ -1106,10 +1515,15 @@ describe('the live capture (R4)', () => {
         expect(fitted).toEqual({ tiles: 1, images: [{ bytes: 900, mime: 'image/jpeg' }] });
     });
 
-    it('keeps FIT_FAILURE_MESSAGE as the model-facing remedy when a viewport cannot fit', async () => {
+    it('names a target below the profile as maxBytes when a viewport cannot fit (R6)', async () => {
         const { fitted, specs } = await captureOf({ image: () => shot(5_000) }, { fullPage: false, targetBytes: 1_000 });
 
-        expect(fitted).toEqual({ failure: FIT_FAILURE_MESSAGE });
+        // The direct registry target is already clipped by `index.ts` in the real call; here
+        // it is the effective target, and it is below the profile, so the sentence names the
+        // argument the ladder missed rather than the attachment limit.
+        expect(fitted).toEqual({
+            failure: 'screenshot could not fit the page under "maxBytes" (1000); raise it or narrow the viewport.'
+        });
         // Exactly the ten rungs and NO clip: a viewport capture is one screen the caller
         // framed, so cutting it produces two half-screens.
         expect(specs).toEqual(RUNGS);

@@ -31,6 +31,7 @@ import { SCREENSHOT_METADATA, SCREENSHOT_TOOL_NAME, closeScreenshotBrowsers, cre
 // a model reads is only honest when both copies are in the room.
 import { metadata as STATIC_SCREENSHOT_METADATA } from '../runtime/screenshot.tool';
 import { FIT_FAILURE_MESSAGE, MAX_TILES, TILE_CAP_MESSAGE, clampTarget } from './fit';
+import { MAX_DOWNLOAD_ATTACHMENT_BYTES } from '../../shared/attachments';
 import { PLAYWRIGHT_INSTALL_MESSAGE, hasBaseHref, injectBaseHref, loadPlaywrightModule } from './playwright';
 // The shared validator the harness runs on the model's arguments before `execute` ever
 // sees them — pinned here because the schema and the tool body enforce the same §3 rules
@@ -155,7 +156,13 @@ const jpegBytes = (bytes: number): number[] => [
 // model reads: the posture, the escape hatch this harness actually configured, the tile
 // shape of the result, and who owns the request policy.
 const DESCRIPTION_LEAD =
-    'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. Private and loopback URLs are blocked unless the host allows them.';
+    'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary.';
+// R3: the local-file policy, `.svg` included, is stated in the description as well as the
+// schema and the body. Re-typed here so a wording drift in either copy fails.
+const DESCRIPTION_LOCAL =
+    'The `file` source reads a local .html, .htm, .xhtml, or .svg document; http(s) addresses go in `url` and raw markup goes in `html`.';
+const DESCRIPTION_PRIVATE =
+    'Private and loopback URLs are blocked unless the host allows them.';
 const DESCRIPTION_POSTURE =
     'Only public pages are rendered: loopback and private address forms are refused for the page AND for every subresource it loads, and a public name whose address is private is refused too whenever names can be resolved here. The check runs before the browser connects, so a name that answers differently a moment later can still rebind.';
 const DESCRIPTION_TILES =
@@ -180,7 +187,7 @@ const ENGINE_DEFAULT = 'Each capture is a fresh anonymous browser context: no co
 const ENGINE_SEAM = 'This harness renders through an injected capture implementation, which owns its own request policy.';
 
 const descriptionOf = (escape: string, engine: string): string =>
-    [DESCRIPTION_LEAD, DESCRIPTION_POSTURE, escape, DESCRIPTION_TILES, DESCRIPTION_LIVE, engine, DESCRIPTION_POINTERS, DESCRIPTION_UNTRUSTED].join(' ');
+    [DESCRIPTION_LEAD, DESCRIPTION_LOCAL, DESCRIPTION_PRIVATE, DESCRIPTION_POSTURE, escape, DESCRIPTION_TILES, DESCRIPTION_LIVE, engine, DESCRIPTION_POINTERS, DESCRIPTION_UNTRUSTED].join(' ');
 
 // ---------------------------------------------------------------------------
 // 1. The declared surface (§3 + §1: searchable, sync, and honest about its posture)
@@ -320,6 +327,13 @@ describe('the declared tool surface', () => {
             description:
                 'Live browser instance to capture, by the id the `browser` tool reported ("browser-1"). Mutually exclusive with url, html, and file.'
         });
+        // R3: `.svg` is a document this tool renders, and the schema description is where a
+        // provider-side reader learns the accepted extensions.
+        expect((parameters.properties as Record<string, Record<string, unknown>>).file.description).toBe(
+            'Path to a local .html/.htm/.xhtml/.svg file, relative to the working directory.'
+        );
+        // The zero-import entry (what the manifest carries) advertises the same extension.
+        expect(STATIC_SCREENSHOT_METADATA.description).toContain('.html, .htm, .xhtml, or .svg');
 
         const viewport = (parameters.properties as Record<string, unknown>).viewport as {
             additionalProperties: boolean;
@@ -417,6 +431,8 @@ describe('argument validation in the tool body (spec §3)', () => {
             ['html not a string', { html: 42 }],
             ['file empty', { file: '' }],
             ['file not markup', { file: 'notes.txt' }],
+            ['file svgz', { file: 'drawing.svgz' }],
+            ['file image', { file: 'photo.png' }],
             ['file NUL', { file: 'a\u0000.html' }],
             // `baseUrl` belongs to `html` only (§3), for BOTH of the other sources.
             ['baseUrl with file', { file: 'a.html', baseUrl: 'https://cdn.example/' }],
@@ -456,8 +472,10 @@ describe('argument validation in the tool body (spec §3)', () => {
             'url credentials': 'screenshot "url" must be an absolute http(s) URL without credentials.',
             'html empty': 'screenshot "html" must be a non-empty HTML string.',
             'html not a string': 'screenshot "html" must be a non-empty HTML string.',
-            'file empty': 'screenshot "file" must be a path to a local .html, .htm, or .xhtml file.',
-            'file not markup': 'screenshot "file" must end in .html, .htm, or .xhtml.',
+            'file empty': 'screenshot "file" must be a path to a local .html, .htm, .xhtml, or .svg file.',
+            'file not markup': 'screenshot "file" must end in .html, .htm, .xhtml, or .svg.',
+            'file svgz': 'screenshot "file" must end in .html, .htm, .xhtml, or .svg.',
+            'file image': 'screenshot "file" must end in .html, .htm, .xhtml, or .svg.',
             'file NUL': 'screenshot "file" must not contain a NUL character.',
             'baseUrl with file': 'screenshot "baseUrl" is only accepted with "html"; a file derives its base from its own URL.',
             'baseUrl with url': 'screenshot "baseUrl" is only accepted with "html"; a url is already its own base.',
@@ -587,9 +605,9 @@ describe('the resolved request', () => {
             directory: '/srv/pages'
         });
 
-        // `.htm` and `.xhtml` are the other two markup spellings §3 lists; a `.png` path
-        // would screenshot an image viewer, which is not what the caller asked for.
-        for (const file of ['a.htm', 'a.xhtml']) {
+        // `.htm` and `.xhtml` are the other two markup spellings, and `.svg` is a document
+        // Chromium renders on its own (R3). `.SVG` proves the check is case-insensitive.
+        for (const file of ['a.htm', 'a.xhtml', 'drawing.svg', 'drawing.SVG']) {
             const other = alwaysSeam(12);
 
             await call({ capture: other.capture }, { file });
@@ -795,7 +813,11 @@ describe('the size target and the fit failures (spec §7)', () => {
     it('fails a viewport capture that cannot fit without tiling it (R7, R8)', async () => {
         const seam = alwaysSeam(5_000);
 
-        await expect(call({ capture: seam.capture }, { html: '<p/>', maxBytes: 1_000 })).rejects.toThrow(FIT_FAILURE_MESSAGE);
+        // R6: the target is a per-call 1 000 bytes, BELOW the media profile, so the sentence
+        // names the argument that was actually missed rather than the attachment limit.
+        await expect(call({ capture: seam.capture }, { html: '<p/>', maxBytes: 1_000 })).rejects.toThrow(
+            'screenshot could not fit the page under "maxBytes" (1000); raise it or narrow the viewport.'
+        );
 
         // Exactly the ten rungs, and NO clip: a viewport capture is one screen the caller
         // framed, and cutting it in half produces two half-screens (./fit.ts:252-255).
@@ -806,7 +828,7 @@ describe('the size target and the fit failures (spec §7)', () => {
         const seam = alwaysSeam(5_000);
 
         await expect(call({ capture: seam.capture }, { html: '<p/>', fullPage: true, maxBytes: 1_000 })).rejects.toThrow(
-            FIT_FAILURE_MESSAGE
+            'screenshot could not fit the page under "maxBytes" (1000); raise it or narrow the viewport.'
         );
 
         // Ten rungs for the whole page, then ten for the FIRST band of each of the 2-, 3-
@@ -814,6 +836,30 @@ describe('the size target and the fit failures (spec §7)', () => {
         // all of them reported, none of them attached.
         expect(seam.calls()).toHaveLength(40);
         expect(seam.calls().filter((spec) => spec.clip === undefined)).toHaveLength(10);
+    });
+
+    it('names a CONFIGURED maxBytes below the profile as well, because the effective target is what matters (R6)', async () => {
+        // No per-call figure: the configuration is the target (`clampTarget`'s second clause),
+        // and 2 000 is below the 20 MiB profile, so the profile must not be blamed.
+        const seam = alwaysSeam(5_000);
+
+        await expect(call({ capture: seam.capture, maxBytes: 2_000 }, { html: '<p/>' })).rejects.toThrow(
+            'screenshot could not fit the page under "maxBytes" (2000); raise it or narrow the viewport.'
+        );
+        expect(seam.calls()).toEqual(RUNGS);
+    });
+
+    it('keeps the attachment-limit sentence when an explicit maxBytes at or above the profile is clamped to it (R6)', async () => {
+        // 500 MB is an invented target; `clampTarget`'s outer min makes it the PROFILE, so the
+        // image really did miss the attachment limit and the profile sentence is the honest
+        // one. The seam answers one byte over the profile on every rung, so nothing fits.
+        const oversized = shot(MAX_DOWNLOAD_ATTACHMENT_BYTES + 1);
+        const seam = createSeam(() => oversized);
+
+        await expect(call({ capture: seam.capture }, { html: '<p/>', maxBytes: 500_000_000 })).rejects.toThrow(
+            FIT_FAILURE_MESSAGE
+        );
+        expect(seam.calls()).toEqual(RUNGS);
     });
 
     it('keeps both failure sentences as the model-facing remedy they are', () => {

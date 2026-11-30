@@ -107,6 +107,8 @@ const NOTE_ADDRESSABLE =
 const NEEDS_SESSION =
     'download needs a session: this harness has no session downloads folder, so there is nowhere to save the file. Run it inside a server session, or build the harness with `downloadsDirectory`.';
 const PATH_REJECTED = 'download path must be relative to the session downloads folder, without "..".';
+// D5: the argument names a file, not a folder.
+const FOLDER_REJECTED = 'download path must name a file inside the session downloads folder, not a folder.';
 
 // The two F6 refusal sentences (first hop, and one hop).
 const REFUSED_URL =
@@ -135,6 +137,15 @@ type Stub = {
     bytes?: Uint8Array | number[];
     contentType?: string | null;
     contentLength?: string | null;
+    // D3 — a `content-encoding` header. The tool normalizes it (trim, lowercase,
+    // 200-char bound) and omits it when absent or empty.
+    contentEncoding?: string | null;
+    // D4 — the body shape a runtime can hand back. `'stream'` (the default) is the
+    // normal ReadableStream, `'null'` is a real null body, and `'opaque'` keeps a
+    // Response but replaces `body` with an object that has no `getReader`. Every
+    // response counts `arrayBuffer()` calls, so a buffered fallback cannot return
+    // quietly for either non-streamable shape.
+    bodyShape?: 'stream' | 'null' | 'opaque';
     disposition?: string | null;
     finalUrl?: string;
     status?: number;
@@ -162,13 +173,16 @@ type Stub = {
 
 // Body accounting for the two size paths. One chunk is produced per `pull`, so
 // the number of pulls distinguishes "refused from the header" (never read) from
-// "refused while streaming" (read until the cap was crossed).
-const touches = { requested: [] as string[], pulled: 0, cancelled: 0 };
+// "refused while streaming" (read until the cap was crossed). `buffered` counts
+// `arrayBuffer()` calls, which D4 removed entirely: both non-streamable body
+// shapes must answer with zero buffered reads.
+const touches = { requested: [] as string[], pulled: 0, cancelled: 0, buffered: 0 };
 
 const stub = (options: Stub): void => {
     touches.requested.length = 0;
     touches.pulled = 0;
     touches.cancelled = 0;
+    touches.buffered = 0;
 
     const bytes =
         options.bytes === undefined
@@ -222,6 +236,9 @@ const stub = (options: Stub): void => {
             }
             if (options.contentLength !== null && options.contentLength !== undefined) {
                 headers.set('content-length', options.contentLength);
+            }
+            if (options.contentEncoding !== null && options.contentEncoding !== undefined) {
+                headers.set('content-encoding', options.contentEncoding);
             }
 
             const chunkSize = 1 * 1024 * 1024;
@@ -290,10 +307,31 @@ const stub = (options: Stub): void => {
                 }
             });
 
-            const response = new Response(body, {
+            const response = new Response(options.bodyShape === 'null' ? null : body, {
                 status: options.status ?? 200,
                 headers
             });
+
+            // D4 — every body byte the tool might buffer has to pass through here,
+            // so the counter is a direct proof that no `arrayBuffer()` fallback ran.
+            Object.defineProperty(response, 'arrayBuffer', {
+                value: async (): Promise<ArrayBuffer> => {
+                    touches.buffered += 1;
+
+                    return bytes.buffer.slice(
+                        bytes.byteOffset,
+                        bytes.byteOffset + bytes.byteLength
+                    ) as ArrayBuffer;
+                },
+                configurable: true
+            });
+
+            // The runtime shape this branch exists for: a Response whose `body`
+            // exists but is not a readable stream. The underlying response can still
+            // buffer, which is exactly why the counter above matters.
+            if (options.bodyShape === 'opaque') {
+                Object.defineProperty(response, 'body', { value: {}, configurable: true });
+            }
 
             // The real runtime reports the post-redirect URL on the response;
             // the Response constructor takes no `url` option, so emulate it.
@@ -371,6 +409,7 @@ afterEach(() => {
     writeFailure = undefined;
     answers.clear();
     resolverMode = 'ok';
+    touches.buffered = 0;
 });
 
 const unwrap = (value: unknown): { content: Record<string, unknown>; media: Record<string, unknown>[] } =>
@@ -448,14 +487,15 @@ describe('download registration and bounds', () => {
                 name: {
                     type: 'string',
                     description:
-                        'Optional plain file name for the downloaded file. Sanitized (no path), and used instead of the server content-disposition or the URL basename.'
+                        'Optional plain file name for the downloaded file. Sanitized (no path), and used instead of the server content-disposition or the URL basename. An existing suffix is kept; the MIME-derived extension is added only when the name has none.'
                 },
                 path: {
                     type: 'string',
                     // F7: the schema describes the ARGUMENT, not the folder — the
                     // folder belongs to the session and is never a model choice.
+                    // D5: and it names a FILE, which the description states.
                     description:
-                        'Optional destination inside the session downloads folder, e.g. "raw/report.csv". Absolute paths, a drive colon and any ".." segment are refused rather than normalized. Omitted means the sanitized file name directly under that folder, where glob, grep and read can reach the file.'
+                        'Optional destination inside the session downloads folder, e.g. "raw/report.csv". It names a file, not a folder: a trailing separator or a "." leaf (e.g. "raw/", ".") is refused. Absolute paths, a drive colon and any ".." segment are refused rather than normalized. Omitted means the sanitized file name directly under that folder, where glob, grep and read can reach the file.'
                 }
             },
             required: ['url'],
@@ -1318,6 +1358,199 @@ describe('download content-disposition names', () => {
     });
 });
 
+// D1: the MIME extension is a FALLBACK for a name that has no suffix. The old
+// policy appended it whenever the name did not END WITH THAT MIME'S extension, so
+// an honest `CHANGELOG.md` on a `text/plain` response became `CHANGELOG.md.txt`.
+// Every case below checks the three places the name is observable: the result
+// label, the attachment label, and the saved path.
+describe('download name extensions (D1)', () => {
+    const nameCase = async (options: {
+        bytes: number[];
+        contentType: string;
+        url: string;
+        name?: string;
+    }): Promise<{ name: unknown; attachmentName: unknown; path: unknown }> => {
+        stub({
+            bytes: options.bytes,
+            contentType: options.contentType,
+            contentLength: String(options.bytes.length)
+        });
+
+        const result = unwrap(
+            await call({ url: options.url, ...(options.name === undefined ? {} : { name: options.name }) })
+        );
+
+        return {
+            name: result.content.name,
+            attachmentName: result.media[0].name,
+            path: result.content.path
+        };
+    };
+
+    it('keeps a markdown suffix on a text/plain response instead of doubling it', async () => {
+        expect(
+            await nameCase({
+                bytes: Array.from(new TextEncoder().encode('# changelog\n')),
+                contentType: 'text/plain',
+                url: 'https://example.com/files/CHANGELOG.md'
+            })
+        ).toEqual({
+            name: 'CHANGELOG.md',
+            attachmentName: 'CHANGELOG.md',
+            path: savedTo('CHANGELOG.md')
+        });
+    });
+
+    it('keeps a caller-provided suffix that does not match the MIME', async () => {
+        // `hasext.ico` on an `application/zip` response used to become
+        // `hasext.ico.zip` because `.ico` is not the zip extension.
+        expect(
+            await nameCase({
+                bytes: ZIP_BYTES,
+                contentType: 'application/zip',
+                url: 'https://example.com/files/blob',
+                name: 'hasext.ico'
+            })
+        ).toEqual({
+            name: 'hasext.ico',
+            attachmentName: 'hasext.ico',
+            path: savedTo('hasext.ico')
+        });
+    });
+
+    it('counts a long suffix as an extension', async () => {
+        // No arbitrary length limit: `.webmanifest` is a suffix even though the
+        // MIME table's own entries are shorter.
+        expect(
+            await nameCase({
+                bytes: Array.from(new TextEncoder().encode('{}')),
+                contentType: 'application/json',
+                url: 'https://example.com/files/site.webmanifest'
+            })
+        ).toEqual({
+            name: 'site.webmanifest',
+            attachmentName: 'site.webmanifest',
+            path: savedTo('site.webmanifest')
+        });
+    });
+
+    it('still adds the MIME fallback when the name has no suffix', async () => {
+        // The positive half of the fallback: a suffix is absent, so `text/plain`
+        // supplies `.txt` for the caller-provided name as well as for a URL name.
+        expect(
+            await nameCase({
+                bytes: Array.from(new TextEncoder().encode('numbers\n')),
+                contentType: 'text/plain',
+                url: 'https://example.com/files/report',
+                name: 'quarterly'
+            })
+        ).toEqual({
+            name: 'quarterly.txt',
+            attachmentName: 'quarterly.txt',
+            path: savedTo('quarterly.txt')
+        });
+    });
+
+    it('keeps a dotfile-style name as already suffixed', async () => {
+        // Last dot exists and is not trailing, which is the documented dotfile
+        // rule: `.env` is not renamed to `.env.txt`.
+        expect(
+            await nameCase({
+                bytes: Array.from(new TextEncoder().encode('KEY=value\n')),
+                contentType: 'text/plain',
+                url: 'https://example.com/files/config',
+                name: '.env'
+            })
+        ).toEqual({
+            name: '.env',
+            attachmentName: '.env',
+            path: savedTo('.env')
+        });
+    });
+});
+
+// D3: on an encoded response the two sizes are different facts and both are
+// reported: `declaredBytes` is the `content-length` the host declared (WIRE size),
+// `bytes` is the decoded body the cap counted, and `contentEncoding` names the
+// normalization of `content-encoding`. Unencoded responses carry no new key.
+describe('download encoded responses (D3)', () => {
+    it('reports decoded bytes, the declared wire size, and the normalized encoding in field order', async () => {
+        const decoded = Array.from(new TextEncoder().encode('plain text after decoding\n'));
+
+        stub({
+            bytes: decoded,
+            contentType: 'text/plain',
+            // A wire length that does NOT equal the decoded body: the mismatch is
+            // reported, not hidden by dropping `declaredBytes`.
+            contentLength: '57',
+            contentEncoding: 'GZip'
+        });
+
+        const result = unwrap(await call({ url: 'https://example.com/files/encoded.txt' }));
+
+        expect(result.content.bytes).toBe(decoded.length);
+        expect(result.content.declaredBytes).toBe(57);
+        // Trimmed + lowercased by the tool.
+        expect(result.content.contentEncoding).toBe('gzip');
+        // `contentEncoding` sits directly after `declaredBytes`; order is part of
+        // the serialized shape the transcript carries.
+        expect(Object.keys(result.content)).toEqual([
+            'url',
+            'finalUrl',
+            'contentType',
+            'kind',
+            'name',
+            'bytes',
+            'declaredBytes',
+            'contentEncoding',
+            'media',
+            'mediaId',
+            'saved',
+            'path',
+            'searchable',
+            'note'
+        ]);
+    });
+
+    it('bounds the encoding header like the content type', async () => {
+        stub({
+            bytes: Array.from(new TextEncoder().encode('x')),
+            contentType: 'text/plain',
+            contentEncoding: 'G'.repeat(250)
+        });
+
+        const result = unwrap(await call({ url: 'https://example.com/files/bounded.txt' }));
+
+        expect(result.content.contentEncoding).toBe('g'.repeat(200));
+    });
+
+    it('omits contentEncoding when the host declared none', async () => {
+        stub({
+            bytes: Array.from(new TextEncoder().encode('x')),
+            contentType: 'text/plain',
+            contentEncoding: '   '
+        });
+
+        const result = unwrap(await call({ url: 'https://example.com/files/plain.txt' }));
+
+        expect(result.content.contentEncoding).toBeUndefined();
+        expect(Object.keys(result.content)).toEqual([
+            'url',
+            'finalUrl',
+            'contentType',
+            'kind',
+            'name',
+            'bytes',
+            'media',
+            'mediaId',
+            'saved',
+            'path',
+            'searchable',
+            'note'
+        ]);
+    });
+});
+
 describe('download bounds and honest failures', () => {
     it('rejects an oversize response from content-length, before reading the body', async () => {
         // The body ERRORS on the first read, so the oversize message can only
@@ -1398,6 +1631,30 @@ describe('download bounds and honest failures', () => {
 
         expect(await messageOf(call({ url: 'https://example.com/flaky.png' }))).toBe('download failed (HTTP 500).');
         expect(touches.requested).toEqual(['https://example.com/flaky.png']);
+    });
+});
+
+// D4: `readCapped` may not fall back to `response.arrayBuffer()`. Buffering first
+// has no per-chunk accounting, so a body that is not streamable could allocate
+// arbitrarily past the 20 MiB cap before the check ever ran. The two established
+// outcomes are kept, and the counter proves neither branch buffered.
+describe('download non-streamable bodies (D4)', () => {
+    it('rejects a null body without buffering it', async () => {
+        stub({ bytes: PNG_BYTES, contentType: 'image/png', bodyShape: 'null' });
+
+        expect(await messageOf(call({ url: 'https://example.com/null.png' }))).toBe(
+            'download received an empty response body.'
+        );
+        expect(touches.buffered).toBe(0);
+    });
+
+    it('rejects a body with no readable stream without buffering it', async () => {
+        stub({ bytes: PNG_BYTES, contentType: 'image/png', bodyShape: 'opaque' });
+
+        expect(await messageOf(call({ url: 'https://example.com/opaque.png' }))).toBe(
+            'download could not read the response body.'
+        );
+        expect(touches.buffered).toBe(0);
     });
 });
 
@@ -1597,6 +1854,24 @@ describe('download saves to the session folder', () => {
         // A bad `path` is an ARGUMENT error, not a soft `saved: false`, and it is
         // decided before the transfer: 20 MiB must not be paid for a wrong argument.
         expect(touches.requested).toEqual([]);
+        expect(captured).toHaveLength(0);
+    });
+
+    it('refuses a folder-shaped destination before the transfer', async () => {
+        stub({ bytes: new TextEncoder().encode('x'), contentType: 'text/plain' });
+
+        // D5 — backslashes are normalized first, so every spelling reduces to a
+        // final segment that is empty or `.`: the argument names a folder. Nothing
+        // may be fetched, no folder may be created, and nothing may be written.
+        for (const path of ['sub/', 'sub\\', 'sub/.', '.', './']) {
+            expect([path, await messageOf(call({ url: 'https://example.com/a.txt', path }))]).toEqual([
+                path,
+                FOLDER_REJECTED
+            ]);
+        }
+
+        expect(touches.requested).toEqual([]);
+        expect(mkdirCalls).toEqual([]);
         expect(captured).toHaveLength(0);
     });
 

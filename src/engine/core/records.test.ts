@@ -4899,3 +4899,264 @@ describe('records engine — the budget bounds every answer and every refusal na
         );
     });
 });
+
+// R1 — an optional boolean is THREE-STATE (absent, explicit false, explicit true), and the
+// two consumers of that value disagree when the field may be absent:
+//   - a `count: { key, complement }` facet counts only stored `true`, so `complement` is
+//     `total - trueCount` and includes absent values exactly like explicit false;
+//   - `where` is STRICT equality, so absent never matches and `where: { flag: false }`
+//     selects only an explicitly stored false.
+// `default: false` (tasks' `completed`) is what makes the facet and the false filter agree,
+// and the defaulted control below pins that difference so the docs cannot describe it as a
+// two-state field without contradicting this test.
+describe('records engine — optional boolean facets and equality filters are three-state (R1)', () => {
+    it('counts absent values in the complement and filters only explicitly stored booleans', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'flags',
+                    fields: [{ key: 'flag', type: 'boolean', count: { key: 'yes', complement: 'no' } }]
+                }
+            },
+            'author'
+        );
+
+        // Two absent and one explicit false: `yes` counts stored true only, and `no` is
+        // total - yes, so all three land in the complement even though only one stored false.
+        const first = await run(
+            engine,
+            'records',
+            { collection: 'flags', entries: [{}, {}, { flag: false }] },
+            'author'
+        );
+
+        expect(first.counts).toEqual({ total: 3, yes: 0, no: 3 });
+
+        const firstEntries = first.entries as RecordEntry[];
+
+        // Absence is a DIFFERENT stored shape from false: the two absent rows have no
+        // `flag` key at all, while the explicit false row carries `flag: false`.
+        expect(firstEntries.map((entry) => 'flag' in entry)).toEqual([false, false, true]);
+        expect(firstEntries[2].flag).toBe(false);
+
+        // Later true: the facet separates the one stored true from the three in the
+        // complement (two absent + one explicit false).
+        const later = await run(engine, 'records', { collection: 'flags', entries: [{ flag: true }] }, 'author');
+
+        expect(later.counts).toEqual({ total: 4, yes: 1, no: 3 });
+
+        // Strict equality: false matches the explicit false row only, not the absent ones.
+        const explicitFalse = await run(engine, 'records', { collection: 'flags', where: { flag: false } }, 'author');
+
+        expect(explicitFalse.counts).toEqual({ total: 1, yes: 0, no: 1 });
+        expect((explicitFalse.entries as RecordEntry[]).map((entry) => entry.id)).toEqual(['3']);
+
+        const explicitTrue = await run(engine, 'records', { collection: 'flags', where: { flag: true } }, 'author');
+
+        expect(explicitTrue.counts).toEqual({ total: 1, yes: 1, no: 0 });
+        expect((explicitTrue.entries as RecordEntry[]).map((entry) => entry.id)).toEqual(['4']);
+
+        // `null` is not an equality term for a boolean (and the wire schema refuses it too):
+        // a nullable database predicate is not the engine's contract.
+        const nullTerm = await expectCode(
+            run(engine, 'records', { collection: 'flags', where: { flag: null } }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(nullTerm.message).toBe(
+            'invalid-input: flags "where.flag" must be a boolean to filter a boolean field; got null.'
+        );
+    });
+
+    it('a `default: false` boolean keeps the facet and the false filter in agreement', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'checks',
+                    fields: [
+                        { key: 'done', type: 'boolean', default: false, count: { key: 'done', complement: 'open' } }
+                    ]
+                }
+            },
+            'author'
+        );
+
+        // The ADD omits `done`, but the declared default MATERIALIZES false, so the field is
+        // never absent and the facet/filter pair describes the same two-state set.
+        const added = await run(engine, 'records', { collection: 'checks', entries: [{}, {}] }, 'author');
+
+        expect(added.counts).toEqual({ total: 2, done: 0, open: 2 });
+
+        const open = await run(engine, 'records', { collection: 'checks', where: { done: false } }, 'author');
+
+        expect(open.counts).toEqual({ total: 2, done: 0, open: 2 });
+        expect((open.entries as RecordEntry[]).map((entry) => entry.id)).toEqual(['1', '2']);
+        // Both rows carry the materialized false, rather than an absent key.
+        expect((open.entries as RecordEntry[]).map((entry) => entry.done)).toEqual([false, false]);
+    });
+});
+
+// R2 — `afterId` beside a NON-MUTATING, non-empty `ids` lookup would be inert: `readIds`
+// replaces the projected page with exactly the named records (one -> `entry`, several ->
+// `entries`), so the cursor never shapes the answer. It is refused instead of silently
+// ignored, while the two boundaries that still give the cursor meaning are preserved:
+// `ids: []` is an ordinary keyset page and a MUTATING call still projects a page.
+describe('records engine — `ids` + `afterId` is refused only where the cursor would be inert (R2)', () => {
+    it('refuses a single- and multi-id non-mutating read on `tasks`', async () => {
+        const engine = createRecordEngine();
+
+        await addTasks(engine, 3);
+
+        const single = await expectCode(
+            tasks(engine, { ids: ['1'], afterId: '0' }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(single.message).toBe(
+            'invalid-input: tasks "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.'
+        );
+
+        const several = await expectCode(
+            tasks(engine, { ids: ['1', '3'], afterId: '0' }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(several.message).toBe(
+            'invalid-input: tasks "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.'
+        );
+    });
+
+    it('refuses a single- and multi-id non-mutating read on `records`, labelled by the collection', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            { define: { name: 'notes', fields: [{ key: 'body', type: 'text' }] } },
+            'author'
+        );
+
+        for (const body of ['one', 'two']) {
+            await run(engine, 'records', { collection: 'notes', entries: [{ body }] }, 'author');
+        }
+
+        const single = await expectCode(
+            run(engine, 'records', { collection: 'notes', ids: ['1'], afterId: '0' }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(single.message).toBe(
+            'invalid-input: notes "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.'
+        );
+
+        const several = await expectCode(
+            run(engine, 'records', { collection: 'notes', ids: ['1', '2'], afterId: '0' }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(several.message).toBe(
+            'invalid-input: notes "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.'
+        );
+    });
+
+    it('keeps `afterId` alone and `ids` alone working through `tasks`', async () => {
+        const engine = createRecordEngine();
+
+        await addTasks(engine, 3);
+
+        const keyset = await tasks(engine, { afterId: '1', limit: 2 }, 'author');
+
+        expect((keyset.tasks as RecordEntry[]).map((task) => task.id)).toEqual(['2', '3']);
+        expect(keyset.page).toEqual({ offset: 1, limit: 2, hasMore: false, afterId: '1' });
+
+        const single = await tasks(engine, { ids: ['1'] }, 'author');
+
+        expect((single.entry as RecordEntry).id).toBe('1');
+        expect(single.page).toEqual({ offset: 0, limit: 20, hasMore: false });
+
+        const several = await tasks(engine, { ids: ['1', '3'] }, 'author');
+
+        expect((several.tasks as RecordEntry[]).map((task) => task.id)).toEqual(['1', '3']);
+    });
+
+    it('keeps `ids: []` as an ordinary keyset page and a mutation beside `afterId` as a page', async () => {
+        const engine = createRecordEngine();
+
+        await addTasks(engine, 3);
+
+        // An empty lookup is not an answer of named records, so `afterId` is not inert.
+        const emptyIds = await tasks(engine, { ids: [], afterId: '1', limit: 2 }, 'author');
+
+        expect((emptyIds.tasks as RecordEntry[]).map((task) => task.id)).toEqual(['2', '3']);
+        expect(emptyIds.page).toEqual({ offset: 1, limit: 2, hasMore: false, afterId: '1' });
+
+        // A mutating call still answers with the projected page; the cursor shapes that page
+        // while `entry` echoes the record the patch changed.
+        const mutated = await tasks(
+            engine,
+            {
+                tasks: [{ id: '1', completed: true }],
+                expects: [{ id: '1', rev: 1 }],
+                afterId: '1',
+                limit: 1
+            },
+            'author'
+        );
+
+        expect((mutated.tasks as RecordEntry[]).map((task) => task.id)).toEqual(['2']);
+        expect(mutated.page).toEqual({ offset: 1, limit: 1, hasMore: true, afterId: '1', nextAfterId: '2' });
+        expect((mutated.entry as RecordEntry).id).toBe('1');
+        expect((mutated.entry as RecordEntry).completed).toBe(true);
+    });
+
+    it('keeps the same compatibility boundaries on `records`', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            { define: { name: 'notes', fields: [{ key: 'body', type: 'text' }] } },
+            'author'
+        );
+
+        for (const body of ['one', 'two', 'three']) {
+            await run(engine, 'records', { collection: 'notes', entries: [{ body }] }, 'author');
+        }
+
+        const emptyIds = await run(
+            engine,
+            'records',
+            { collection: 'notes', ids: [], afterId: '1', limit: 2 },
+            'author'
+        );
+
+        expect((emptyIds.entries as RecordEntry[]).map((entry) => entry.id)).toEqual(['2', '3']);
+        expect(emptyIds.page).toEqual({ offset: 1, limit: 2, hasMore: false, afterId: '1' });
+
+        const mutated = await run(
+            engine,
+            'records',
+            {
+                collection: 'notes',
+                entries: [{ id: '1', body: 'renamed' }],
+                expects: [{ id: '1', rev: 1 }],
+                afterId: '1',
+                limit: 1
+            },
+            'author'
+        );
+
+        expect((mutated.entries as RecordEntry[]).map((entry) => entry.id)).toEqual(['2']);
+        expect(mutated.page).toEqual({ offset: 1, limit: 1, hasMore: true, afterId: '1', nextAfterId: '2' });
+        expect((mutated.entry as RecordEntry).id).toBe('1');
+        expect((mutated.entry as RecordEntry).body).toBe('renamed');
+    });
+});

@@ -43,8 +43,9 @@ import { createServer, type Server } from 'node:http';
 // `AddressInfo` is a `node:net` type — `http.Server#address()` returns it, but
 // `node:http` does not re-export it.
 import type { AddressInfo } from 'node:net';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import {
     closeScreenshotBrowsers,
     createBrowserPool,
@@ -57,6 +58,25 @@ import { createScreenshotTool } from './index';
 import type { ScreenshotResolvedRequest } from '../../types';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// Repo-root `Temp/` — resolved by walking up to the repo root, because Vite's module URL in a
+// test transform is not guaranteed to be a `file:` URL. Scratch never lands in OS temp and
+// never depends on the runner's cwd (root run vs package run).
+const repositoryRoot = (): string => {
+    let current = process.cwd();
+
+    for (;;) {
+        if (existsSync(join(current, 'packages', 'underload', 'harness'))) return current;
+
+        const parent = dirname(current);
+
+        if (parent === current) return process.cwd();
+
+        current = parent;
+    }
+};
+
+const T5_SMOKE_DIRECTORY = join(repositoryRoot(), 'Temp', 't5-smoke');
 
 // One real launch, once, at collection time. ANY failure (no package, no browser build, a
 // sandbox that cannot start a process) skips the file rather than failing it: none of those is
@@ -475,6 +495,136 @@ describe.skipIf(!browserUp)('real Chromium: the request gate (§10 R5, R6)', () 
         // Only the escapee is refused, and it is refused by the gate rather than by the
         // filesystem: both files really exist on disk.
         expect(recorder.failed).toEqual([href(resolve(directory, '..', 'escape.css'))]);
+    });
+
+    // Symlink creation needs a POSIX host; the Linux environment this suite runs on performs
+    // the real repro. The skip is explicit so a Windows run cannot silently lose the case.
+    it.skipIf(process.platform === 'win32')('refuses file symlinks whose real target leaves the captured directory (T8)', { timeout: 60_000 }, async () => {
+        const root = join(repositoryRoot(), 'Temp', 't8-screenshot-symlink');
+        const granted = join(root, 'granted');
+        const outside = join(root, 'outside');
+
+        await rm(root, { recursive: true, force: true });
+        await mkdir(join(granted, 'inner'), { recursive: true });
+        await mkdir(outside, { recursive: true });
+        await writeFile(join(granted, 'style.css'), 'body{background-color:rgb(0,128,0)}', 'utf8');
+        await writeFile(join(granted, 'inner', 'one.css'), 'body{border-top:7px solid rgb(0,0,0)}', 'utf8');
+        await writeFile(join(granted, 'inner', 'two.css'), 'body{border-left:9px solid rgb(0,0,0)}', 'utf8');
+        await writeFile(join(outside, 'secret.css'), 'body{background-color:rgb(9,9,9)}', 'utf8');
+        await writeFile(join(outside, 'outside.html'), '<html><body><p>outside</p></body></html>', 'utf8');
+
+        // Inside links: a file and a directory symlink whose real targets stay in the grant.
+        await symlink(join(granted, 'inner', 'one.css'), join(granted, 'inside-link.css'));
+        await symlink(join(granted, 'inner'), join(granted, 'inside-link-dir'));
+        // Escapes: a file symlink, a directory symlink, and an explicitly selected SOURCE
+        // symlink whose real target is outside the logical directory.
+        await symlink(join(outside, 'secret.css'), join(granted, 'outside-link.css'));
+        await symlink(outside, join(granted, 'outside-link-dir'));
+        await symlink(join(outside, 'outside.html'), join(granted, 'alias.html'));
+
+        const page = join(granted, 'page.html');
+
+        await writeFile(
+            page,
+            '<html><head><title>shot</title>'
+                + '<link rel="stylesheet" href="style.css">'
+                + '<link rel="stylesheet" href="inside-link.css">'
+                + '<link rel="stylesheet" href="inside-link-dir/two.css">'
+                + '<link rel="stylesheet" href="outside-link.css">'
+                + '<link rel="stylesheet" href="outside-link-dir/secret.css">'
+                + '<link rel="stylesheet" href="%2e%2e/outside/secret.css">'
+                + '</head><body style="margin:0"><p>shot</p></body></html>',
+            'utf8'
+        );
+
+        const href = (path: string): string => `file://${path}`;
+
+        try {
+            // The capture still succeeds: a refused subresource is a refused request, not a
+            // failed screenshot.
+            const media = mediaOf(await createScreenshotTool()({ file: page }));
+
+            expect(media).toHaveLength(1);
+            expectPng(media[0]!, 1);
+
+            // The page-level ledger: inside links were requested and not failed; every escape
+            // was requested and failed. The traversal URL arrives already normalised by the
+            // URL parser, which is why it is the `outside/secret.css` spelling.
+            const recorder: Recorder = { calls: [], requests: [], failed: [] };
+            const pool = createRecordingPool(recorder);
+            const engine = createPlaywrightEngine({}, { pool });
+            const resolved = await resolveFileSource(page);
+            const session = await engine.open(
+                urlRequest(resolved.url, {
+                    source: { mode: 'file', path: resolved.path, url: resolved.url, directory: resolved.directory }
+                })
+            );
+
+            try {
+                await session.capture({ type: 'png', scale: 'device' });
+            } finally {
+                await session.close();
+                await pool.closeAll();
+            }
+
+            const requested = [...new Set(recorder.requests)].sort();
+            const failed = [...new Set(recorder.failed)].sort();
+
+            expect(requested).toEqual(
+                [
+                    resolved.url,
+                    href(join(granted, 'style.css')),
+                    href(join(granted, 'inside-link.css')),
+                    href(join(granted, 'inside-link-dir', 'two.css')),
+                    href(join(granted, 'outside-link.css')),
+                    href(join(granted, 'outside-link-dir', 'secret.css')),
+                    href(join(outside, 'secret.css'))
+                ].sort()
+            );
+            expect(failed).toEqual(
+                [
+                    href(join(granted, 'outside-link.css')),
+                    href(join(granted, 'outside-link-dir', 'secret.css')),
+                    href(join(outside, 'secret.css'))
+                ].sort()
+            );
+
+            // AN EXPLICITLY SELECTED SOURCE cannot launder its real parent into a grant: an
+            // escaping source symlink is refused by the same rule, never silently served.
+            await expect(createScreenshotTool()({ file: join(granted, 'alias.html') })).rejects.toThrow(
+                "screenshot refused the page: a file: request left the captured file's own directory."
+            );
+        } finally {
+            await closeScreenshotBrowsers();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('renders a standalone SVG document, and refuses a missing file before a browser is acquired (R3/R4)', { timeout: 60_000 }, async () => {
+        await mkdir(T5_SMOKE_DIRECTORY, { recursive: true });
+
+        const svg = join(T5_SMOKE_DIRECTORY, 'drawing.SVG');
+
+        await writeFile(
+            svg,
+            '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240">'
+                + '<rect width="320" height="240" fill="#00ff00"/></svg>',
+            'utf8'
+        );
+
+        // `.SVG` is accepted case-insensitively (R3), and the real parser renders the document.
+        const media = mediaOf(await createScreenshotTool()({ file: svg }));
+
+        expect(media).toHaveLength(1);
+        expectPng(media[0]!, 1);
+
+        // R4, on the real door: the preflight runs before any pool/browser, so the sentence
+        // names the path instead of Chromium's generic `ERR_FILE_NOT_FOUND`.
+        const missing = join(T5_SMOKE_DIRECTORY, 'missing.html');
+
+        await expect(createScreenshotTool()({ file: missing })).rejects.toThrow(
+            `screenshot "file" does not exist: ${missing}`
+        );
     });
 
     it('renders raw html, and a `baseUrl` reaches the parser as a real `<base>` tag', { timeout: 60_000 }, async () => {

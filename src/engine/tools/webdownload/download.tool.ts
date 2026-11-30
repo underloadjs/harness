@@ -328,8 +328,23 @@ const pathArgument = (requested: unknown): string | undefined => {
         throw new HarnessError(`download path must be at most ${MAX_PATH_CHARS} characters.`);
     }
 
-    if (candidate.startsWith('/') || /^[A-Za-z]:/.test(candidate) || candidate.split('/').includes('..')) {
+    // The segments are computed once and reused by both checks below, so the
+    // `..` rule and the file-not-folder rule can never see different spellings.
+    const segments = candidate.split('/');
+
+    if (candidate.startsWith('/') || /^[A-Za-z]:/.test(candidate) || segments.includes('..')) {
         throw new HarnessError('download path must be relative to the session downloads folder, without "..".');
+    }
+
+    // The argument names a FILE, not a folder (D5). Backslashes were normalized
+    // above, so `sub/`, `sub\`, `sub/.`, `.` and `./` all reduce to a final
+    // segment that is empty or `.`. Without this check the folder would reach
+    // `writeUnique` as an EISDIR *after* the whole transfer was paid for, and
+    // the model would get an opaque `saveError` instead of "that is a folder".
+    const leaf = segments[segments.length - 1] ?? '';
+
+    if (leaf.length === 0 || leaf === '.') {
+        throw new HarnessError('download path must name a file inside the session downloads folder, not a folder.');
     }
 
     return candidate;
@@ -880,6 +895,18 @@ const mimeFrom = (contentType: unknown): string => {
     return head.slice(0, MAX_CONTENT_TYPE_CHARS);
 };
 
+// The response's transfer encoding (`content-encoding`), normalized the same way
+// a content type is: trimmed, lowercased and bounded to the same 200 characters,
+// with a missing or malformed header reported as the empty string (i.e. omitted
+// from the result). D3: the value only EXPLAINS a size pair. On an encoded
+// response `content-length`/`declaredBytes` counts the compressed WIRE bytes while
+// `bytes` counts the DECODED body this call actually capped and delivered; the cap
+// logic itself is untouched and still counts decoded bytes.
+const encodingFrom = (contentEncoding: unknown): string => {
+    if (typeof contentEncoding !== 'string') return '';
+    return contentEncoding.trim().toLowerCase().slice(0, MAX_CONTENT_TYPE_CHARS);
+};
+
 // MIME -> attachment kind. The known families are classified by the SAME table
 // the validator enforces; everything else is a generic `file`, whose bytes are
 // transferred exactly as received (no signature requirement — the user asked
@@ -991,15 +1018,31 @@ const urlName = (url: string): string | undefined => {
     }
 };
 
-// Final filename: sanitized name + a MIME-derived extension when the name does
-// not already carry one. Providers key document handling off the extension, so
-// `report` served as `application/pdf` must arrive as `report.pdf`. The 200
-// character budget is kept by shortening the BASE, never the extension.
+// Whether a name already carries a suffix. D1: the policy is "has ANY extension",
+// not "ends with the extension this MIME maps to". The old test appended `.txt`
+// to `CHANGELOG.md` (a text/plain response) and `.png` to `hasext.ico` (an image/png
+// response) because neither ended with THAT MIME's suffix. The LAST dot decides,
+// and it counts when it exists and is not the final character: `site.webmanifest`
+// is an extension even though it is longer than the MIME table's entries, and a
+// dotfile-style `.env` (last dot at 0, not trailing) counts as already carrying a
+// suffix rather than being renamed to `.env.txt`.
+const hasExtension = (name: string): boolean => {
+    const dot = name.lastIndexOf('.');
+
+    return dot !== -1 && dot < name.length - 1;
+};
+
+// Final filename: sanitized name + a MIME-derived extension ONLY when the name
+// has no extension of its own (D1). Providers key document handling off the
+// extension, so `report` served as `application/pdf` must arrive as `report.pdf`,
+// but an existing suffix is never doubled, replaced or stripped: `CHANGELOG.md`
+// stays `CHANGELOG.md` whatever the MIME says. The 200 character budget is kept
+// by shortening the BASE, never the extension.
 const resolveName = (parameters: DownloadParameters | undefined, url: string, mime: string, header: string | null): string => {
     const chosen = sanitizeName(parameters?.name) ?? dispositionName(header) ?? urlName(url) ?? 'download';
     const extension = MIME_EXTENSIONS[mime] ?? '';
 
-    if (extension.length === 0 || chosen.toLowerCase().endsWith(extension)) return chosen;
+    if (extension.length === 0 || hasExtension(chosen)) return chosen;
 
     const baseMax = MAX_NAME_CHARS - extension.length;
     const base = chosen.length > baseMax ? chosen.slice(0, Math.max(1, baseMax)) : chosen;
@@ -1073,9 +1116,9 @@ const noteFor = (saved: boolean, searchable: boolean, saveError?: string): strin
 // ---------------------------------------------------------------------------
 
 // Read the body without ever holding more than MAX_DOWNLOAD_BYTES. Chunk
-// accounting is on RAW bytes (the cap the user asked for), and an overflow
-// cancels the stream BEFORE throwing so the socket is not left draining a
-// payload nobody will read.
+// accounting is on the DELIVERED body bytes (the decoded length D3 reports as
+// `bytes`), and an overflow cancels the stream BEFORE throwing so the socket is
+// not left draining a payload nobody will read.
 //
 // `abortOf` is the caller's cancellation mapping (see `execute`). A `toolCancel`
 // or an abort that lands while the body is still arriving surfaces here as an
@@ -1088,25 +1131,21 @@ const readCapped = async (
 ): Promise<Uint8Array> => {
     const stream = response.body;
 
-    if (stream === null || typeof stream.getReader !== 'function') {
-        // A runtime whose fetch hands no readable stream: fall back to the
-        // buffered read, then apply the same cap.
-        let buffered: ArrayBuffer;
+    // D4: there is NO `arrayBuffer()` fallback, because buffering first is the
+    // unbounded allocation this function exists to prevent — a body that is not
+    // streamable has no per-chunk accounting, so one `arrayBuffer()` call could
+    // allocate arbitrarily far past MAX_DOWNLOAD_BYTES before the cap ever runs.
+    //
+    // A null body keeps the established empty-body outcome (it always produced
+    // that message, via an empty buffered read), and a body that exists but hands
+    // no readable stream fails closed with the established read error. Both are
+    // decided before any body byte is buffered.
+    if (stream === null) {
+        throw new HarnessError('download received an empty response body.');
+    }
 
-        try {
-            buffered = await response.arrayBuffer();
-        } catch (error) {
-            const aborted = abortOf(error);
-            if (aborted !== undefined) throw aborted;
-            throw new HarnessError('download could not read the response body.');
-        }
-
-        const bytes = new Uint8Array(buffered);
-
-        if (bytes.byteLength > MAX_DOWNLOAD_BYTES) throw oversize();
-        if (bytes.byteLength === 0) throw new HarnessError('download received an empty response body.');
-
-        return bytes;
+    if (typeof stream.getReader !== 'function') {
+        throw new HarnessError('download could not read the response body.');
     }
 
     const reader = stream.getReader();
@@ -1213,7 +1252,10 @@ export const DOWNLOAD_METADATA = {
             name: {
                 type: 'string',
                 description:
-                    'Optional plain file name for the downloaded file. Sanitized (no path), and used instead of the server content-disposition or the URL basename.'
+                    // D1: the fallback is what "used instead of the server..." names below — an
+                    // existing suffix wins, so the description must not imply a MIME suffix is
+                    // forced onto an already-suffixed name.
+                    'Optional plain file name for the downloaded file. Sanitized (no path), and used instead of the server content-disposition or the URL basename. An existing suffix is kept; the MIME-derived extension is added only when the name has none.'
             },
             path: {
                 type: 'string',
@@ -1223,7 +1265,11 @@ export const DOWNLOAD_METADATA = {
                     // itself is NOT named here any more — since F7 it comes from
                     // `ToolContext.downloadsDirectory` (the session's own folder), so the schema
                     // only ever describes the shape of the argument.
-                    'Optional destination inside the session downloads folder, e.g. "raw/report.csv". Absolute paths, a drive colon and any ".." segment are refused rather than normalized. Omitted means the sanitized file name directly under that folder, where glob, grep and read can reach the file.'
+                    //
+                    // D5: the argument names a FILE. The folder-shaped refusal is stated here,
+                    // so a model that wants a directory knows before the call, not from an
+                    // argument error after it.
+                    'Optional destination inside the session downloads folder, e.g. "raw/report.csv". It names a file, not a folder: a trailing separator or a "." leaf (e.g. "raw/", ".") is refused. Absolute paths, a drive colon and any ".." segment are refused rather than normalized. Omitted means the sanitized file name directly under that folder, where glob, grep and read can reach the file.'
             }
         },
         required: ['url'],
@@ -1436,6 +1482,11 @@ export const execute = async (
 
         const rawContentType = response.headers.get('content-type');
         const mime = mimeFrom(rawContentType) === '' ? FALLBACK_MIME : mimeFrom(rawContentType);
+        // D3: the transfer encoding is read alongside the content type and emitted
+        // only when the host declared a non-empty one. It never changes the cap;
+        // it only explains why `bytes` (decoded) can differ from `declaredBytes`
+        // (the declared WIRE content-length).
+        const contentEncoding = encodingFrom(response.headers.get('content-encoding'));
         const bytes = await readCapped(response, abortOf);
         // `response.url` is the platform's answer for the request that produced THIS response,
         // which after a manual chain is the last hop. It can be empty on a hand-built Response
@@ -1493,6 +1544,11 @@ export const execute = async (
             name,
             bytes: bytes.byteLength,
             ...(Number.isFinite(declared) ? { declaredBytes: declared } : {}),
+            // D3: immediately after `declaredBytes`, and ONLY when a transfer
+            // encoding was declared. `declaredBytes` stays exactly what the host
+            // put in `content-length` (wire size); this field says why `bytes` may
+            // be smaller (the runtime decoded the body before it reached the cap).
+            ...(contentEncoding === '' ? {} : { contentEncoding }),
             media: 'attached',
             mediaId: attachment.id,
             // The on-disk copy: what makes `glob`/`grep`/`read` able to reach it.

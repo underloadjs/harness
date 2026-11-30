@@ -100,6 +100,7 @@ import {
     MAX_RESULT_CONTENT_BYTES,
     MAX_TITLE_CHARS,
     RESULT_FIT_SAFETY_BYTES,
+    assertPublicFetchTarget,
     fetchableUrl
 } from './request';
 
@@ -647,12 +648,19 @@ const descriptionFor = (available: readonly WebFetchProvider[]): string => {
 
     // Which targets the tool will actually request (F16). Stated because both halves
     // are things a model cannot infer and will otherwise retry: loopback and private
-    // address forms are refused outright, and the SECOND gate — the resolved address
+    // address forms are refused outright, and the SECOND pass — the resolved address
     // behind a public name — depends on whether this harness has DNS available, which
     // the host configures (`webfetch.dns`), not the caller. Saying "when names can be
-    // resolved here" is the honest form: with no resolver wired the second gate does
+    // resolved here" is the honest form: with no resolver wired the second pass does
     // not run at all (see ./request's F5 note), so the description must not read as
     // though every private address is caught.
+    //
+    // The gate applies to every provider's INITIAL target — native and the hosted
+    // providers alike (see the hosted-provider boundary in `execute`, and
+    // `assertPublicFetchTarget` in ./request). It cannot speak for a hosted crawl:
+    // Exa/Linkup fetch the page on their own infrastructure and may follow their own
+    // redirects, so this sentence promises the URL THE HARNESS CHECKS, not
+    // native-equivalent control inside those services.
     //
     // "Address forms" is the whole of that first half, and ./request's `isPrivateHost`
     // header enumerates it: dotted quads, the `inet_aton` notations (decimal/hex/octal
@@ -774,10 +782,11 @@ export const createWebFetchTool = (
     // fetch.
     //
     // `dns: { off: true }` (the `dnsEnabled` guard below) is not "the resolver is
-    // slow" — it turns the second gate OFF, and `requestPage` then runs the address-
-    // FORM check only (./request's F5 note spells out what that does and does not
-    // catch). Production defaults leave the gate on; the offline suite and any
-    // host without DNS pass `off` and must not be described as protected against a
+    // slow" — it turns the resolved-address pass OFF for EVERY provider, native
+    // included. `assertPublicFetchTarget` then runs the address-FORM check only
+    // (./request's F5 note spells out what that does and does not catch).
+    // Production defaults leave the gate on; the offline suite and any host
+    // without DNS pass `off` and must not be described as protected against a
     // public name that resolves to a private address.
     const dnsEnabled = configuration.dns?.off !== true;
     let resolver: DnsLookup | undefined;
@@ -873,6 +882,19 @@ export const createWebFetchTool = (
                     throw new HarnessError(`fetch provider "${invocation.provider}" is not configured.`);
                 }
 
+                // HOSTED-PROVIDER BOUNDARY (R1/N1): Exa and Linkup fetch the
+                // target on their own infrastructure, so the harness never sees
+                // their redirect hops. It must still refuse a non-public INITIAL
+                // target before the URL (and the request) leaves this process —
+                // otherwise a loopback/metadata URL that native rejects reaches
+                // the hosted service unchecked. The native path runs the SAME
+                // helper inside `requestPage` for its first hop, so policy and
+                // refusal wording have one definition. This restores the
+                // initial-target policy only; the hosted service's own
+                // downstream fetching is outside this control (./exa and
+                // ./linkup post to fixed endpoints and never follow the page).
+                const target = await assertPublicFetchTarget(invocation.url, await addressResolver());
+
                 // Both hosted adapters answer with markdown, so the reported
                 // content type is the converted document type rather than the
                 // transport's.
@@ -884,7 +906,7 @@ export const createWebFetchTool = (
                     const fetchExa = await loadExa();
 
                     fetched = await fetchExa({
-                        url: invocation.url,
+                        url: target,
                         maxCharacters: MAX_CONTENT_CHARS,
                         apiKey,
                         // F10: the crawl is a server-side fetch, but the transfer back
@@ -896,12 +918,12 @@ export const createWebFetchTool = (
                     // slice is the only bound on this path.
                     const fetchLinkup = await loadLinkup();
 
-                    fetched = await fetchLinkup({ url: invocation.url, apiKey, callerSignal: signal });
+                    fetched = await fetchLinkup({ url: target, apiKey, callerSignal: signal });
                 }
 
                 content = fetched.content;
                 title = fetched.title;
-                url = invocation.url;
+                url = target;
                 contentType = 'text/markdown';
             }
 

@@ -97,6 +97,35 @@ export const DEFAULT_FIT_LABELS: ScreenshotFitLabels = {
     tileCap: TILE_CAP_MESSAGE
 };
 
+// THE TARGET-SPECIFIC FIT SENTENCE (R6, 2026-11-30 diagnostics pass).
+//
+// The profile sentence above is only TRUE when the effective target IS the profile: when a
+// per-call `maxBytes` (or a configured one) is lower, that argument — not the operator's
+// media profile — is the limit the ladder missed, and "the attachment limit" would send the
+// reader to a change it does not own. Names the lever that actually exists, with the number
+// the tool was really given. It stays prose in this module (the fitter throws it, the caller
+// chooses it), exactly like the two default sentences.
+const targetFitFailureMessage = (targetBytes: number): string =>
+    `screenshot could not fit the page under "maxBytes" (${targetBytes}); raise it or narrow the viewport.`;
+
+// Pick the pair of sentences by the EFFECTIVE target, never by "did the caller pass an
+// argument". `clampTarget` above maps an absent/0 request to the profile and clamps any
+// explicit value at or above it DOWN to the profile, so `0 < target < profile` is precisely
+// "a lower per-call or configured target". A 0 here is not a real target (the tool path
+// clamps first, and `0` means "unset" everywhere), so it keeps the profile wording rather
+// than recommending a zero-byte `maxBytes`. The tile cap does not depend on the target and is
+// the same sentence in both cases — `TILE_CAP_MESSAGE` is untouched by R6.
+//
+// Cross-references (the three call sites that must pass this, R6):
+//   - ./index.ts `captureWithPlaywright` — the pooled one-shot render
+//   - ./index.ts the injected `capture` seam branch — the host-renderer one-shot
+//   - ./instances.ts `capture` — the live `browserId` render
+// `CANVAS_FIT_LABELS` (tools/canvas/render.ts) supplies its own pair and never reaches this.
+export const fitLabelsForTarget = (targetBytes: number, profileMaxBytes: number): ScreenshotFitLabels =>
+    targetBytes > 0 && targetBytes < profileMaxBytes
+        ? { fitFailure: targetFitFailureMessage(targetBytes), tileCap: TILE_CAP_MESSAGE }
+        : DEFAULT_FIT_LABELS;
+
 // ---------------------------------------------------------------------------
 // The target (§7's formula, verbatim)
 // ---------------------------------------------------------------------------

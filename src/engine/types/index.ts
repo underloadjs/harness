@@ -2271,7 +2271,13 @@ export type RecordFieldDefinition = {
     sortable?: boolean;
     // Count facets derived from the whole store on every call:
     //   - `boolean` with `count: { key, complement }` → `{ [key]: n, [complement]: total-n }`
-    //     (tasks' `completed` + `pending`);
+    //     where `n` counts only records whose stored value is `true`. A boolean field is
+    //     therefore THREE-STATE on an optional field: absent, explicit false, explicit true.
+    //     Absent is not `true`, so it lands in `complement` exactly like an explicit false;
+    //     `where` is STRICT equality, so absent never matches a term and `null` is not a
+    //     valid term. A two-state boolean whose facet and `where: { <field>: false }` filter
+    //     must agree therefore needs `default: false` (or another materialized value), not
+    //     an optional field. tasks' `completed` + `pending` is the defaulted control;
     //   - `enum` with `count: true` → one count per declared value
     //     (chapters' `planned`/`draft`/`complete`).
     count?: { key: string; complement?: string } | true;
@@ -2628,19 +2634,29 @@ export type RecordsParameters = {
     entries?: Record<string, unknown>[];
     // Exact ids to delete.
     remove?: string[];
-    // Exact ids to read (one → `entry`, several → `entries`).
+    // Exact ids to read (one → `entry`, several → `entries`). The answer is exactly the
+    // records named, so a NON-MUTATING, non-empty `ids` read cannot also send `afterId`
+    // (refused: the cursor would be ignored). `ids: []` is not a lookup and remains an
+    // ordinary keyset page, and a MUTATING call may still use `afterId` to shape the page
+    // beside its write echo. `where` is also refused beside this key: it names the answer.
     ids?: string[];
     expects?: RecordExpect[];
     since?: number;
     offset?: number;
     limit?: number;
+    // Keyset cursor for a page. Never inert: the non-mutating non-empty `ids` case above
+    // is the one pairing refused, because that answer replaces the projected page.
     afterId?: string;
     // R7/T7.1 — an equality filter for a LIST read: `{ field: value }`, AND across the
     // keys, applied BEFORE ordering and paging so the page cursors and (when present)
-    // the counts describe the matching records. Values are scalars — `text`, `integer`,
-    // `enum` (one of its declared values) or `boolean` — and may name a `getOnly` field,
-    // which a page otherwise withholds. Mutually exclusive with `since`, because the
-    // change feed is the unfiltered log of the whole collection.
+    // the counts describe the matching records. Terms are STRICT equality: an absent
+    // field never matches and `null` is not a valid term. Values are scalars — `text`,
+    // `integer`, `enum` (one of its declared values) or `boolean` — and may name a
+    // `getOnly` field, which a page otherwise withholds. A boolean term matches only an
+    // explicitly stored value; see `RecordFieldDefinition.count` for the three-state
+    // facet/complement rule and the `default: false` guidance. Mutually exclusive with
+    // `since` (the change feed is unfiltered) and with `ids` (that answer is named, not
+    // filtered).
     where?: Record<string, string | number | boolean>;
     // R6/T6.1 — reads the collection's own definition back, on its own (no batch).
     describe?: boolean;
@@ -2740,11 +2756,15 @@ export type TaskParameters = {
     since?: number;
     offset?: number;
     limit?: number;
+    // See `RecordsParameters.afterId`: a keyset page cursor, refused only beside a
+    // non-mutating, non-empty `ids` lookup (that answer is the named records themselves).
     afterId?: string;
     // R7/T7.1 — TYPE PARITY with the tool schema: `tasks.tool.ts:133` declares `where`, and
     // `toWrapperInput` forwards it (`records.ts:3129`) exactly like `RecordsParameters.where`
     // (`:1509`). Same engine control, same value type — an equality filter for a LIST read,
-    // AND across the keys, applied before ordering and paging.
+    // AND across the keys, applied before ordering and paging. Strict equality: an absent
+    // field never matches and `null` is not a term; `completed` defaults to false, so it
+    // always has a stored two-state value.
     where?: Record<string, string | number | boolean>;
     mergeDisjoint?: boolean;
 };
@@ -3706,10 +3726,14 @@ export type WebFetchConfiguration = {
     // key is absent: not offered in the schema and not callable. Resolution and
     // the wire adapter belong to tools/webfetch.
     linkup?: WebsearchProviderConfiguration;
-    // Resolved-address SSRF gate (F5). By default the native provider resolves
-    // the host and re-applies the private-address check to the ANSWER, which
-    // closes the hole a URL-spelling check cannot: `169-254-169-254.nip.io` is a
-    // public name whose A record is the cloud metadata IP.
+    // Resolved-address SSRF gate (F5). By default the harness resolves the
+    // host of every provider's INITIAL target and re-applies the private-address
+    // check to the ANSWER, which closes the hole a URL-spelling check cannot:
+    // `169-254-169-254.nip.io` is a public name whose A record is the cloud
+    // metadata IP. This covers `native` and also the hosted providers (`exa`,
+    // `linkup`) before their adapter receives the URL. It does NOT inspect the
+    // redirect hops a hosted service follows on its own infrastructure; native
+    // revalidates every hop it takes.
     //   `lookup` — inject a resolver (tests, or a runtime without node:dns).
     //   `off: true` — skip the gate and keep spelling-only validation.
     // The gate is fail-open: a resolver that errors, hangs, or is unavailable
@@ -3921,18 +3945,38 @@ export type ScreenshotTile = {
     height: number;
 };
 
+// The two SOURCE FAMILIES the browser subsystem knows, named so a live instance can be
+// given a local source through ONE type instead of a hand-copied union (R1/R2).
+//
+// `ScreenshotUrlSource` is the network door: absolute http(s), no credentials, subject to
+// the §6 posture. `ScreenshotLocalSource` is the local door: raw HTML the host already
+// holds (no network reach of its own), or a document resolved against the working
+// directory whose `file://` URL and containment directory are derived TOGETHER.
+//
+// The browser tool's `html`/`file` arguments resolve to `ScreenshotLocalSource`, and the
+// live handle's optional `navigateSource` accepts exactly this type. That is why a live
+// local navigation cannot silently ignore a `source` field: the capability is separate
+// from the URL `navigate`, and the registry checks for it.
+export type ScreenshotUrlSource = { mode: 'url'; url: string };
+
+export type ScreenshotLocalSource =
+    | { mode: 'html'; html: string; baseUrl?: string }
+    // `path` is absolute and resolved; `url` is its `file://` form; `directory`
+    // is `dirname(path)`, the only folder `file:` subresources may read. The path and
+    // directory here are LOGICAL (pure, no filesystem access); the Playwright file gate
+    // additionally requires the request's real path to stay inside the real directory, so a
+    // symlink inside the directory cannot read outside it (T8).
+    | { mode: 'file'; path: string; url: string; directory: string };
+
+export type ScreenshotSource = ScreenshotUrlSource | ScreenshotLocalSource;
+
 // The validated request the engine actually runs: every default from §3 applied,
 // the source discriminated, and `file` already resolved against `process.cwd()`
 // with its `file://` URL derived. The capture seam receives this, so an injected
 // engine sees the same facts the Chromium one does — including `source.directory`,
 // which is the containment boundary the route gate enforces for `file:`.
 export type ScreenshotResolvedRequest = {
-    source:
-        | { mode: 'url'; url: string }
-        | { mode: 'html'; html: string; baseUrl?: string }
-        // `path` is absolute and resolved; `url` is its `file://` form; `directory`
-        // is `dirname(path)`, the only folder `file:` subresources may read.
-        | { mode: 'file'; path: string; url: string; directory: string };
+    source: ScreenshotSource;
     // DPR is always resolved here (default 1), unlike `ScreenshotViewport`, where it
     // is optional because the model may omit it.
     viewport: { width: number; height: number; deviceScaleFactor: number };
@@ -4053,15 +4097,28 @@ export type BrowserToolConfiguration = {
 export type BrowserInstanceAction = 'start' | 'navigate' | 'list' | 'kill' | 'killAll';
 
 // `browser` arguments. Body-enforced per-action rules (the schema cannot express them):
-// `start` accepts `url`/`viewport` and rejects `id`; `navigate` requires `id` + `url`;
-// `list`/`killAll` accept nothing else; `kill` requires `id`.
+// `start` accepts AT MOST ONE page source from `url`/`html`/`file` (zero keeps
+// `about:blank`) plus `viewport`, and rejects `id`; `navigate` requires `id` plus EXACTLY
+// ONE of `url`/`html`/`file`; `list`/`killAll` accept nothing else; `kill` requires `id`.
+// `baseUrl` is legal only beside a non-empty `html`.
 export type BrowserParameters = {
     action: BrowserInstanceAction;
     // An instance id this harness issued, shaped `browser-N`.
     id?: string;
-    // `start`: the page to open (http/https only; omit for `about:blank`).
+    // `start`: the page to open (http(s) only; omit every source for `about:blank`).
     // `navigate`: the url to open in the instance.
     url?: string;
+    // `start`/`navigate`: raw HTML rendered with `page.setContent()` on a fresh `about:blank`
+    // page in the same context, so a previous HTTP/file origin and `<base>` cannot leak.
+    // The instance honestly reports `about:blank` as its url afterward.
+    html?: string;
+    // `start`/`navigate`: path to a local `.html`/`.htm`/`.xhtml`/`.svg` document
+    // (case-insensitive), resolved against the working directory. `file:` passed through
+    // `url` is still refused; this is the only door that reads the disk.
+    file?: string;
+    // `html` only: absolute http(s) URL used to synthesize a `<base>` when the document has
+    // none. It is not a navigation and proves nothing about the page's origin.
+    baseUrl?: string;
     // `start` only: the viewport the instance's context renders at.
     viewport?: ScreenshotViewport;
     timeoutMs?: number;
@@ -4184,6 +4241,15 @@ export type BrowserInstanceNavigateOptions = {
     signal?: AbortSignal;
 };
 
+// `navigateSource` options: the same ceiling and caller signal the URL `navigate` takes.
+// There is deliberately no `waitUntil` here: a live local source is either a `setContent`
+// render (which always waits for `load`) or a file navigation, and the source itself says
+// which one it is.
+export type BrowserInstanceSourceNavigateOptions = {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+};
+
 export type BrowserInstanceClickOptions = {
     selector: string;
     button?: 'left' | 'right' | 'middle';
@@ -4237,6 +4303,15 @@ export type BrowserInstanceCaptureOptions = {
 //     registry treats a missing verb as "nothing was refused".
 export type BrowserInstanceHandle = {
     navigate(options: BrowserInstanceNavigateOptions): Promise<void>;
+    // THE LOCAL-SOURCE CAPABILITY (R1/R2), OPTIONAL on purpose. Adding a `source` field to
+    // `BrowserInstanceNavigateOptions`/`BrowserInstanceLaunchOptions` would let an existing
+    // custom handle or launcher accept the field and silently ignore it — a model believing
+    // a local page was opened while the instance still shows the previous one. Keeping the
+    // capability separate means the registry can REFUSE a local start/navigate when the
+    // configured launcher cannot run it, and existing URL-only handles keep compiling
+    // unchanged. The real Playwright handle implements it; `html` renders via
+    // `setContent` on a fresh `about:blank` page, `file` navigates to the resolved `file://` URL.
+    navigateSource?(source: ScreenshotLocalSource, options?: BrowserInstanceSourceNavigateOptions): Promise<void>;
     click(options: BrowserInstanceClickOptions): Promise<void>;
     type(options: BrowserInstanceTypeOptions): Promise<void>;
     settle(options?: BrowserInstanceSettleOptions): Promise<void>;
@@ -4706,6 +4781,12 @@ export type DownloadResult = {
     // absent, and it is what distinguishes a pre-rejected oversize response
     // from one caught while streaming.
     declaredBytes?: number;
+    // The normalized response `content-encoding` (lower-cased, surrounding
+    // whitespace stripped), when the host sent one. On an encoded response
+    // `declaredBytes` is the server-declared WIRE content length whereas
+    // `bytes` is the DECODED body length actually stored/attached — two
+    // different measurements, not two estimates of the same one.
+    contentEncoding?: string;
     // Constant: the file's bytes are attached out of band. It exists so a
     // transcript reader can never mistake this JSON for a filename-only answer.
     media: 'attached';

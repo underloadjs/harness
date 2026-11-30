@@ -827,14 +827,13 @@ const brain = (stream: HarnessStream) => agent({ model: 'merge/ds4-flash', strea
 // `webfetch`, `websearch`) ride no declared roster here and price nothing. Re-measured on this tree
 // by `toolSchemaPayloadBytes` of a live writer-roster request (`Temp/t6-integration/probe-compaction-floor.ts`:
 // 61,253 B, and 60,722 + 141 + 183 + 207 = 61,253 agrees to the byte); the estimator moved not one
-// line. THE REQUEST SIDE moves +133: ceil((61,253 + 2) / 4) = 15,314 for the `go` request and
-// ceil((61,253 + 400) / 4) = 15,414 for `CROSSING`, so every `CATALOGUE + n` estimate pin keeps its
-// `n` — but the catalogue is NO LONGER 2 mod 4 (61,253 is 1 mod 4), and that splits the one rounding
-// the R1 paragraph took for granted: the shrink-report trio (`floorTokens`/`from`/`to`) prices the
-// SAME bytes through the plan's own rounding and lands a token LOWER — 15,313 measured where the
-// estimate side reads 15,314. The two T9 shrink pins below moved by that −1 with their offsets; the
-// `~15,839` diagnostic (=`CATALOGUE + 525`, measured) and every `[CATALOGUE + n]` estimate did not.
-const CATALOGUE = 15_314;
+// line. F1 (2026-11-30) added +731 B to the declared `tasks` row (the R1 `where` clause and the
+// R2 `ids`/`afterId` clauses), measured at 61,984 B; C1's inclusive R2 wording then shrank those
+// same two clauses by 6 B, so the catalogue is 61,978 B today. Request side:
+// ceil((61,978 + 2) / 4) = 15,495 for the `go` request; `CROSSING`'s 400 transcript bytes give
+// ceil((61,978 + 400) / 4) = 15,595 = `CATALOGUE + 100` (the catalogue is 2 mod 4 again, so the
+// 100-byte term rounds up as it did before F1).
+const CATALOGUE = 15_495;
 
 // The settings an operator would type in the Plugins pane, as a stored document. Every key
 // this plugin reads may appear; anything it does NOT store falls back to its DECLARED
@@ -4343,7 +4342,14 @@ describe('context-compaction summarize flow (T9)', () => {
     // rehearsed: the ceiling (17,453) drops under the request floor (17,531), the pass refuses to
     // park, and the shipped-park delegate case fails as `Thread "thread-1" never reached "paused"
     // (last: running)` — the presentation this reproduced 2026-11-28.
-    const DELEGATE_FLOOR = 17_065;
+    // F1 (2026-11-30, R1/R2/R3 description edits) — the delegating roster moved by the SAME
+    // +731 serialized bytes: the `tasks` row is declared here too. Probe shape B read
+    // 70,855 B = 17,713.75 -> 17,714 at that pass; C1's inclusive R2 wording took 6 B back,
+    // so today's measurement is 70,849 B = 17,712.25 -> 17,713. The cap moves by the same
+    // +182 tokens from 17,065 (C1: 17,247), so the 466-token offset stays untouched
+    // (17,713 − 17,247 = 466) and `DELEGATE_FLOOR + 520` = 17,767 still clears the floor by
+    // the same 54 tokens.
+    const DELEGATE_FLOOR = 17_247;
 
     // Scripted transport with a window INTO the request: `on` runs while the model turn is
     // in flight, which is the only moment a case can observe the roster status mid-pass, the
@@ -4937,20 +4943,19 @@ describe('context-compaction summarize flow (T9)', () => {
         // which no transcript pass can shrink. They are written as `CATALOGUE + <the transcript
         // figure the comment above derives>` — the header's rule — so the F6 description growth
         // moved these with the constant instead of stranding it as a magic number.
-        // T6 (2026-11-28): these three offsets move BY ONE against the constant this time, and the
-        // split is the point — the catalogue is 61,253 B (1 mod 4, not 2), so the plan's own rounding
-        // of the same billed bytes lands a token under the `turn.before` ceil path (see the CATALOGUE
-        // header). Measured on this tree: `floorTokens` 15,313 (= CATALOGUE − 1), `from` 91,192,
-        // `to` 15,946 — every one a token under its old `CATALOGUE + n` reading, the transcript
-        // figures themselves unmoved.
+        // T6 (2026-11-28) moved these three offsets by one against the constant that time
+        // because the catalogue was 1 mod 4; F1/C1 leave it 2 mod 4 (61,978 B), so the plan's
+        // rounding of the same billed bytes agrees with the `turn.before` ceil path again:
+        // `floorTokens` = CATALOGUE, `from` 91,374 and `to` 16,128, i.e. `CATALOGUE + 75,879`
+        // and `CATALOGUE + 633` with the transcript figures unmoved.
         expect(shrinkReport?.data).toEqual({
             mode: 'summarize',
             threadId: thread.id,
             stage: 'shrink',
             target: CATALOGUE + 520,
-            from: CATALOGUE + 75_878,
-            to: CATALOGUE + 632,
-            floorTokens: CATALOGUE - 1,
+            from: CATALOGUE + 75_879,
+            to: CATALOGUE + 633,
+            floorTokens: CATALOGUE,
             dropped: 3,
             clipped: 2,
             entries: 3
@@ -5169,10 +5174,10 @@ describe('context-compaction summarize flow (T9)', () => {
                 COMPACTION_INSTRUCTION
             ]);
 
-            // T6 (2026-11-28): same −1 offset split as the sibling shrink pin above — measured
-            // `floorTokens` 15,313, `from` 91,192, `to` 15,946, each one token under its old
-            // `CATALOGUE + n` reading because the plan's rounding of the 1-mod-4 catalogue lands
-            // under the `turn.before` ceil path (CATALOGUE header).
+            // T6 (2026-11-28) recorded the −1 offset split at 1-mod-4 catalogue bytes; F1/C1
+            // leave 61,978 B (2 mod 4), so the plan's rounding agrees with the `turn.before`
+            // ceil path again: `floorTokens` = CATALOGUE, `from` = CATALOGUE + 75,879,
+            // `to` = CATALOGUE + 633 (CATALOGUE header).
             expect(
                 diagnostics.find((report) => (report.data as { stage?: string })?.stage === 'shrink')
                     ?.data
@@ -5181,9 +5186,9 @@ describe('context-compaction summarize flow (T9)', () => {
                 threadId: thread.id,
                 stage: 'shrink',
                 target: CATALOGUE + 520,
-                from: CATALOGUE + 75_878,
-                to: CATALOGUE + 632,
-                floorTokens: CATALOGUE - 1,
+                from: CATALOGUE + 75_879,
+                to: CATALOGUE + 633,
+                floorTokens: CATALOGUE,
                 dropped: 3,
                 clipped: 2,
                 entries: 3

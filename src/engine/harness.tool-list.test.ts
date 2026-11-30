@@ -132,17 +132,19 @@ describe('toolList', () => {
         // Whole-object equality: the rows the default page carries plus the page envelope
         // that says where the rest is. `limit: 10` is the schema default, not a default the
         // caller asked for — and it is NOT what ends this page: the 24,576-byte page budget
-        // stops it after 9 rows (`chapters`), so `budgetTruncated` is present and
-        // `nextOffset: 9` is the index of the row the budget withheld. MEASURED, not chosen:
-        // the `records` row alone is 6,928 description bytes, and the 10th row (`locations`)
-        // is what no longer fits (probe Temp/fix-f5/probe-tool-list-bytes.ts).
+        // stops it after 8 rows (`profiles`), so `budgetTruncated` is present and
+        // `nextOffset: 8` is the index of the row the budget withheld. MEASURED, not chosen:
+        // the `records` row alone is 7,3xx description bytes, and the 9th row (`chapters`) is
+        // what no longer fits. (F1 2026-11-30: the R1/R2/R3 description edits grew the
+        // records/tasks/profiles rows, moving this cut from 9 rows to 8; the `records` row
+        // alone is now over 7 KB.)
         expect(result).toEqual({
-            tools: rowsOf(writer, KERNEL_ROWS.slice(0, 9)),
+            tools: rowsOf(writer, KERNEL_ROWS.slice(0, 8)),
             page: {
                 offset: 0,
                 limit: TOOL_LIST_DEFAULT_LIMIT,
                 hasMore: true,
-                nextOffset: 9,
+                nextOffset: 8,
                 budgetTruncated: true
             }
         });
@@ -352,20 +354,20 @@ describe('toolList', () => {
         const writer = fixtureHarness();
 
         // `limit: 100` asks for the whole registry. The 24,576-byte page budget stops
-        // the page at 9 rows, and the envelope says so — while `nextOffset: 9` is the
+        // the page at 8 rows, and the envelope says so — while `nextOffset: 8` is the
         // index after the last row ACTUALLY carried, not `offset + limit`, which is the
-        // mistake that would silently skip 16 tools.
+        // mistake that would silently skip 18 tools.
         const forced = (await writer.executeTool('toolList', { limit: TOOL_LIST_MAX_LIMIT })) as {
             tools: { name: string }[];
             page: Record<string, unknown>;
         };
 
-        expect(forced.tools.map((entry) => entry.name)).toEqual(KERNEL_ROWS.slice(0, 9));
+        expect(forced.tools.map((entry) => entry.name)).toEqual(KERNEL_ROWS.slice(0, 8));
         expect(forced.page).toEqual({
             offset: 0,
             limit: TOOL_LIST_MAX_LIMIT,
             hasMore: true,
-            nextOffset: 9,
+            nextOffset: 8,
             budgetTruncated: true
         });
         // The cap it stopped under, and the whole serialized result at that point. The
@@ -375,12 +377,11 @@ describe('toolList', () => {
         // descriptions now state the producer budget and the serve-time delivery cap as the
         // F11 (2026-11-26): +379 — the same sentences were reworded again (the single-id ceiling and the
         // withheld-field disclosure in `tasks`/`profiles`/`chapters`/`records`), and this figure is the
-        // sum of those rows as they now ship. The CUT still ends at row 9, and the page now sits 55
-        // bytes under the 24,576-byte budget: the next growth on a row in THIS page moves the cut.
-        // two separate bounds they are (see the matching note in those entries). The CUT did
-        // not move: this page still ends at row 9, which is why the row-list assertion above
-        // is untouched and only the byte total of those rows changed.
-        expect(wireBytes(forced)).toBe(24521);
+        // sum of those rows as they now ship. F1 (2026-11-30): the R1/R2/R3 description edits moved the
+        // CUT from 9 rows to 8 (`profiles` is now the last row that fits), so this figure is the 8-row
+        // page and the next growth on a row in THIS page moves the cut again.
+        // two separate bounds they are (see the matching note in those entries).
+        expect(wireBytes(forced)).toBe(21613);
         expect(wireBytes(forced)).toBeLessThanOrEqual(TOOL_LIST_PAGE_BUDGET_BYTES);
 
         // The other direction of the same honesty: a page that is short because of
@@ -477,9 +478,10 @@ describe('toolList', () => {
         // or a `\`, so the escaped and UTF-8 currencies move by the identical 188 and the 960-byte gap
         // this file tracks is untouched). The `url` parameter leg this pass also reworded does NOT
         // ride in this document — it is the +77 in the details figure below.
-        // by the same sentence (producer budget vs serve-time delivery cap). Still the same
-        // fact this assertion exists for: the bare array is over the delivery cap.
-        expect(wireBytes(registry)).toBe(69617);
+        // F1 (2026-11-30): the record-tool entry/schema edits moved this registry (see the
+        // measured note in the refusal block below); the premise here is unchanged — the bare
+        // array is over the delivery cap.
+        expect(wireBytes(registry)).toBe(69861);
 
         const bare = boundToolResult(JSON.stringify(registry));
 
@@ -520,14 +522,18 @@ describe('toolList', () => {
             // sentences contain no `"` and no backslash, so nothing doubles and the 960-byte gap C0
             // opened is still untouched (69,617 payload / 68,657 UTF-8). The message below quotes
             // this smaller figure, so both moved together.
-            originalBytes: 68657,
+            // F1 (2026-11-30): +244 in BOTH figures — the R1/R2/R3 description/schema edits in the
+            // records engine's own tools (`records`, `tasks`, `profiles`). No new escaped character
+            // survives into this payload, so the 960-byte gap is STILL untouched (69,861 payload /
+            // 68,901 UTF-8, measured on the shipped registry). The message below quotes this figure.
+            originalBytes: 68901,
             budgetBytes: MODEL_TOOL_RESULT_BUDGET_BYTES,
             // The message text belongs to ./core/result-budget.ts (`refusalMessage`), which is not
             // this change's file, so only the figures it quotes are pinned here — and
             // they are worth pinning, because the advice it names ("smaller limit,
             // fewer ids, narrower fields") is the advice this schema used to REFUSE and
             // now implements.
-            message: expect.stringContaining('68657 bytes against a 32768-byte budget')
+            message: expect.stringContaining('68901 bytes against a 32768-byte budget')
         });
         expect(bare.rejected!.message).toContain('discarded, not truncated');
 
@@ -550,18 +556,18 @@ describe('toolList', () => {
             page: Record<string, unknown>;
         };
 
-        expect(page.tools.map((entry) => entry.name)).toEqual(KERNEL_ROWS.slice(0, 9));
+        expect(page.tools.map((entry) => entry.name)).toEqual(KERNEL_ROWS.slice(0, 8));
         expect(page.page).toEqual({
             offset: 0,
             limit: 10,
             hasMore: true,
-            nextOffset: 9,
+            nextOffset: 8,
             budgetTruncated: true
         });
-        // F9 (2026-11-25): +1,266 (3 of these 9 rows x 422) — `tasks`/`profiles`/`chapters`
-        // carry the corrected budget sentence. The CUT is unchanged (rows 0-8, `nextOffset: 9`),
-        // which is the point of the two assertions above.
-        expect(wireBytes(page)).toBe(24520);
+        // F9 (2026-11-25): +1,266 (3 of these rows x 422) — `tasks`/`profiles`/`chapters`
+        // carry the corrected budget sentence. F1 (2026-11-30): the R1/R2/R3 description
+        // edits moved the cut to rows 0-7 (`nextOffset: 8`) and the 8-row page is this size.
+        expect(wireBytes(page)).toBe(21612);
         expect(wireBytes(page)).toBeLessThan(MODEL_TOOL_RESULT_BUDGET_BYTES);
 
         const delivered = boundToolResult(JSON.stringify(page));
@@ -669,9 +675,17 @@ describe('toolManage list paging', () => {
         // 960-byte gap is untouched. 144,748 -> 145,013, measured against the pre-edit strings with
         // `Temp/t8-fixes/probe3.py` — and the failing pin agreed to the byte before it was re-anchored,
         // which is the attribution.
-        // by the same sentence (producer budget vs serve-time delivery cap). The refusal below
-        // is what this pin protects, and a bigger document is still refused.
-        expect(wireBytes(unpaged)).toBe(145013);
+        // F1 (2026-11-30): +2,431 — the R1/R2/R3 edits, and this document carries BOTH legs: the
+        // record tools' entry descriptions (+244, the same registry move above) and their schema
+        // legs (`where`, `count`, `ids`, `afterId`, plus the droppedEntries wording). 145,013 ->
+        // 147,444 payload bytes at the F1 baseline; the C1 R2 wording took 6 B back (147,438).
+        // C3 (2026-12-01, D1/D5): +208 — the download tool's `name` parameter (+93, all plain
+        // ASCII) and `path` parameter (+115: 91 plain ASCII plus six `"` at the 4-byte escaped
+        // width this currency charges for a quote inside serialized JSON), the D1/D5 wording.
+        // Only a DETAILS row carries parameters, so the registry figure above does not move.
+        // 147,438 -> 147,646, re-probed against the regenerated ./core/tool-manifest.ts.
+        // The refusal below is what this pin protects: a bigger document is still refused.
+        expect(wireBytes(unpaged)).toBe(147646);
         expect(boundToolResult(JSON.stringify(unpaged)).rejected?.reason).toBe('oversized-json');
 
         // THE FIX: the default page is 5 rows, well inside both budgets, and the gate

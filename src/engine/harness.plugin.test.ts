@@ -351,7 +351,11 @@ describe('turn.before interception', () => {
         // rounding shape: ceil((8 + 37,173) / 4) = 9,296) and the estimator again moved not one line —
         // measured per entry on a live request with `Temp/t6-integration/probe-floor.ts`, sums agreeing
         // to the byte.
-        expect(hooks[0].estimatedTokens).toBe(9296);
+        // F1 (2026-11-30) added +731 B to the same declared `tasks` row — the R1 `where` clause and
+        // the R2 `ids`/`afterId` clauses — and C1's inclusive R2 wording takes 6 B back, so the
+        // 7-row catalogue is 37,898 B. With the 8-byte transcript, ceil((8 + 37,898) / 4) = 9,477;
+        // the net move from the previous 9,296 pin is +181 tokens.
+        expect(hooks[0].estimatedTokens).toBe(9477);
         expect(hooks[0].iteration).toBe(1);
         expect(hooks[0].agent).toBe('writer');
         // The callable root runs in the entry agent's DEFAULT conversation.

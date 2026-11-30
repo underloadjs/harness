@@ -1162,6 +1162,165 @@ describe('provider filters', () => {
         expect(requests).toBe(0);
     });
 
+    // D2 — the confirmed silent-empty case: a caller whose every included domain is
+    // also excluded. Exa and Tavily intersect the two filters (so each row is
+    // admitted and refused at once and the answer is `results: []`), and Linkup
+    // drops the domain filters entirely (so the intent vanishes). The guard is
+    // provider-independent and runs before dispatch, so no provider is charged.
+    it('refuses includeDomains that excludeDomains cancels out, on every provider', async () => {
+        let requests = 0;
+
+        stubFetch(async () => {
+            requests += 1;
+
+            return rows.clone();
+        });
+
+        const all = configured({
+            EXA_API_KEY: 'exa-secret-key',
+            TAVILY_API_KEY: 'tavily-secret-key',
+            LINKUP_API_KEY: 'linkup-secret-key'
+        });
+
+        const expected =
+            'search includeDomains and excludeDomains overlap on "nature.com"; every included domain is excluded, so no result can match. Remove the overlapping domains from one of the lists.';
+
+        // The contradiction is only visible after readDomains normalization:
+        // scheme, trailing slash and case are stripped, so both entries are
+        // `nature.com` by the time the guard compares them.
+        const contradictions = {
+            query: 'q',
+            includeDomains: ['https://Nature.com/'],
+            excludeDomains: ['nature.com']
+        };
+
+        const messages = await Promise.all(
+            (['exa', 'tavily', 'linkup'] as const).map(async (provider) => {
+                try {
+                    await all({ ...contradictions, provider });
+                } catch (error) {
+                    return (error as Error).message;
+                }
+
+                throw new Error(`Expected provider ${provider} to refuse the contradictory filters.`);
+            })
+        );
+
+        // Exact message, not a fragment: it names the normalized clash and the fix.
+        expect(messages).toEqual([expected, expected, expected]);
+        // The local guarantee, proven rather than assumed: no provider was called.
+        expect(requests).toBe(0);
+    });
+
+    it('names every fully excluded domain once, in first-occurrence order', async () => {
+        // A duplicate include entry must not repeat in the message, and wildcard,
+        // path and trailing-slash forms are compared literally in their normalized
+        // spelling (readDomains preserves them; only scheme/case/trailing slash go).
+        const message = await refusalMessage({
+            query: 'q',
+            includeDomains: ['https://Nature.com/', '*.Example.com/docs', 'nature.com', 'science.org/'],
+            excludeDomains: ['nature.com', '*.example.com/docs', 'science.org/']
+        });
+
+        expect(message).toBe(
+            'search includeDomains and excludeDomains overlap on "nature.com", "*.example.com/docs", "science.org"; every included domain is excluded, so no result can match. Remove the overlapping domains from one of the lists.'
+        );
+    });
+
+    it('allows a partial overlap and forwards both normalized lists unchanged', async () => {
+        // One excluded include entry does not make the query impossible: science.org
+        // can still match, so the call must reach the provider with BOTH filters
+        // intact (dropping either would return rows the caller believes filtered).
+        const fetchMock = stubFetch(rows);
+        const tool = configured({ EXA_API_KEY: 'exa-secret-key' });
+
+        await tool({
+            query: 'q',
+            includeDomains: ['nature.com', 'science.org'],
+            excludeDomains: ['nature.com']
+        });
+
+        expect(fetchMock.mock.calls).toHaveLength(1);
+
+        const body = JSON.parse(String(fetchMock.mock.calls[0][1].body)) as Record<string, unknown>;
+
+        expect(body.includeDomains).toEqual(['nature.com', 'science.org']);
+        expect(body.excludeDomains).toEqual(['nature.com']);
+    });
+
+    it('treats only identical normalized entries as a clash', async () => {
+        // No parent/subdomain, wildcard/apex, path-prefix or port semantics are
+        // invented: whether those filters cancel out is the provider's rule, and a
+        // local refusal it cannot justify would lose a legal query. Every pair
+        // below therefore reaches Exa.
+        const fetchMock = stubFetch(rows);
+        const tool = configured({ EXA_API_KEY: 'exa-secret-key' });
+
+        await tool({ query: 'q', includeDomains: ['nature.com'], excludeDomains: ['*.nature.com'] });
+        await tool({ query: 'q', includeDomains: ['nature.com'], excludeDomains: ['www.nature.com'] });
+        await tool({ query: 'q', includeDomains: ['nature.com'], excludeDomains: ['nature.com/docs'] });
+        await tool({ query: 'q', includeDomains: ['example.com:8080'], excludeDomains: ['example.com'] });
+
+        expect(fetchMock.mock.calls).toHaveLength(4);
+
+        const bodies = fetchMock.mock.calls.map(
+            (call) => JSON.parse(String(call[1].body)) as Record<string, unknown>
+        );
+
+        expect(bodies.map((body) => body.excludeDomains)).toEqual([
+            ['*.nature.com'],
+            ['www.nature.com'],
+            ['nature.com/docs'],
+            ['example.com']
+        ]);
+    });
+
+    it('keeps a malformed-domain error ahead of the overlap guard', async () => {
+        // readDomains validates each entry before the two lists are compared, so a
+        // typo is still named directly even when both lists would also clash. The
+        // provider-specific gates above the guard keep their precedence too, so a
+        // `people` + excludeDomains call under Exa still explains the category
+        // conflict rather than blaming the overlap.
+        let requests = 0;
+
+        stubFetch(async () => {
+            requests += 1;
+
+            return rows.clone();
+        });
+
+        expect(
+            await refusalMessage({
+                query: 'q',
+                includeDomains: ['not a domain!!'],
+                excludeDomains: ['not a domain!!']
+            })
+        ).toBe(
+            'search includeDomains entry "not a domain!!" is not a domain. Use a hostname (example.com), a path prefix (example.com/docs), or a wildcard subdomain (*.example.com).'
+        );
+
+        expect(
+            await refusalMessage({
+                query: 'q',
+                includeDomains: ['nature.com'],
+                excludeDomains: ['not a domain!!']
+            })
+        ).toBe(
+            'search excludeDomains entry "not a domain!!" is not a domain. Use a hostname (example.com), a path prefix (example.com/docs), or a wildcard subdomain (*.example.com).'
+        );
+
+        expect(
+            await refusalMessage({
+                query: 'q',
+                category: 'people',
+                includeDomains: ['nature.com'],
+                excludeDomains: ['nature.com']
+            })
+        ).toBe('search category "people" does not support "excludeDomains". Drop the category or the domain filter.');
+
+        expect(requests).toBe(0);
+    });
+
     it('still accepts the category and filter pairs the provider accepts', async () => {
         // Guards against over-rejection. These four pairs were verified working
         // against the live provider, so each must still resolve — and still send

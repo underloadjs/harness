@@ -52,6 +52,7 @@ import type {
     BrowserToolConfiguration,
     ScreenshotCaptureSpec,
     ScreenshotCapturedImage,
+    ScreenshotLocalSource,
     ScreenshotResolvedRequest
 } from '../../types';
 // Value imports, not `import type`: this factory is NOT a captured preset source (the
@@ -130,8 +131,26 @@ export const DEFAULT_BROWSER_IDLE_TIMEOUT_MS = 60_000;
 // the handful of members actually used, and it is also the shape a TEST fake
 // implements — which is what lets the pool lifecycle be driven without Chromium.
 
+export type PlaywrightFrameLike = {
+    // The document's address. Used ONLY for the live file-containment check: a `file:`
+    // subrequest must come from a frame that is itself inside the active grant.
+    url?(): string;
+    // `null` on the main frame. The live wrapper requires this for the pending explicit
+    // top-level file navigation, so a page cannot smuggle the pending URL into a subframe.
+    parentFrame?(): PlaywrightFrameLike | null;
+};
+
+export type PlaywrightRequestLike = {
+    url(): string;
+    // Both optional in the structural view because a hand-written capture fake implements
+    // only `url()`. The live file wrapper FAILS CLOSED when they are missing: an
+    // unidentifiable request never receives the pending file grant.
+    isNavigationRequest?(): boolean;
+    frame?(): PlaywrightFrameLike;
+};
+
 export type PlaywrightRouteLike = {
-    request(): { url(): string };
+    request(): PlaywrightRequestLike;
     abort(): Promise<void> | void;
     continue(): Promise<void> | void;
 };
@@ -370,6 +389,11 @@ type PathModule = {
     resolve: (...paths: string[]) => string;
     dirname: (path: string) => string;
     isAbsolute: (path: string) => boolean;
+    // R2/T8: the real-path containment check is PATH-AWARE (`path.relative`), not a string
+    // prefix, so `C:\pages2` can never look like `C:\pages`. `sep` tells the two separators
+    // apart when the verdict is read back.
+    relative: (from: string, to: string) => string;
+    sep: string;
 };
 
 let pathModule: PathModule | undefined;
@@ -386,7 +410,13 @@ export const loadPathModule = async (): Promise<PathModule> => {
     return pathModule;
 };
 
-type UrlModule = { pathToFileURL: (path: string) => { href: string } };
+type UrlModule = {
+    pathToFileURL: (path: string) => { href: string };
+    // R2/T8: the file gate reads a request URL back into a filesystem path so it can ask the
+    // filesystem where that path REALLY points. Percent-decoding is the URL parser's job; a
+    // malformed or host-carrying `file:` URL throws and the gate fails closed.
+    fileURLToPath: (url: string) => string;
+};
 
 let urlModule: UrlModule | undefined;
 
@@ -427,6 +457,103 @@ export const resolveFileSource = async (
         // this directory is a different document's business.
         directory: path.dirname(resolved)
     };
+};
+
+// ---------------------------------------------------------------------------
+// The `file` PREFLIGHT (R4) — the actionable sentence a raw Chromium error is not
+// ---------------------------------------------------------------------------
+//
+// `resolveFileSource` stays PURE on purpose: it is called before the injected screenshot
+// `capture` seam, so a host that supplies its own renderer may serve a virtual file that
+// does not exist on this filesystem at all. The check therefore belongs HERE, in the two
+// real Playwright doors (the one-shot engine and the live instance launcher), immediately
+// before a browser would navigate to the path. A small TOCTOU residual remains — the file
+// can vanish between this check and Chromium's open — and that is deliberate: the
+// alternative is parsing Chromium's own message, which is brittle across builds.
+//
+// The import is LAZY for the same reason every other Node builtin in this module is: this
+// file is statically reachable from `src/engine/browser.ts` and must not put
+// `node:fs/promises` into a client bundle. The structural type is the handful of members
+// used, so a test can inject a fake filesystem if it ever needs to.
+
+type FileSystemModule = {
+    stat: (path: string) => Promise<{ isFile: () => boolean }>;
+    access: (path: string, mode?: number) => Promise<void>;
+    // R2/T8: `realpath` is what turns an in-directory symlink into the place it actually
+    // reads from. It is on the SAME lazy module as the preflight so a browser bundle still
+    // never sees a static `node:fs` import.
+    realpath: (path: string) => Promise<string>;
+    constants: { R_OK: number };
+};
+
+let fileSystemModule: FileSystemModule | undefined;
+
+const loadFileSystemModule = async (label: string): Promise<FileSystemModule> => {
+    if (fileSystemModule !== undefined) return fileSystemModule;
+
+    try {
+        fileSystemModule = (await import('node:fs/promises')) as unknown as FileSystemModule;
+    } catch {
+        throw new HarnessError(`${label} "file" needs a Node runtime with \`node:fs/promises\`.`);
+    }
+
+    return fileSystemModule;
+};
+
+// The errno, when the runtime supplied one. Kept as a small helper because the classifier
+// below is exported and a test drives it with synthetic errors rather than real ones.
+const errorCodeOf = (error: unknown): string | undefined => {
+    const code = (error as { code?: unknown } | null | undefined)?.code;
+
+    return typeof code === 'string' ? code : undefined;
+};
+
+// ONE sentence per failure class, each naming the tool, the argument, and the absolute path
+// the caller can act on. The wording is shared by `screenshot` and `browser` so the two
+// doors cannot drift; `label` is the only difference.
+//
+// The "bounded actionable read/open failure" keeps an errno when the runtime gave one — an
+// `EMFILE`/`EIO`/`ELOOP` is the only clue an operator has — and never includes a raw
+// multi-line message that would spend the tool-result budget.
+export const fileSourceFailureMessage = (label: string, path: string, error: unknown): string => {
+    const code = errorCodeOf(error);
+
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return `${label} "file" does not exist: ${path}`;
+    }
+
+    if (code === 'EACCES' || code === 'EPERM') {
+        return `${label} "file" is not readable: ${path}`;
+    }
+
+    return `${label} "file" could not be read${code === undefined ? '' : ` (${code})`}: ${path}`;
+};
+
+// THE PREFLIGHT. `stat` answers existence and regular-file-ness; `access(R_OK)` answers
+// readability, which `stat` alone cannot (a readable metadata entry can still refuse the
+// open). A directory, socket, FIFO or device is refused as "not a regular file" rather than
+// handed to Chromium, whose `net::ERR_FILE_NOT_FOUND`/`ERR_ACCESS_DENIED` names neither the
+// path nor the fix.
+export const assertFileSourceReadable = async (label: string, path: string): Promise<void> => {
+    const fileSystem = await loadFileSystemModule(label);
+
+    let stats: { isFile: () => boolean };
+
+    try {
+        stats = await fileSystem.stat(path);
+    } catch (error) {
+        throw new HarnessError(fileSourceFailureMessage(label, path, error));
+    }
+
+    if (stats.isFile() !== true) {
+        throw new HarnessError(`${label} "file" is not a regular file: ${path}`);
+    }
+
+    try {
+        await fileSystem.access(path, fileSystem.constants.R_OK);
+    } catch (error) {
+        throw new HarnessError(fileSourceFailureMessage(label, path, error));
+    }
 };
 
 // The DNS resolver for the resolved-address gate — the same three-branch loader
@@ -628,55 +755,164 @@ export type ScreenshotRouteGateOptions = {
     // The resolver for the second gate. Omit it and the address-FORM check is all
     // there is (`resolvePublicHost`'s documented F16 state — say so, never imply more).
     resolve?: DnsLookup;
+    // WHO is asking, for the refusal wording only. Default `screenshot`, so every existing
+    // capture sentence stays byte-identical. The live instance passes `browser`: a model
+    // holding the `browser` tool must not be told the refusal is a `screenshot` decision.
+    label?: string;
 };
 
-const PRIVATE_HOST_REASON =
-    'the address is private or loopback, which screenshot refuses unless the host is in `allowedHosts`';
-const RESOLVED_PRIVATE_REASON =
-    'the name resolves to a private or loopback address, which screenshot refuses unless the host is in `allowedHosts`';
-const FILE_SCOPE_REASON = 'a file: request left the captured file\'s own directory';
-const SCHEME_REASON = 'the request scheme is not allowed for a screenshot';
+// The four reasons are FUNCTIONS of the label for the same reason the gate takes one: the
+// SAME rule sentences reach two model-facing doors. The default branch reproduces the
+// pre-existing `screenshot` text exactly — `route-gate.test.ts` pins those literals — while
+// `browser` gets a sentence naming the tool the caller actually used.
+const privateHostReason = (label: string): string =>
+    `the address is private or loopback, which ${label} refuses unless the host is in \`allowedHosts\``;
+const resolvedPrivateReason = (label: string): string =>
+    `the name resolves to a private or loopback address, which ${label} refuses unless the host is in \`allowedHosts\``;
+const fileScopeReason = (label: string): string =>
+    label === 'screenshot'
+        ? "a file: request left the captured file's own directory"
+        : `a file: request left the active file's own directory`;
+const schemeReason = (label: string): string =>
+    label === 'screenshot'
+        ? 'the request scheme is not allowed for a screenshot'
+        : `the request scheme is not allowed for ${label}`;
+
+// The live wrapper's own refusal: a `file:` request while a file grant is active, but from
+// a frame that is not itself an in-grant file document. Named here so the launcher and its
+// tests share one literal; module-private like the four reasons above (model-facing prose).
+const LIVE_FILE_FRAME_REASON = 'a file: request did not come from the active file document';
+
+// PATH-AWARE containment, not a string prefix: `path.relative` is the one comparison that
+// keeps `/srv/pages.secret` out of `/srv/pages` and a Windows `C:\pages2` out of `C:\pages`.
+// Exported because the gate's symlink rules deserve a direct offline pin; it answers whether
+// `target` is `directory` itself or lies below it.
+export const isPathInside = async (directory: string, target: string): Promise<boolean> => {
+    const path = await loadPathModule();
+    const relative = path.relative(directory, target);
+
+    // `''` is the directory itself. `..` and `../x` are outside. An ABSOLUTE answer is a
+    // different drive on Windows, which is outside by construction.
+    return (
+        relative === '' ||
+        (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+    );
+};
 
 // The gate for ONE capture.
 //
-// WHY A CLOSURE AND NOT A PURE FUNCTION: two per-capture caches are load-bearing.
+// WHY A CLOSURE AND NOT A PURE FUNCTION: three per-capture caches are load-bearing.
 //   - `verdicts` — one DNS answer per host per capture. Subresource fan-out is dozens
 //     of requests to the same handful of hosts, and re-resolving each one both costs a
 //     round-trip and lets a round-robin DNS name reach a different address mid-capture.
-//   - the file-prefix — computed once, because it needs a dynamic `node:url` import.
+//   - `fileBoundary` — the `file:` containment boundary, resolved once: the lexical URL
+//     prefix the navigation URL was built from AND the real directory on disk. Both need
+//     dynamic `node:url`/`node:fs` imports.
+//   - `fileVerdicts` — one REAL-PATH answer per requested file URL. A page can ask for
+//     the same stylesheet twice, and two `realpath` syscalls for one answer would be waste;
+//     a failed stat is cached too, because this capture's answer is "refuse" either way.
 // Everything else is the pure `isHostAllowed` / `isPrivateHost` pair, so the tests can
 // drive those directly and this function only sequences them.
 //
 // The gate is ASYNC, and Playwright awaits the handler, so a slow resolver holds the
 // request rather than racing it. Fail-open is `resolvePublicHost`'s contract: a
-// resolver that throws, hangs, or is absent is never a private verdict.
+// resolver that throws, hangs, or is absent is never a private verdict. File containment
+// is the opposite: every filesystem answer it cannot get is a REFUSAL (see `decideFile`).
 export const createScreenshotRouteGate = (
     options: ScreenshotRouteGateOptions
 ): ((url: string) => Promise<ScreenshotRouteDecision>) => {
     const { mode, fileDirectory, allowPrivateHosts, allowedHosts, resolve } = options;
+    const label = options.label ?? 'screenshot';
 
     const verdicts = new Map<string, Promise<ScreenshotRouteDecision>>();
 
-    // The `file:` containment boundary, as a URL prefix. Comparing FILE URLS rather
-    // than filesystem paths is what keeps a Windows `C:\dir` and a POSIX `/dir` on one
-    // rule: `pathToFileURL` is the same function that built the navigation URL, so the
-    // two sides are spelled alike. Percent-encoding disagreements (a subresource URL the
-    // page wrote by hand) then fail CLOSED — an abort, not an accidental disk read.
-    let filePrefix: Promise<string | undefined> | undefined;
+    // The two faces of the `file:` containment boundary:
+    //   - `prefix` is the URL spelling of the LOGICAL directory, which keeps a hand-written
+    //     subresource whose percent-encoding disagrees with `pathToFileURL` failing CLOSED
+    //     (an abort, never an accidental disk read) — the behaviour this gate has always
+    //     had, and the reason `file:///srv/pages%2Fstyle.css` is refused below.
+    //   - `real` is `realpath(directory)`: the canonical directory every requested path is
+    //     compared against after the filesystem has resolved its own symlinks.
+    type FileBoundary = { prefix: string; real: string };
 
-    const resolveFilePrefix = (): Promise<string | undefined> => {
-        if (filePrefix !== undefined) return filePrefix;
+    let fileBoundary: Promise<FileBoundary | undefined> | undefined;
 
-        filePrefix = (async () => {
+    const resolveFileBoundary = (): Promise<FileBoundary | undefined> => {
+        if (fileBoundary !== undefined) return fileBoundary;
+
+        fileBoundary = (async () => {
             if (fileDirectory === undefined) return undefined;
 
-            const { pathToFileURL } = await loadUrlModule();
-            const href = pathToFileURL(fileDirectory).href;
+            const [url, path, fileSystem] = await Promise.all([
+                loadUrlModule(),
+                loadPathModule(),
+                loadFileSystemModule(label)
+            ]);
+            const href = url.pathToFileURL(fileDirectory).href;
 
-            return href.endsWith('/') ? href : `${href}/`;
+            return {
+                prefix: href.endsWith('/') ? href : `${href}/`,
+                // The grant is resolved ONCE: a directory that is itself reached through a
+                // symlink compares by where it really is, not by the spelling the caller used.
+                real: path.resolve(await fileSystem.realpath(fileDirectory))
+            };
         })().catch(() => undefined);
 
-        return filePrefix;
+        return fileBoundary;
+    };
+
+    // A refused subresource must not leak a host error message, and a filesystem failure is
+    // not a reason to read the file anyway: every branch that cannot PROVE containment
+    // answers with the same model-facing sentence the prefix check uses.
+    const fileScopeAbort = (): ScreenshotRouteDecision => ({ action: 'abort', reason: fileScopeReason(label) });
+
+    // Per-file-URL verdicts (see the cache note above).
+    const fileVerdicts = new Map<string, Promise<ScreenshotRouteDecision>>();
+
+    // THE `file:` CONTAINMENT RULE (R2/T8). Two checks, in this order:
+    //   1. the lexical URL prefix — the historical rule, which keeps encoded spellings that
+    //      disagree with `pathToFileURL` refused instead of silently decoding into a path;
+    //   2. the REAL PATH — `fileURLToPath(request)` then `realpath`, compared against
+    //      `realpath(granted directory)` with path-aware containment. This is what closes
+    //      the symlink escape: `link.css -> ../outside/secret.css` has a perfectly innocent
+    //      URL inside the grant, and only the filesystem can say where it really points.
+    //      An in-grant symlink whose target stays inside remains legal (an internal link is
+    //      still a file the granted page may read); one that escapes is refused.
+    const decideFile = (url: string): Promise<ScreenshotRouteDecision> => {
+        const cached = fileVerdicts.get(url);
+        if (cached !== undefined) return cached;
+
+        const verdict = (async (): Promise<ScreenshotRouteDecision> => {
+            const boundary = await resolveFileBoundary();
+
+            if (boundary === undefined) return fileScopeAbort();
+
+            if (!url.startsWith(boundary.prefix)) return fileScopeAbort();
+
+            try {
+                const [urlModule, path, fileSystem] = await Promise.all([
+                    loadUrlModule(),
+                    loadPathModule(),
+                    loadFileSystemModule(label)
+                ]);
+                // `fileURLToPath` is the URL parser's own decoding; a host-carrying or
+                // malformed `file:` URL throws and reaches the refusal below. `realpath`
+                // then resolves every symlink on the way to the entry.
+                const target = path.resolve(urlModule.fileURLToPath(url));
+                const targetReal = path.resolve(await fileSystem.realpath(target));
+
+                return (await isPathInside(boundary.real, targetReal)) ? { action: 'continue' } : fileScopeAbort();
+            } catch {
+                // A missing target, an unreadable directory, a `file:` URL the runtime cannot
+                // spell as a path: containment is unproven, so the request is refused with
+                // the actionable file-scope sentence rather than a host error.
+                return fileScopeAbort();
+            }
+        })();
+
+        fileVerdicts.set(url, verdict);
+
+        return verdict;
     };
 
     const decideHttp = async (hostname: string): Promise<ScreenshotRouteDecision> => {
@@ -685,21 +921,21 @@ export const createScreenshotRouteGate = (
         if (isHostAllowed(hostname, allowedHosts)) return { action: 'continue' };
         if (allowPrivateHosts === true) return { action: 'continue' };
 
-        if (isPrivateHost(hostname)) return { action: 'abort', reason: PRIVATE_HOST_REASON };
+        if (isPrivateHost(hostname)) return { action: 'abort', reason: privateHostReason(label) };
 
         const resolver = resolve;
         if (resolver === undefined) return { action: 'continue' };
 
         const verdict = await resolvePublicHost(hostname, resolver);
 
-        return verdict.blocked ? { action: 'abort', reason: RESOLVED_PRIVATE_REASON } : { action: 'continue' };
+        return verdict.blocked ? { action: 'abort', reason: resolvedPrivateReason(label) } : { action: 'continue' };
     };
 
     return (url: string): Promise<ScreenshotRouteDecision> => {
         const schemeIndex = url.indexOf(':');
 
         if (schemeIndex <= 0) {
-            return Promise.resolve({ action: 'abort', reason: SCHEME_REASON });
+            return Promise.resolve({ action: 'abort', reason: schemeReason(label) });
         }
 
         const scheme = url.slice(0, schemeIndex).toLowerCase();
@@ -714,24 +950,18 @@ export const createScreenshotRouteGate = (
         }
 
         if (scheme === 'file') {
-            if (mode !== 'file') return Promise.resolve({ action: 'abort', reason: SCHEME_REASON });
+            if (mode !== 'file') return Promise.resolve({ action: 'abort', reason: schemeReason(label) });
 
-            return resolveFilePrefix().then((prefix) => {
-                // No boundary means no containment claim, so the narrower answer is to
-                // refuse rather than to trust the page's own file paths.
-                if (prefix === undefined) return { action: 'abort', reason: FILE_SCOPE_REASON };
-
-                return url.startsWith(prefix)
-                    ? { action: 'continue' }
-                    : { action: 'abort', reason: FILE_SCOPE_REASON };
-            });
+            // No boundary means no containment claim, so the narrower answer is to
+            // refuse rather than to trust the page's own file paths.
+            return decideFile(url);
         }
 
         if (scheme !== 'http' && scheme !== 'https') {
             // ws/wss, ftp, chrome-extension, and everything else: a one-shot render
             // has no use for them, and every extra scheme is a channel the operator
             // did not consider (§6: "abort every other scheme").
-            return Promise.resolve({ action: 'abort', reason: SCHEME_REASON });
+            return Promise.resolve({ action: 'abort', reason: schemeReason(label) });
         }
 
         let hostname: string;
@@ -739,7 +969,7 @@ export const createScreenshotRouteGate = (
         try {
             hostname = new URL(url).hostname;
         } catch {
-            return Promise.resolve({ action: 'abort', reason: SCHEME_REASON });
+            return Promise.resolve({ action: 'abort', reason: schemeReason(label) });
         }
 
         const cached = verdicts.get(hostname);
@@ -1213,6 +1443,17 @@ export type PageCaptureBindings = {
     // false. A band rung ignores it (its `clip` decides).
     fullPage: boolean;
     aborted: () => boolean;
+    // THE CALLER'S VERDICT ALONE (R5, 2026-11-30 diagnostics pass), deliberately distinct from
+    // `aborted`: the one-shot engine merges the caller's signal and the per-call watchdog into
+    // one controller, so `aborted()` is true for BOTH, and the selector wait needs to tell them
+    // apart — a cancelled call must keep its cancelled sentence, while a watchdog that closed
+    // the context under the wait is exactly the selector's deadline. The live bindings have no
+    // watchdog, so there the two predicates coincide.
+    //
+    // Optional so a hand-written binding keeps compiling; when omitted, `settlePage` treats
+    // ANY abort as the caller's (the conservative reading: never mislabel a cancellation as a
+    // selector timeout). Both real construction sites pass it explicitly.
+    callerAborted?: () => boolean;
     signal?: AbortSignal;
     fail: (detail?: string) => HarnessError;
 };
@@ -1221,6 +1462,21 @@ export type PageCapturer = {
     measure(): Promise<{ width: number; height: number }>;
     capture(spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage>;
 };
+
+// Playwright's own deadline is the ONE error it labels: `name === 'TimeoutError'`. The NAME is
+// the stable field, so a selector timeout is recognised without parsing the `Call log` / locator
+// dump the message carries (R5 forbids that brittle route). Covers a real Playwright error and a
+// host wrapper that preserved the name.
+const isPlaywrightTimeout = (error: unknown): boolean =>
+    error instanceof Error && error.name === 'TimeoutError';
+
+// The agreed R5 sentence: ONE line naming the argument, the selector the caller wrote, and the
+// deadline that expired. `JSON.stringify` quotes and escapes the selector safely, so a selector
+// containing quotes cannot make the sentence lie about where it ends.
+const selectorWaitTimeout = (selector: string, timeoutMs: number): HarnessError =>
+    new HarnessError(
+        `screenshot "waitForSelector" never matched ${JSON.stringify(selector)} within ${timeoutMs} ms.`
+    );
 
 // The §5 step-6 waits, on any page: an optional selector to appear, the settlement
 // script, and the abortable settle delay. `delayMs` of 0 (or absent) skips the timer
@@ -1242,10 +1498,45 @@ export const settlePage = async (
         // caller is waiting to appear in the DOM is still a render point, and
         // refusing an opacity-0 skeleton would be a surprising failure for an
         // argument whose only job is "wait until the app has painted".
-        await page.waitForSelector(waits.waitForSelector, {
-            state: 'attached',
-            timeout: timeoutMs
-        });
+        //
+        // ONLY this wait is wrapped (R5): the verdicts below are the selector's own, and
+        // each has a different remedy. Everything before/after keeps the generic mapping.
+        try {
+            await page.waitForSelector(waits.waitForSelector, {
+                state: 'attached',
+                timeout: timeoutMs
+            });
+        } catch (error) {
+            // (1) THE CALLER FIRST. The one-shot engine links the caller's signal and its
+            //     watchdog into ONE controller, so this check must use the distinct
+            //     `callerAborted` predicate: a cancelled call keeps `fail()`'s cancelled
+            //     sentence and is never told its selector "never matched".
+            const callerAborted = bindings.callerAborted ?? bindings.aborted;
+
+            if (callerAborted()) throw fail();
+
+            // (2) Playwright's own deadline. Its name is enough; no message parsing.
+            if (isPlaywrightTimeout(error)) {
+                throw selectorWaitTimeout(waits.waitForSelector, timeoutMs);
+            }
+
+            // (3) THE CALL WATCHDOG. It starts BEFORE navigation, so on a slow load it often
+            //     wins the race: it aborts the controller, `abortHandler` closes the context,
+            //     and Playwright rejects the pending wait with a closed-target error rather
+            //     than `TimeoutError`. Since the caller is not the aborter here (checked above),
+            //     the deadline that expired IS this wait's, and the selector sentence is the
+            //     honest one. A caller abort earlier in the call is unaffected: it reaches
+            //     `fail()` at (1) if it lands during this wait, or the navigation/delay
+            //     handlers if it landed before.
+            if (bindings.aborted()) {
+                throw selectorWaitTimeout(waits.waitForSelector, timeoutMs);
+            }
+
+            // (4) A page crash, an invalid selector, a renderer gone: whatever the caller
+            //     could not fix with `waitForSelector` wording keeps the existing generic
+            //     handling — rethrow, and the caller's own `catch` maps it.
+            throw error;
+        }
     }
 
     await page.evaluate(SETTLEMENT_SCRIPT);
@@ -1563,6 +1854,13 @@ export const createPlaywrightEngine = (
 
     return {
         open: async (request, signal) => {
+            // R4: a missing/unreadable/non-regular `file` must fail with the path and the fix
+            // BEFORE a pooled browser is acquired. `resolveFileSource` stays pure (the injected
+            // `capture` seam may serve virtual files), so this is the real Playwright door.
+            if (request.source.mode === 'file') {
+                await assertFileSourceReadable('screenshot', request.source.path);
+            }
+
             const lease = await pool.acquire(key, launch, {
                 maxConcurrency: configuration.maxConcurrency,
                 idleTimeoutMs: configuration.idleTimeoutMs
@@ -1733,12 +2031,18 @@ export const createPlaywrightEngine = (
                 // `signal: controller.signal` is the signal the settle delay races: the
                 // controller already carries the caller's abort (linked above) and the
                 // watchdog, so one listener covers both.
+                //
+                // `callerAborted` keeps the CALLER's verdict separate (R5): `settlePage`
+                // reports a selector deadline and a cancellation with different sentences, and
+                // the merged controller cannot tell them apart. `fail()` still asks the
+                // caller's signal first, so the cancelled sentence stays exactly what it was.
                 const captureBindings: PageCaptureBindings = {
                     page,
                     viewport: request.viewport,
                     timeoutMs: request.timeoutMs,
                     fullPage: request.fullPage,
                     aborted: () => controller.signal.aborted || signal?.aborted === true,
+                    callerAborted: () => signal?.aborted === true,
                     signal: controller.signal,
                     fail
                 };
@@ -1980,7 +2284,60 @@ export const createPlaywrightInstanceLauncher = (
         const launchTimeoutMs = timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
 
         let context: PlaywrightContextLike | undefined;
-        let page: PlaywrightPageLike | undefined;
+        // THE CURRENT PAGE (R2/F1). A live HTML render is installed on a FRESH page in this
+        // same context — Chromium will not fetch an allowed loopback subresource for a
+        // `setContent` document that was preceded by an explicit `about:blank` navigation,
+        // so the document has to start life on a page nothing has navigated. That makes the
+        // page a MOVING TARGET: every verb, binding and getter below reads this variable
+        // instead of a snapshot, and every page-level handler is attached to each page as it
+        // is created. `undefined` before setup and never after a successful start.
+        let activePage: PlaywrightPageLike | undefined;
+
+        // The page a source operation is currently preparing. The context-level popup
+        // handler must NOT treat it as a stray `window.open`; the counter is wider than
+        // `newPage()` because Chromium can deliver the `page` event before the promise
+        // resolves, and the render's own `setContent` is part of the same adoption window.
+        let adoptionWindow = 0;
+        const adoptionCandidates = new Set<PlaywrightPageLike>();
+        // The page the render is between `newPage()` and adoption on. The popup handler
+        // protects it by IDENTITY as well as by the window, so a `page` event that Playwright
+        // delivers at the window's edge cannot close the document being prepared.
+        let preparingPage: PlaywrightPageLike | undefined;
+
+        // True once `close()` has begun. A source operation abandoned by its caller still
+        // finishes on the queue; this flag is what stops it from ADOPTING a page after the
+        // instance was killed (the page and its context are closed by then).
+        let disposed = false;
+
+        // A modal with no model in the loop to answer it. `dismiss`, not `accept`: the safe
+        // answer to a `confirm` an agent did not intend to trigger. Registered per page,
+        // because a replacement page needs its own listener.
+        const dismissDialog = (dialog: { dismiss?: () => Promise<void> | void }): void => {
+            void Promise.resolve(dialog.dismiss?.()).catch(() => undefined);
+        };
+
+        // One page-close helper so the replacement and the failure paths share the exact
+        // options. Best-effort: a page that is already gone must not turn a teardown into
+        // a new error.
+        const closePageQuietly = async (page: PlaywrightPageLike | undefined): Promise<void> => {
+            if (page === undefined) return;
+
+            await Promise.resolve(page.close({ runBeforeUnload: false })).catch(() => undefined);
+        };
+
+        // THE LIVE SCOPE (R1/R2/R3 of the 2026-11-30 fix pass). The instance's route policy
+        // is PER EXPLICIT SOURCE, not per lifetime: a URL/blank/HTML page uses the safe
+        // non-file scope, and only an explicit `file` source grants its own directory. A
+        // later URL/HTML navigation replaces the grant (or clears it), so a file page can
+        // never hand a `file:` reach to the page that follows it.
+        type LiveSourceScope = { mode: 'url' } | { mode: 'file'; directory: string };
+
+        let activeScope: LiveSourceScope = { mode: 'url' };
+
+        // Set only for the duration of our own explicit file `goto`; the underlying
+        // Playwright promise owns the window (cleared in `finally`), which is why an
+        // abandoned caller cannot leave a grant behind.
+        let pendingFileNavigation: string | undefined;
 
         // The first refusal the ROUTE GATE recorded during the OPERATION in flight. The
         // top-level check (`gatePageUrl`) catches the page itself; this catches what the
@@ -2003,11 +2360,17 @@ export const createPlaywrightInstanceLauncher = (
 
         // page → context → browser, each best-effort. Used by BOTH the failure paths
         // below (a start that died halfway must not leak a Chromium) and the handle's
-        // `close()`, so the teardown order is stated once.
+        // `close()`, so the teardown order is stated once. The page closed is the CURRENT
+        // one; `context.close()` reaps every other page (including a replacement that was
+        // still being prepared), which is what makes a single call enough.
         const closeQuietly = async (): Promise<void> => {
-            if (page !== undefined) {
-                await Promise.resolve(page.close({ runBeforeUnload: false })).catch(() => undefined);
-            }
+            disposed = true;
+
+            const page = activePage;
+
+            activePage = undefined;
+
+            await closePageQuietly(page);
 
             if (context !== undefined) {
                 await Promise.resolve(context.close()).catch(() => undefined);
@@ -2029,44 +2392,166 @@ export const createPlaywrightInstanceLauncher = (
                 acceptDownloads: false
             });
 
-            page = await context.newPage();
+            activePage = await context.newPage();
 
             // Popups open in the SAME context, so an unhandled one is a page nobody
             // closes and a dialog nobody answers — an interactive instance would hang on
             // a `window.open` the agent never asked for. Registered after `newPage()` for
             // the reason the capture path states: `context.on('page')` also fires for the
             // page just made, and a handler installed before it would close that page.
+            //
+            // THE ADOPTION WINDOW (R2/F1): a fresh page being prepared for an HTML source
+            // is a page this handler must NOT close. Every page event that arrives while
+            // `adoptionWindow` is open is kept as a candidate; the render decides which one
+            // is its own and closes the rest. `activePage` is read LIVE so the page that
+            // replaced an older document is never mistaken for a popup.
             context.on('page', (popup: PlaywrightPageLike) => {
-                if (popup === page) return;
+                if (popup === activePage || popup === preparingPage) return;
+
+                if (adoptionWindow > 0) {
+                    adoptionCandidates.add(popup);
+
+                    return;
+                }
 
                 void Promise.resolve(popup.close()).catch(() => undefined);
             });
 
             // A modal with no model in the loop to answer it. `dismiss`, not `accept`:
             // the safe answer to a `confirm` an agent did not intend to trigger.
-            page.on('dialog', (dialog: { dismiss?: () => Promise<void> | void }) => {
-                void Promise.resolve(dialog.dismiss?.()).catch(() => undefined);
-            });
+            activePage.on('dialog', dismissDialog);
 
-            // R6 — the SAME gate a capture installs: the same factory, the same
-            // `allowedHosts` / `allowPrivateHosts` posture, and the resolver factory the
-            // tool also uses for its top-level check. `mode: 'url'` is the instance's
-            // posture: `file:` subresources are refused (an instance page has no document
-            // directory of its own to confine them to), and `about:`/`data:`/`blob:` stay
-            // allowed because they carry no reach at all.
-            const gate = createScreenshotRouteGate({
+            // THE LIVE SCOPE is declared at launcher scope above so every source-changing
+            // operation and the route handler observe the SAME variable. A file grant is
+            // never allowed to outlive the explicit source that created it.
+
+            const addressResolver = await resolver();
+
+            // The postures share every primitive; only the label and the file boundary
+            // differ. `mode: 'url'` refuses every `file:` request, which is the safe scope
+            // URL, blank, and HTML pages live in.
+            const safeGate = createScreenshotRouteGate({
                 mode: 'url',
+                label: 'browser',
                 allowPrivateHosts: configuration.allowPrivateHosts,
                 allowedHosts: configuration.allowedHosts,
-                resolve: await resolver()
+                resolve: addressResolver
             });
+
+            // One gate per granted directory. The closure caches the DNS verdicts and the
+            // `file:` prefix, so a page's subresource fan-out does not re-resolve or
+            // re-import `node:url` for every request.
+            const fileGates = new Map<string, ReturnType<typeof createScreenshotRouteGate>>();
+
+            const fileGateFor = (directory: string): ReturnType<typeof createScreenshotRouteGate> => {
+                let gate = fileGates.get(directory);
+
+                if (gate === undefined) {
+                    gate = createScreenshotRouteGate({
+                        mode: 'file',
+                        fileDirectory: directory,
+                        label: 'browser',
+                        allowPrivateHosts: configuration.allowPrivateHosts,
+                        allowedHosts: configuration.allowedHosts,
+                        resolve: addressResolver
+                    });
+                    fileGates.set(directory, gate);
+                }
+
+                return gate;
+            };
+
+            const frameUrlOf = (request: PlaywrightRequestLike): string | undefined => {
+                try {
+                    return request.frame?.()?.url?.();
+                } catch {
+                    return undefined;
+                }
+            };
+
+            const isFileUrl = (value: string): boolean => value.slice(0, 5).toLowerCase() === 'file:';
+
+            // `parentFrame() === null` is the main frame. Both members are optional in the
+            // structural view, and a request that cannot prove it is the main frame FAILS
+            // CLOSED for the pending grant.
+            const isMainFrame = (request: PlaywrightRequestLike): boolean => {
+                try {
+                    return request.frame?.()?.parentFrame?.() === null;
+                } catch {
+                    return false;
+                }
+            };
+
+            const isMainFrameNavigation = (request: PlaywrightRequestLike): boolean => {
+                try {
+                    return request.isNavigationRequest?.() === true && isMainFrame(request);
+                } catch {
+                    return false;
+                }
+            };
+
+            // The one decision point for a live request. Non-file schemes ALWAYS take the
+            // safe gate, so the HTTP allowlist/private-address rules are the same whether
+            // the page is HTTP, blank, HTML, or a granted file document.
+            const decide = async (request: PlaywrightRequestLike): Promise<ScreenshotRouteDecision> => {
+                const target = request.url();
+                const scheme = target.slice(0, Math.max(0, target.indexOf(':'))).toLowerCase();
+
+                if (scheme !== 'file') return await safeGate(target);
+
+                // No active file grant: the safe gate owns the refusal, in `browser` words.
+                if (activeScope.mode !== 'file') return await safeGate(target);
+
+                const fileGate = fileGateFor(activeScope.directory);
+                const decision = await fileGate(target);
+
+                // Outside the grant is the containment refusal, never the frame wording: the
+                // two reasons teach different fixes ("ask for a file in the directory" vs
+                // "this frame may not read it").
+                if (decision.action === 'abort') return decision;
+
+                if (pendingFileNavigation !== undefined) {
+                    // THE EXPLICIT TOP-LEVEL FILE NAVIGATION: our own `navigateSource` is
+                    // running, the request is the main frame's navigation, and it is exactly
+                    // the URL we resolved. This is the only request that skips the frame
+                    // check, because the frame is still showing the PREVIOUS document.
+                    if (target === pendingFileNavigation && isMainFrameNavigation(request)) {
+                        return { action: 'continue' };
+                    }
+
+                    // The pending document's own INITIAL subresources: main frame only, and
+                    // only when the current document is blank or already inside the grant.
+                    // A previous HTTP page or a file page from another directory cannot use
+                    // the window.
+                    const currentUrl = frameUrlOf(request);
+
+                    if (isMainFrame(request) && currentUrl !== undefined) {
+                        const insideGrant =
+                            currentUrl === 'about:blank' ||
+                            (isFileUrl(currentUrl) && (await fileGate(currentUrl)).action === 'continue');
+
+                        if (insideGrant) return { action: 'continue' };
+                    }
+
+                    return { action: 'abort', reason: LIVE_FILE_FRAME_REASON };
+                }
+
+                // THE ACTIVE FILE DOCUMENT. A later `file:` request is allowed only when
+                // the frame that made it is ITSELF a file document inside the same grant.
+                // `about:blank`, an HTTP page, and a leaked frame all fail closed.
+                const frameUrl = frameUrlOf(request);
+
+                if (frameUrl === undefined || !isFileUrl(frameUrl)) {
+                    return { action: 'abort', reason: LIVE_FILE_FRAME_REASON };
+                }
+
+                return await fileGate(frameUrl);
+            };
 
             // BEFORE any navigation, and on the CONTEXT, so it covers every frame and any
             // popup this instance opens.
             await context.route('**/*', (route) => {
-                const target = route.request().url();
-
-                return gate(target).then((decision) => {
+                return decide(route.request()).then((decision) => {
                     if (decision.action === 'abort') {
                         if (blockedReason === undefined) blockedReason = decision.reason;
 
@@ -2084,28 +2569,75 @@ export const createPlaywrightInstanceLauncher = (
             throw error;
         }
 
-        const activePage = page;
-        const activeContext = context;
+        // THE CURRENT PAGE ACCESSOR. Every verb and getter asks for the page at the moment
+        // it runs, so an HTML source that replaced the document is what the NEXT call sees.
+        // `undefined` is only reachable before setup (a start that failed and was torn down),
+        // and the sentence says so rather than surfacing a Playwright corpus error.
+        const livePage = (): PlaywrightPageLike => {
+            if (activePage === undefined) {
+                throw new HarnessError('browser has no live page: this instance is no longer open.');
+            }
 
-        // One navigation, wrapped twice over: raced against the caller's abort (an abort
-        // leaves the instance OPEN), and translated into the gate's RULE when the gate is
-        // what stopped it. `beginOp` opens the refusal window for this call only, so a
-        // subresource the gate refused during an earlier navigation cannot be blamed for a
-        // later click.
+            return activePage;
+        };
+
+        // A queued body that was ALREADY waiting when the instance was killed must not run:
+        // the registry evicts the entry, but a direct handle caller (and the adopted HTML
+        // render's continuation) still reaches this queue.
+        const ensureLive = (): void => {
+            if (disposed) throw new Error(INSTANCE_CANCELLED_MESSAGE);
+        };
+
+        // THE SOURCE QUEUE. Every source-changing operation — URL navigate, HTML render,
+        // file navigate — runs its UNDERLYING Playwright promise on this queue. The caller's
+        // abort is applied OUTSIDE (`raceAbort`), so an aborted caller returns immediately
+        // while the browser work it abandoned still finishes; the next source op waits for
+        // that work instead of racing a page that is mid-navigation. A queue built only on
+        // `raceAbort` would let an abandoned goto commit AFTER a later URL/HTML navigation
+        // cleared the grant, which is exactly the wrong-grant exposure this prevents.
+        //
+        // A rejection never poisons the queue: the next op chains off the settled promise
+        // either way, and every queued body checks its own caller signal before touching the
+        // page (an op that was still waiting when the caller left must not run later). The
+        // HTML replacement lives ENTIRELY inside its queued body, so a swap can never
+        // interleave with another source operation: exactly one page is current when the
+        // queue advances.
+        let sourceQueue: Promise<unknown> = Promise.resolve();
+
+        const enqueueSource = <T>(work: () => Promise<T>): Promise<T> => {
+            const run = sourceQueue.then(work, work);
+
+            sourceQueue = run.then(
+                () => undefined,
+                () => undefined
+            );
+
+            return run;
+        };
+
+        const resetSafeScope = (): void => {
+            activeScope = { mode: 'url' };
+            pendingFileNavigation = undefined;
+        };
+
+        // ONE URL navigation: clears any previous file grant BEFORE the request, translates a
+        // gate-aborted navigation into the rule, and leaves the page where it was on failure.
         const navigateTo = async (
             target: string,
             waitUntil: 'load' | 'domcontentloaded' | 'networkidle',
-            opTimeoutMs: number,
-            opSignal: AbortSignal | undefined
+            opTimeoutMs: number
         ): Promise<void> => {
+            ensureLive();
             beginOp();
+            resetSafeScope();
 
             try {
-                await raceAbort(
-                    Promise.resolve(activePage.goto(target, { waitUntil, timeout: opTimeoutMs })),
-                    opSignal
-                );
+                await Promise.resolve(livePage().goto(target, { waitUntil, timeout: opTimeoutMs }));
             } catch (error) {
+                // A failed navigation is not the granted document: the next request set must
+                // not inherit a file grant from an attempt that never committed.
+                resetSafeScope();
+
                 if (blockedReason !== undefined) {
                     throw new HarnessError(`browser refused the page: ${blockedReason}.`);
                 }
@@ -2114,12 +2646,147 @@ export const createPlaywrightInstanceLauncher = (
             }
         };
 
+        // THE INJECTED DOCUMENT (R2/F1). Installed on a FRESH page in the SAME context:
+        //
+        //   - FRESH is what makes `baseUrl` relative assets real. Measured on the installed
+        //     build (Playwright 1.65.1 / chromium_headless_shell-1255; probe
+        //     `Temp/t7-review/probe-r2-mechanism.ts`): a `setContent` document created after
+        //     an explicit `goto('about:blank')` is an opaque-origin insecure document whose
+        //     loopback subresources Chromium refuses as Private Network Access — zero
+        //     requests reach the server. A page that has never navigated loads them normally.
+        //   - The reported url stays `about:blank`, the honest answer for a document parsed
+        //     from memory, and the fresh page makes that TRUE rather than inherited: the
+        //     previous HTTP/file origin, its cookies and its `<base>` cannot survive.
+        //   - If setup or `setContent` fails, the fresh page is closed and the instance stays
+        //     on its previous document. On success the fresh page becomes current and the
+        //     previous one is closed, so exactly one page remains.
+        const renderHtmlSource = async (
+            source: Extract<ScreenshotLocalSource, { mode: 'html' }>,
+            opTimeoutMs: number
+        ): Promise<void> => {
+            ensureLive();
+            beginOp();
+            resetSafeScope();
+
+            if (context === undefined) {
+                throw new HarnessError('browser has no live context: this instance is no longer open.');
+            }
+
+            const previous = activePage;
+            const html = source.baseUrl === undefined ? source.html : injectBaseHref(source.html, source.baseUrl);
+
+            // Open the adoption window BEFORE `newPage()`: Chromium can deliver the `page`
+            // event before the promise resolves, and the popup handler must not close the
+            // page that is about to become the document.
+            adoptionCandidates.clear();
+            adoptionWindow += 1;
+
+            let fresh: PlaywrightPageLike | undefined;
+            let failure: unknown;
+
+            try {
+                fresh = await context.newPage();
+                preparingPage = fresh;
+                fresh.on('dialog', dismissDialog);
+                await Promise.resolve(fresh.setContent(html, { waitUntil: 'load', timeout: opTimeoutMs }));
+            } catch (error) {
+                failure = error;
+            } finally {
+                adoptionWindow -= 1;
+            }
+
+            // Every page the window let through that is NOT the one `newPage()` returned was
+            // a real popup (or a page a script opened): close it now. `fresh` itself is
+            // adopted below, or closed with the failure.
+            for (const candidate of adoptionCandidates) {
+                if (candidate !== fresh) await closePageQuietly(candidate);
+            }
+
+            adoptionCandidates.clear();
+
+            if (failure !== undefined) {
+                preparingPage = undefined;
+                await closePageQuietly(fresh);
+
+                throw failure;
+            }
+
+            // A kill can land while `setContent` is resolving. Adopting the page then would
+            // resurrect a document on a context/browser that is already closed, so the fresh
+            // page is closed and the operation reports the cancel sentence the queue uses.
+            if (disposed) {
+                preparingPage = undefined;
+                await closePageQuietly(fresh);
+
+                throw new Error(INSTANCE_CANCELLED_MESSAGE);
+            }
+
+            if (fresh === undefined) {
+                preparingPage = undefined;
+
+                throw new HarnessError('browser could not open a page for the injected HTML source.');
+            }
+
+            activePage = fresh;
+            preparingPage = undefined;
+
+            // Old page AFTER the swap: while `activePage` still pointed at it the popup
+            // handler treated it as live, and a page event emitted by its teardown cannot
+            // close the page we just adopted.
+            if (previous !== undefined && previous !== fresh) await closePageQuietly(previous);
+        };
+
+        // THE LOCAL DOCUMENT (R1/R4). The grant is per explicit file source and REPLACES any
+        // previous one; the preflight runs before the pending scope or the goto, so a missing
+        // path leaves the instance on its previous page. `pendingFileNavigation` is created
+        // and cleared around the UNDERLYING goto promise in `finally`.
+        const navigateFileSource = async (
+            source: Extract<ScreenshotLocalSource, { mode: 'file' }>,
+            opTimeoutMs: number
+        ): Promise<void> => {
+            await assertFileSourceReadable('browser', source.path);
+
+            ensureLive();
+            beginOp();
+            activeScope = { mode: 'file', directory: source.directory };
+            pendingFileNavigation = source.url;
+
+            try {
+                await Promise.resolve(livePage().goto(source.url, { waitUntil: 'load', timeout: opTimeoutMs }));
+            } catch (error) {
+                // A file grant that never committed must not outlive the attempt.
+                resetSafeScope();
+
+                // The gate can refuse the SOURCE ITSELF: an explicitly selected path that is a
+                // symlink whose real target is outside its logical directory is refused rather
+                // than silently granting the real parent (the documented T8 semantics). When
+                // that happened, report the rule instead of Chromium's `net::ERR_FAILED`.
+                if (blockedReason !== undefined) {
+                    throw new HarnessError(`browser refused the page: ${blockedReason}.`);
+                }
+
+                throw error;
+            } finally {
+                // Success, failure, or an abandoned caller: the pending window never outlives
+                // the underlying navigation promise that owns it.
+                pendingFileNavigation = undefined;
+            }
+        };
+
+        const runLocalSource = async (source: ScreenshotLocalSource, opTimeoutMs: number): Promise<void> => {
+            if (source.mode === 'html') {
+                await renderHtmlSource(source, opTimeoutMs);
+            } else {
+                await navigateFileSource(source, opTimeoutMs);
+            }
+        };
+
         // THE FIRST NAVIGATION happens with the gate already installed above. No `url`
         // means the page stays where Playwright put it: `about:blank`, which is the
         // honest answer to "start a browser and let me navigate later".
         if (url !== undefined) {
             try {
-                await navigateTo(url, 'load', launchTimeoutMs, signal);
+                await raceAbort(navigateTo(url, 'load', launchTimeoutMs), signal);
             } catch (error) {
                 await closeQuietly();
 
@@ -2135,13 +2802,16 @@ export const createPlaywrightInstanceLauncher = (
             signal?: AbortSignal;
             fullPage?: boolean;
         }): PageCaptureBindings => ({
-            page: activePage,
+            page: livePage(),
             viewport: { width, height, deviceScaleFactor },
             timeoutMs: step.timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS,
             fullPage: step.fullPage === true,
             // A live instance has NO per-call watchdog: Playwright's own `timeout` option
-            // on each op is the ceiling, so the only other verdict is the caller's.
+            // on each op is the ceiling, so the only other verdict is the caller's. That is
+            // why `callerAborted` and `aborted` are the same predicate here — and they are
+            // still passed separately so `settlePage` reads the SAME contract on both paths.
             aborted: () => step.signal?.aborted === true,
+            callerAborted: () => step.signal?.aborted === true,
             ...(step.signal === undefined ? {} : { signal: step.signal }),
             // A PLAIN Error carrying the technical detail: `./instances.ts` turns it into
             // the tool sentence that names the instance, and a `HarnessError` (a fit
@@ -2154,13 +2824,15 @@ export const createPlaywrightInstanceLauncher = (
         // fails with a sentence naming the missing API rather than a `TypeError` the
         // reader cannot act on.
         const locatorFor = (selector: string): PlaywrightLocatorLike => {
-            if (activePage.locator === undefined) {
+            const page = livePage();
+
+            if (page.locator === undefined) {
                 throw new HarnessError(
                     'browser interaction needs a browser build with `page.locator`.'
                 );
             }
 
-            return activePage.locator(selector);
+            return page.locator(selector);
         };
 
         // Typed against the public contract, so a handle that drifts from
@@ -2168,10 +2840,44 @@ export const createPlaywrightInstanceLauncher = (
         // surprise in `./instances.ts`.
         const handle: BrowserInstanceHandle = {
             navigate: async ({ url: target, waitUntil, timeoutMs: opTimeoutMs, signal: opSignal }) => {
-                await navigateTo(
-                    target,
-                    waitUntil ?? 'load',
-                    opTimeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS,
+                const timeout = opTimeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
+
+                // The underlying goto is queued, the caller's abort races ABOVE it. An
+                // already-aborted caller still attaches a handler to the queued promise
+                // (`raceAbort`), and the queued body notices its own signal before touching
+                // the page, so an abandoned op cannot commit later.
+                await raceAbort(
+                    enqueueSource(async () => {
+                        ensureLive();
+
+                        if (opSignal?.aborted === true) throw new Error(INSTANCE_CANCELLED_MESSAGE);
+
+                        await navigateTo(target, waitUntil ?? 'load', timeout);
+                    }),
+                    opSignal
+                );
+            },
+
+            // THE LOCAL SOURCE (R1/R2). Only `html` and `file` are legal here; the URL door
+            // stays `navigate`, so an existing custom handle cannot silently accept this.
+            navigateSource: async (source, options = {}) => {
+                const timeout = options.timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
+                const opSignal = options.signal;
+
+                if (source.mode !== 'html' && source.mode !== 'file') {
+                    throw new HarnessError(
+                        'browser "navigateSource" accepts an "html" or "file" source; use `navigate` for a url.'
+                    );
+                }
+
+                await raceAbort(
+                    enqueueSource(async () => {
+                        ensureLive();
+
+                        if (opSignal?.aborted === true) throw new Error(INSTANCE_CANCELLED_MESSAGE);
+
+                        await runLocalSource(source, timeout);
+                    }),
                     opSignal
                 );
             },
@@ -2232,19 +2938,23 @@ export const createPlaywrightInstanceLauncher = (
                 await createPageCapturer(bindingsFor(step)).capture(spec),
 
             url: () => {
-                if (activePage.url === undefined) {
+                const page = livePage();
+
+                if (page.url === undefined) {
                     throw new HarnessError('browser reporting needs a browser build with `page.url`.');
                 }
 
-                return activePage.url();
+                return page.url();
             },
 
             title: async () => {
-                if (activePage.title === undefined) {
+                const page = livePage();
+
+                if (page.title === undefined) {
                     throw new HarnessError('browser reporting needs a browser build with `page.title`.');
                 }
 
-                const value = await activePage.title();
+                const value = await page.title();
 
                 // The structural view allows a synchronous answer; `''` is what a page
                 // with no `<title>` reports, and the tools print it as an empty string.

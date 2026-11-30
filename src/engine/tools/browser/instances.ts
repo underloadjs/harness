@@ -56,11 +56,13 @@ import type {
     BrowserToolConfiguration,
     ScreenshotCapturedImage,
     ScreenshotCaptureSpec,
+    ScreenshotLocalSource,
     UserClickResult,
     UserTypeResult
 } from '../../types';
 import type { DnsLookup } from '../webfetch/request';
-import { fitScreenshot } from './fit';
+import { MAX_DOWNLOAD_ATTACHMENT_BYTES } from '../../shared/attachments';
+import { fitLabelsForTarget, fitScreenshot } from './fit';
 import type { FittedScreenshot } from './fit';
 import {
     DEFAULT_INSTANCE_TIMEOUT_MS,
@@ -119,6 +121,77 @@ const opFailure = (
     return new HarnessError(
         `${sentences.failed}${detail.length === 0 ? '' : ` (${detail})`}.`
     );
+};
+
+// THE INTERACTION SENTENCES (R7/R8, 2026-11-30 diagnostics pass).
+//
+// `userClick` and `userType` run through Playwright's auto-waiting locator actions, whose
+// failures are the two most common things an agent hits: a selector that never becomes
+// actionable (a `TimeoutError` whose payload is a `Call log` plus a locator dump) and a
+// selector that matches several elements (a `strict mode violation` carrying every match).
+// Both raw messages are long, multi-line, and mostly Playwright internals, and both were
+// previously sliced to 200 characters and pasted into the sentence — which kept the first
+// fragment of a `Call log` and dropped the fact that the caller can fix its own selector.
+//
+// The verdict order is `opFailure`'s, because it is the same rule: caller first, a
+// `HarnessError` untouched (a missing-API sentence, the §6 gate refusal), then the two
+// diagnostics this pass adds, and only then the generic bounded detail. Detection is
+// name-first (`error.name === 'TimeoutError'`); the narrow message fallback exists because a
+// host or a wrapper can RESHAPE a Playwright error into a plain `Error`, and the one stable
+// part of a timeout then is its `Timeout Nms exceeded` clause. Strict mode is detected from
+// the ORIGINAL, untruncated message so the count survives.
+const interactionFailure = (
+    error: unknown,
+    signal: AbortSignal | undefined,
+    context: {
+        tool: 'userClick' | 'userType';
+        selector: string;
+        browserId: string;
+        // The ceiling the handle really ran with (`input.timeoutMs ?? default`), not the
+        // caller's raw argument: an omitted `timeoutMs` is still a named 30 000 ms deadline.
+        timeoutMs: number;
+        // The existing generic sentence and the existing cancelled sentence, reused so
+        // unrelated failures keep their exact wording.
+        failed: string;
+        cancelled: string;
+    }
+): HarnessError => {
+    if (error instanceof HarnessError) return error;
+    if (signal?.aborted === true) return new HarnessError(context.cancelled);
+
+    const full = error instanceof Error ? error.message : String(error);
+
+    // R8 — `strict mode violation: locator('p') resolved to 6 elements:`. The count is read
+    // from the untruncated message; when a build words it differently the dump is still
+    // suppressed and the sentence still says the truth ("more than one element").
+    if (/strict mode violation/iu.test(full)) {
+        const resolved = /resolved to (\d+) elements?/iu.exec(full);
+        const count = resolved === null ? Number.NaN : Number(resolved[1]);
+
+        return new HarnessError(
+            Number.isFinite(count) && count > 1
+                ? `${context.tool} ${JSON.stringify(context.selector)} matched ${count} elements in ${context.browserId}; use a more specific selector.`
+                : `${context.tool} ${JSON.stringify(context.selector)} matched more than one element in ${context.browserId}; use a more specific selector.`
+        );
+    }
+
+    // R7 — the per-call deadline Playwright already enforced. The sentence names the tool,
+    // the selector, the instance and the EFFECTIVE timeout, and recommends the two levers a
+    // caller owns: raise `timeoutMs`, or make the selector/element state match. No `Call
+    // log`, no locator dump.
+    const namedTimeout = error instanceof Error && error.name === 'TimeoutError';
+    const plainTimeout = /Timeout \d+ms exceeded/u.test(full);
+
+    if (namedTimeout || plainTimeout) {
+        return new HarnessError(
+            `${context.tool} timed out after ${context.timeoutMs} ms waiting for ${JSON.stringify(context.selector)} in ${context.browserId}; raise "timeoutMs" or check the selector and the element's state.`
+        );
+    }
+
+    // Anything else keeps the pre-existing behaviour byte-for-byte: `opFailure` re-applies the
+    // same verdict order and the same collapsed, 200-character-bounded detail (a `net::ERR_`
+    // word survives), so there is exactly one generic interaction sentence, not a copy.
+    return opFailure(error, signal, { failed: context.failed, cancelled: context.cancelled });
 };
 
 // One sentence per shape, each naming the id, because an agent holding several instances
@@ -184,7 +257,12 @@ export type BrowserInstanceRegistryOptions = {
 
 export type BrowserInstanceStartInput = {
     // Already shaped/gated by `gatePageUrl` inside `start`; absent means `about:blank`.
+    // Mutually exclusive with `source`: zero or one page source.
     url?: string;
+    // A local `html` (rendered with `setContent` on a fresh `about:blank` page) or `file`
+    // (navigated through its resolved `file://` URL). Requires the launcher handle's optional
+    // `navigateSource`; the registry closes the new handle and refuses when it is absent.
+    source?: ScreenshotLocalSource;
     viewport: BrowserInstanceViewport;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -192,7 +270,9 @@ export type BrowserInstanceStartInput = {
 
 export type BrowserInstanceNavigateInput = {
     id: string;
-    url: string;
+    // EXACTLY ONE of `url` or `source`.
+    url?: string;
+    source?: ScreenshotLocalSource;
     timeoutMs?: number;
     signal?: AbortSignal;
 };
@@ -367,12 +447,25 @@ export const createBrowserInstanceRegistry = (
             );
         }
 
+        // Zero or one source, enforced here too because the registry is directly callable
+        // (a raw tool/host door skips the tool body's check).
+        if (input.url !== undefined && input.source !== undefined) {
+            fail('browser action "start" accepts either a "url" or a local page source, not both.');
+        }
+
+        const source = input.source;
+
+        if (source !== undefined && source.mode !== 'html' && source.mode !== 'file') {
+            fail('browser action "start" accepts an "html" or "file" local source, or a "url".');
+        }
+
         // R6 — the SAME posture a capture runs: `fetchableUrl`'s shape (absolute http(s),
         // no credentials), then `isHostAllowed`, then the address-form check, then the
         // resolved-address check through the harness's own resolver. A `ws:`, `file:` or
         // `javascript:` start url never reaches a browser, because anything that is not
         // http(s) is refused by that first clause. No `url` means `about:blank`, which
-        // needs no posture at all (it has no network reach).
+        // needs no posture at all (it has no network reach). A LOCAL source is not a URL and
+        // takes no gate: its disk reach is the launcher's per-source route grant.
         const target =
             input.url === undefined
                 ? 'about:blank'
@@ -388,8 +481,12 @@ export const createBrowserInstanceRegistry = (
         launching += 1;
 
         try {
+            // A LOCAL SOURCE LAUNCHES BLANK on purpose. The launch options keep their
+            // original `url`-only shape, so an existing custom launcher cannot silently
+            // accept a `source`; the explicit source navigation below needs the handle's
+            // `navigateSource` capability instead.
             const handle = await launcher({
-                url: target,
+                ...(source === undefined ? { url: target } : {}),
                 viewport: input.viewport,
                 ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
                 ...(input.signal === undefined ? {} : { signal: input.signal })
@@ -414,6 +511,37 @@ export const createBrowserInstanceRegistry = (
                 await closeEntry(entry);
 
                 fail('browser cannot start an instance: this harness is disposed, and a disposed harness does not re-spawn browsers.');
+            }
+
+            // THE LOCAL START (R1/R2). The blank Chromium is already open at this point, so
+            // every failure below CLOSES it and leaves the registry with no entry. The
+            // missing-capability case is a refusal, never a silent fall-through to the blank
+            // page: a model told "opened" would capture the wrong document.
+            if (source !== undefined) {
+                const navigateSource = handle.navigateSource;
+
+                if (navigateSource === undefined) {
+                    await closeEntry(entry);
+
+                    fail(
+                        'browser action "start" cannot render a local page here: the configured browser launcher has no `navigateSource` capability; pass a "url" or no source to start on about:blank.'
+                    );
+                }
+
+                try {
+                    const runNavigateSource = navigateSource as NonNullable<BrowserInstanceHandle['navigateSource']>;
+
+                    await runNavigateSource.call(handle, source, {
+                        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+                        ...(input.signal === undefined ? {} : { signal: input.signal })
+                    });
+                } catch (error) {
+                    // A local file preflight can fail (missing/unreadable/non-regular): the
+                    // actionable sentence is the registry's answer, and no instance survives.
+                    await closeEntry(entry);
+
+                    throw error;
+                }
             }
 
             entries.set(id, entry);
@@ -449,22 +577,59 @@ export const createBrowserInstanceRegistry = (
     ): Promise<{ id: string; url: string; title: string }> => {
         const entry = requireEntry(input.id, 'browser');
 
-        // R6 again, on every navigation: an instance that started on an allowed host may
+        // EXACTLY ONE source, enforced at the registry door as well as the tool body.
+        if ((input.url === undefined) === (input.source === undefined)) {
+            fail(
+                input.url === undefined && input.source === undefined
+                    ? 'browser action "navigate" needs exactly one page source: "url", "html", or "file".'
+                    : 'browser action "navigate" accepts only one page source: pass one of "url", "html", or "file".'
+            );
+        }
+
+        const source = input.source;
+
+        if (source !== undefined && source.mode !== 'html' && source.mode !== 'file') {
+            fail('browser action "navigate" accepts an "html" or "file" local source, or a "url".');
+        }
+
+        // R6 again, on every URL navigation: an instance that started on an allowed host may
         // not be walked to a private one by the page's own redirect chain (the route gate
-        // stops those), and a model argument must not be able to.
-        const target = await gatePageUrl(input.url, {
-            label: 'browser',
-            allowPrivateHosts: configuration.allowPrivateHosts,
-            allowedHosts: configuration.allowedHosts,
-            resolve: resolver
-        });
+        // stops those), and a model argument must not be able to. A LOCAL source has no URL
+        // to gate; its disk reach is the launcher's per-source route grant.
+        const target =
+            input.url === undefined
+                ? undefined
+                : await gatePageUrl(input.url, {
+                    label: 'browser',
+                    allowPrivateHosts: configuration.allowPrivateHosts,
+                    allowedHosts: configuration.allowedHosts,
+                    resolve: resolver
+                });
 
         try {
-            await entry.handle.navigate({
-                url: target,
-                ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-                ...(input.signal === undefined ? {} : { signal: input.signal })
-            });
+            if (source !== undefined) {
+                const navigateSource = entry.handle.navigateSource;
+
+                // A REFUSED EXISTING INSTANCE IS NOT KILLED. The capability is about the
+                // configured launcher, not about the page: the instance is still live on the
+                // page it already had, so the model can retry with a url.
+                if (navigateSource === undefined) {
+                    fail(
+                        `browser cannot open a local page in ${entry.id}: the configured browser launcher has no \`navigateSource\` capability; the instance is still on its current page.`
+                    );
+                }
+
+                await (navigateSource as NonNullable<BrowserInstanceHandle['navigateSource']>).call(entry.handle, source, {
+                    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+                    ...(input.signal === undefined ? {} : { signal: input.signal })
+                });
+            } else {
+                await entry.handle.navigate({
+                    url: target as string,
+                    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+                    ...(input.signal === undefined ? {} : { signal: input.signal })
+                });
+            }
 
             // A navigation that RESOLVED while the gate aborted one of its requests is the
             // same news as above: the url reported is the page the browser committed, and the
@@ -477,7 +642,10 @@ export const createBrowserInstanceRegistry = (
             };
         } catch (error) {
             throw opFailure(error, input.signal, {
-                failed: `browser could not open "${target}" in ${entry.id}`,
+                failed:
+                    target === undefined
+                        ? `browser could not render the local page in ${entry.id}`
+                        : `browser could not open "${target}" in ${entry.id}`,
                 cancelled: `browser navigate in ${entry.id} was cancelled.`
             });
         }
@@ -522,6 +690,10 @@ export const createBrowserInstanceRegistry = (
 
     const click = async (input: BrowserInstanceClickInput): Promise<UserClickResult> => {
         const entry = requireEntry(input.id, 'userClick');
+        // The deadline the handle will really enforce. Read here (not only in the catch) so
+        // the timeout sentence names the EFFECTIVE value: `undefined` is Playwright's own
+        // `DEFAULT_INSTANCE_TIMEOUT_MS`, not "no timeout".
+        const timeoutMs = input.timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
 
         try {
             await entry.handle.click({
@@ -544,7 +716,13 @@ export const createBrowserInstanceRegistry = (
                 ...blockedNavigationOf(entry.handle)
             };
         } catch (error) {
-            throw opFailure(error, input.signal, {
+            // R7/R8: a locator timeout or a strict-mode violation is shaped into one
+            // actionable sentence here; every other failure keeps `opFailure`'s wording.
+            throw interactionFailure(error, input.signal, {
+                tool: 'userClick',
+                selector: input.selector,
+                browserId: entry.id,
+                timeoutMs,
                 failed: `userClick could not click "${input.selector}" in ${entry.id}`,
                 cancelled: `userClick in ${entry.id} was cancelled.`
             });
@@ -553,6 +731,10 @@ export const createBrowserInstanceRegistry = (
 
     const type = async (input: BrowserInstanceTypeInput): Promise<UserTypeResult> => {
         const entry = requireEntry(input.id, 'userType');
+        // Same effective deadline as `click`, and it covers BOTH legs of the verb: the
+        // keystrokes and the optional `pressEnter` share one `handle.type` call and therefore
+        // one catch, so a strict-mode or timeout failure on the Enter leg is shaped here too.
+        const timeoutMs = input.timeoutMs ?? DEFAULT_INSTANCE_TIMEOUT_MS;
 
         try {
             await entry.handle.type({
@@ -573,7 +755,11 @@ export const createBrowserInstanceRegistry = (
                 ...blockedNavigationOf(entry.handle)
             };
         } catch (error) {
-            throw opFailure(error, input.signal, {
+            throw interactionFailure(error, input.signal, {
+                tool: 'userType',
+                selector: input.selector,
+                browserId: entry.id,
+                timeoutMs,
                 failed: `userType could not type into "${input.selector}" in ${entry.id}`,
                 cancelled: `userType in ${entry.id} was cancelled.`
             });
@@ -608,6 +794,11 @@ export const createBrowserInstanceRegistry = (
                 width: box.width,
                 height: box.height,
                 fullPage: input.fullPage,
+                // R6: the same target-aware sentence the one-shot path passes. The caller
+                // (`./index.ts captureLiveInstance`) already clamped `targetBytes` against the
+                // profile, so this compares the EFFECTIVE target — a configured lower
+                // `maxBytes` gets the `maxBytes` wording too, not the attachment-limit one.
+                labels: fitLabelsForTarget(input.targetBytes, MAX_DOWNLOAD_ATTACHMENT_BYTES),
                 capture: (spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage> =>
                     handle.capture(spec, {
                         fullPage: input.fullPage,

@@ -26,17 +26,25 @@
 // the fake's event log is an exact array.
 
 import { describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
     PLAYWRIGHT_INSTALL_MESSAGE,
+    assertFileSourceReadable,
     createAddressResolver,
     createBrowserPool,
     createPlaywrightEngine,
     createScreenshotRouteGate,
+    fileSourceFailureMessage,
     isHostAllowed,
+    isPathInside,
     launchKeyFor,
     resolveFileSource
 } from './playwright';
 import type {
+    BrowserPool,
     PlaywrightBrowserLike,
     PlaywrightContextLike,
     PlaywrightModuleLike,
@@ -301,33 +309,48 @@ describe('createScreenshotRouteGate — schemes and file: confinement', () => {
     it('confines file: to the captured file\'s own directory in file mode', async () => {
         // The §6 rule with its two worked examples: the sibling `.css` next to the
         // captured `.html` is THE common case, and `../escape` is what the boundary is for.
+        // T8: the boundary is the REAL directory, so the fixtures have to exist on disk.
+        const root = join(repositoryRoot(), 'Temp', 't8-route-gate-prefix');
+        const granted = join(root, 'pages');
+        const siblingDirectory = `${granted}.secret`;
+
+        await rm(root, { recursive: true, force: true });
+        await mkdir(join(granted, 'assets'), { recursive: true });
+        await mkdir(siblingDirectory, { recursive: true });
+        await writeFile(join(granted, 'report.html'), '<p>x</p>', 'utf8');
+        await writeFile(join(granted, 'style.css'), 'body{}', 'utf8');
+        await writeFile(join(granted, 'assets', 'app.js'), '1;', 'utf8');
+        await writeFile(join(root, 'escape.css'), 'body{}', 'utf8');
+        await writeFile(join(siblingDirectory, 'style.css'), 'body{}', 'utf8');
+
         const gate = createScreenshotRouteGate({
             mode: 'file',
-            fileDirectory: '/srv/pages/report.html'.slice(0, '/srv/pages/report.html'.lastIndexOf('/'))
+            fileDirectory: granted
         });
+        const url = (path: string): string => pathToFileURL(path).href;
 
-        expect(await gate('file:///srv/pages/report.html')).toEqual({ action: 'continue' });
-        expect(await gate('file:///srv/pages/style.css')).toEqual({ action: 'continue' });
-        expect(await gate('file:///srv/pages/assets/app.js')).toEqual({ action: 'continue' });
+        try {
+            expect(await gate(url(join(granted, 'report.html')))).toEqual({ action: 'continue' });
+            expect(await gate(url(join(granted, 'style.css')))).toEqual({ action: 'continue' });
+            expect(await gate(url(join(granted, 'assets', 'app.js')))).toEqual({ action: 'continue' });
 
-        // `../escape.css` resolves out of the directory, and so does a sibling of the
-        // directory itself. The prefix carries the trailing separator precisely so a
-        // directory name that is a string-prefix of a FILE name cannot leak: `/srv/pages`
-        // is inside the prefix, `/srv/pages.secret` is not.
-        for (const url of [
-            'file:///srv/escape.css',
-            'file:///etc/passwd',
-            'file:///srv/pages.secret/style.css'
-        ]) {
-            expect(await gate(url)).toEqual({ action: 'abort', reason: FILE_SCOPE_REASON });
+            // `../escape.css` resolves out of the directory, and so does a sibling of the
+            // directory itself. The prefix carries the trailing separator precisely so a
+            // directory name that is a string-prefix of a FILE name cannot leak: `/srv/pages`
+            // is inside the prefix, `/srv/pages.secret` is not.
+            for (const outside of [join(root, 'escape.css'), join(siblingDirectory, 'style.css')]) {
+                expect(await gate(url(outside))).toEqual({ action: 'abort', reason: FILE_SCOPE_REASON });
+            }
+
+            // A hand-written subresource URL that disagrees about percent-encoding fails
+            // CLOSED — an abort, never an accidental disk read (playwright.ts:393-398).
+            expect(await gate(`${url(granted)}%2Fstyle.css`)).toEqual({
+                action: 'abort',
+                reason: FILE_SCOPE_REASON
+            });
+        } finally {
+            await rm(root, { recursive: true, force: true });
         }
-
-        // A hand-written subresource URL that disagrees about percent-encoding fails
-        // CLOSED — an abort, never an accidental disk read (playwright.ts:393-398).
-        expect(await gate('file:///srv/pages%2Fstyle.css')).toEqual({
-            action: 'abort',
-            reason: FILE_SCOPE_REASON
-        });
     });
 
     it('refuses every file: request when the containment directory is unknown', async () => {
@@ -339,6 +362,94 @@ describe('createScreenshotRouteGate — schemes and file: confinement', () => {
             action: 'abort',
             reason: FILE_SCOPE_REASON
         });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 1c. The REAL-PATH containment rule (T8 / R2)
+// ---------------------------------------------------------------------------
+//
+// The URL prefix alone was a symlink bypass: `link.css -> ../outside/secret.css` has an
+// in-grant URL and reads a file outside the grant. These pins create the real fixtures —
+// symlinks cannot be faked by a URL — and assert the filesystem verdict, including the
+// fail-closed answer for a target that cannot be resolved.
+
+describe('createScreenshotRouteGate — file: real-path containment (T8)', () => {
+    const url = (path: string): string => pathToFileURL(path).href;
+
+    // Resolved inside the test bodies: `repositoryRoot` is declared below this describe, and
+    // a describe callback runs during module evaluation.
+    const prepare = async (): Promise<{ root: string; granted: string; outside: string }> => {
+        const root = join(repositoryRoot(), 'Temp', 't8-route-gate');
+        const granted = join(root, 'granted');
+        const outside = join(root, 'outside');
+
+        await rm(root, { recursive: true, force: true });
+        await mkdir(join(granted, 'assets'), { recursive: true });
+        await mkdir(join(granted, 'linked-inside'), { recursive: true });
+        await mkdir(outside, { recursive: true });
+        await writeFile(join(granted, 'report.html'), '<p>x</p>', 'utf8');
+        await writeFile(join(granted, 'style.css'), 'body{}', 'utf8');
+        await writeFile(join(granted, 'assets', 'app.js'), '1;', 'utf8');
+        await writeFile(join(granted, 'linked-inside', 'inside.css'), 'body{}', 'utf8');
+        await writeFile(join(outside, 'secret.css'), 'body{}', 'utf8');
+        // In-grant symlinks whose real targets stay in the grant.
+        await symlink(join(granted, 'linked-inside', 'inside.css'), join(granted, 'inside-link.css'));
+        await symlink(join(granted, 'linked-inside'), join(granted, 'inside-link-dir'));
+        // In-grant symlinks whose real targets escape it — the demonstrated bypass.
+        await symlink(join(outside, 'secret.css'), join(granted, 'outside-link.css'));
+        await symlink(outside, join(granted, 'outside-link-dir'));
+
+        return { root, granted, outside };
+    };
+
+    it('allows real files and internal symlinks, and refuses every escaping symlink', async () => {
+        const { root, granted, outside } = await prepare();
+        const gate = createScreenshotRouteGate({ mode: 'file', fileDirectory: granted });
+
+        try {
+            // The ordinary case, the subdirectory case, and both internal-link spellings.
+            for (const inside of [
+                join(granted, 'report.html'),
+                join(granted, 'style.css'),
+                join(granted, 'assets', 'app.js'),
+                join(granted, 'inside-link.css'),
+                join(granted, 'inside-link-dir', 'inside.css')
+            ]) {
+                expect(await gate(url(inside))).toEqual({ action: 'continue' });
+            }
+
+            // A symlinked FILE and a symlinked DIRECTORY: the URL is inside the grant, the
+            // real target is not. Both are refused, and the sentence is the file-scope one
+            // rather than a host error.
+            for (const escape of [
+                join(granted, 'outside-link.css'),
+                join(granted, 'outside-link-dir', 'secret.css'),
+                join(outside, 'secret.css')
+            ]) {
+                expect(await gate(url(escape))).toEqual({ action: 'abort', reason: FILE_SCOPE_REASON });
+            }
+
+            // A target the filesystem cannot resolve is containment UNPROVEN, so it fails
+            // closed with the same actionable sentence.
+            expect(await gate(url(join(granted, 'missing.css')))).toEqual({
+                action: 'abort',
+                reason: FILE_SCOPE_REASON
+            });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('answers the path-aware containment question directly', async () => {
+        const base = join(process.cwd(), 'Temp', 't8-path-inside');
+
+        // `path.relative`, not `startsWith`: the sibling whose NAME shares the prefix is
+        // outside, and an `..` hop is outside even after textual normalisation.
+        expect(await isPathInside(base, base)).toBe(true);
+        expect(await isPathInside(base, join(base, 'a', 'b.css'))).toBe(true);
+        expect(await isPathInside(base, `${base}.secret`)).toBe(false);
+        expect(await isPathInside(base, join(base, '..', 'outside.css'))).toBe(false);
     });
 });
 
@@ -382,6 +493,146 @@ describe('resolveFileSource — the boundary the file gate enforces', () => {
         // `off: true` gives, pinned above. Nothing below calls the lookup, so the suite
         // never asks DNS a question.
         expect(typeof (await createAddressResolver()())).toBe('function');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. The `file` PREFLIGHT (R4) and the gate's tool-neutral wording
+// ---------------------------------------------------------------------------
+
+// Repo-root `Temp/` — resolved by walking up to the repo root, because Vite's module URL in a
+// test transform is not guaranteed to be a `file:` URL. Scratch never lands in OS temp and
+// never depends on the runner's cwd (root run vs package run).
+const repositoryRoot = (): string => {
+    let current = process.cwd();
+
+    for (;;) {
+        if (existsSync(join(current, 'packages', 'underload', 'harness'))) return current;
+
+        const parent = dirname(current);
+
+        if (parent === current) return process.cwd();
+
+        current = parent;
+    }
+};
+
+const PREFLIGHT_DIRECTORY = join(repositoryRoot(), 'Temp', 't5-route-gate');
+
+const coded = (code: string | undefined): Error => {
+    const error = new Error(`synthetic ${code ?? 'uncoded'} failure`);
+
+    if (code !== undefined) (error as { code?: string }).code = code;
+
+    return error;
+};
+
+describe('the file preflight (R4)', () => {
+    it('classifies every errno the caller can act on, and preserves an unknown one', () => {
+        // The classifier is the ONE place the four sentences are decided; the real doors call
+        // it from `assertFileSourceReadable`. `ENOENT` and `ENOTDIR` mean "the path is not
+        // there" (a missing parent directory is the second), `EACCES`/`EPERM` mean "it is
+        // there and this process may not read it", and anything else keeps its errno.
+        expect(fileSourceFailureMessage('screenshot', '/srv/a.html', coded('ENOENT'))).toBe(
+            'screenshot "file" does not exist: /srv/a.html'
+        );
+        expect(fileSourceFailureMessage('screenshot', '/srv/a.html', coded('ENOTDIR'))).toBe(
+            'screenshot "file" does not exist: /srv/a.html'
+        );
+        expect(fileSourceFailureMessage('browser', '/srv/a.svg', coded('EACCES'))).toBe(
+            'browser "file" is not readable: /srv/a.svg'
+        );
+        expect(fileSourceFailureMessage('browser', '/srv/a.svg', coded('EPERM'))).toBe(
+            'browser "file" is not readable: /srv/a.svg'
+        );
+        expect(fileSourceFailureMessage('screenshot', '/srv/a.html', coded('EIO'))).toBe(
+            'screenshot "file" could not be read (EIO): /srv/a.html'
+        );
+        // No errno is still one bounded, actionable sentence rather than a raw stack.
+        expect(fileSourceFailureMessage('screenshot', '/srv/a.html', new Error('boom'))).toBe(
+            'screenshot "file" could not be read: /srv/a.html'
+        );
+    });
+
+    it('refuses a missing path, a directory, and a missing parent with the exact sentence', async () => {
+        await mkdir(PREFLIGHT_DIRECTORY, { recursive: true });
+
+        const missing = join(PREFLIGHT_DIRECTORY, 'missing.html');
+
+        try {
+            await expect(assertFileSourceReadable('screenshot', missing)).rejects.toThrow(
+                `screenshot "file" does not exist: ${missing}`
+            );
+            await expect(assertFileSourceReadable('browser', PREFLIGHT_DIRECTORY)).rejects.toThrow(
+                `browser "file" is not a regular file: ${PREFLIGHT_DIRECTORY}`
+            );
+            await expect(assertFileSourceReadable('browser', join(PREFLIGHT_DIRECTORY, 'missing', 'child.html'))).rejects.toThrow(
+                `browser "file" does not exist: ${join(PREFLIGHT_DIRECTORY, 'missing', 'child.html')}`
+            );
+        } finally {
+            await rm(PREFLIGHT_DIRECTORY, { recursive: true, force: true });
+        }
+    });
+
+    // `chmod 000` denies the open only as a non-root POSIX user; on Windows or as root the
+    // kernel still reads it. The EACCES classifier is pinned exactly above, independently, so
+    // this real-door case is the one environment-dependent leg.
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+        'refuses an unreadable file with the same sentence',
+        async () => {
+            await mkdir(PREFLIGHT_DIRECTORY, { recursive: true });
+
+            const unreadable = join(PREFLIGHT_DIRECTORY, 'unreadable.html');
+
+            await writeFile(unreadable, '<p>secret</p>', 'utf8');
+            await chmod(unreadable, 0o000);
+
+            try {
+                await expect(assertFileSourceReadable('browser', unreadable)).rejects.toThrow(
+                    `browser "file" is not readable: ${unreadable}`
+                );
+            } finally {
+                await chmod(unreadable, 0o600).catch(() => undefined);
+                await rm(PREFLIGHT_DIRECTORY, { recursive: true, force: true });
+            }
+        }
+    );
+
+    it('preflights BEFORE the pool is acquired, so a missing file pays for no browser', async () => {
+        const acquire = vi.fn(async () => {
+            throw new Error('the pool must not be acquired for a missing file');
+        });
+        const pool: BrowserPool = {
+            acquire,
+            closeAll: async () => undefined,
+            size: () => 0
+        };
+        const engine = createPlaywrightEngine({}, { pool, resolver: noResolver });
+        const resolved = await resolveFileSource(join(repositoryRoot(), 'Temp', 't5-route-gate', 'missing.html'));
+        const message = await engine
+            .open(urlRequest({ source: { mode: 'file', ...resolved } }))
+            .then(
+                () => 'resolved',
+                (error: unknown) => (error as Error).message
+            );
+
+        expect(message).toBe(`screenshot "file" does not exist: ${resolved.path}`);
+        expect(acquire).not.toHaveBeenCalled();
+    });
+
+    it('lets the live gate name the `browser` tool instead of `screenshot`', async () => {
+        const gate = createScreenshotRouteGate({ mode: 'url', label: 'browser' });
+
+        expect(await gate('http://127.0.0.1/x')).toEqual({
+            action: 'abort',
+            reason:
+                'the address is private or loopback, which browser refuses unless the host is in `allowedHosts`'
+        });
+        expect(await gate('file:///etc/passwd')).toEqual({
+            action: 'abort',
+            reason: 'the request scheme is not allowed for browser'
+        });
+        expect(await gate('https://example.com/')).toEqual({ action: 'continue' });
     });
 });
 
@@ -440,6 +691,16 @@ type FakeOptions = {
     launch?: () => PlaywrightBrowserLike | Promise<PlaywrightBrowserLike>;
     // The `connectOverCDP` twin, for an endpoint that is not listening.
     connect?: (endpoint: string) => PlaywrightBrowserLike | Promise<PlaywrightBrowserLike>;
+    // The §5 selector wait's answer, with the coupling the R5 diagnostics need: the call
+    // watchdog closes the CONTEXT, and a real Chromium then rejects a still-pending
+    // `waitForSelector` with a closed-target error instead of `TimeoutError`. `onClose`
+    // registers a rejecter that `context.close()` fires, so "the watchdog won the race" is
+    // reproducible offline instead of by timing.
+    waitForSelector?: (
+        selector: string,
+        options: Record<string, unknown> | undefined,
+        onClose: (reject: (error: Error) => void) => void
+    ) => Promise<unknown> | unknown;
 };
 
 const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
@@ -448,6 +709,8 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
     const launchOptions: Array<Record<string, unknown>> = [];
     const viewportSizes: Array<{ width: number; height: number }> = [];
     const routes: FakeRoute[] = [];
+    // Rejecters for waits still pending when the engine's abort handler closes the context.
+    const closeWaiters: Array<(error: Error) => void> = [];
     let routeHandler: ((route: PlaywrightRouteLike) => void | Promise<void>) | undefined;
     let scrollY: number | undefined;
 
@@ -519,8 +782,12 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
         setViewportSize: async (size) => {
             viewportSizes.push(size);
         },
-        waitForSelector: async (selector) => {
+        waitForSelector: async (selector, waitOptions) => {
             events.push(`waitForSelector:${selector}`);
+
+            if (options.waitForSelector === undefined) return;
+
+            return await options.waitForSelector(selector, waitOptions, (reject) => closeWaiters.push(reject));
         },
         // `page.on('dialog', …)` — recorded, see `on` above (playwright.ts:1075).
         on: on('page'),
@@ -543,6 +810,13 @@ const createFakeChromium = (events: FakeEvent[], options: FakeOptions = {}) => {
         on: on('context'),
         close: async () => {
             events.push('context:close');
+
+            // Closing a context rejects every pending operation on it, which is the mechanism
+            // the one-shot watchdog relies on (`abortHandler` in playwright.ts). The R5 engine
+            // tests use this to reproduce a `waitForSelector` the watchdog interrupted.
+            for (const reject of closeWaiters.splice(0)) {
+                reject(new Error('waitForSelector: Target page, context or browser has been closed'));
+            }
         }
     };
 
@@ -970,6 +1244,107 @@ describe('createPlaywrightEngine — the wiring §6 and §5 require', () => {
         expect(events.filter((event) => event === 'launch')).toHaveLength(1);
         await second.close();
         await pool.closeAll();
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The selector wait's diagnostics (R5, 2026-11-30)
+// ---------------------------------------------------------------------------
+//
+// `settlePage` wraps ONLY the selector wait (./playwright.ts). The engine is the one-shot
+// caller that merges the CALLER's signal and its own watchdog into a single controller, so
+// these pins are about the predicate split: a caller's cancellation keeps the cancelled
+// sentence, a watchdog that closes the context under the wait is the selector's deadline, and
+// a page crash or an invalid selector still gets the generic render sentence.
+
+describe('createPlaywrightEngine — the waitForSelector diagnostics (R5)', () => {
+    // Read the rejection message, so the assertion is ONE exact sentence rather than a partial
+    // match that a raw Playwright payload could also satisfy.
+    const rejectionOf = async (run: Promise<unknown>): Promise<string> =>
+        await run.then(
+            () => {
+                throw new Error('the capture was expected to fail');
+            },
+            (error: unknown) => (error as Error).message
+        );
+
+    it('reports Playwright\'s own selector timeout as the waitForSelector sentence, with no Call log', async () => {
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            waitForSelector: async () => {
+                const error = new Error(
+                    "waitForSelector: Timeout 9000ms exceeded.\nCall log:\n  - waiting for locator('#app') to be attached"
+                );
+
+                // The NAME is the stable field a real Playwright error carries.
+                error.name = 'TimeoutError';
+
+                throw error;
+            }
+        });
+        const engine = createPlaywrightEngine({}, { pool: fakePool(fake), resolver: noResolver });
+
+        const message = await rejectionOf(engine.open(urlRequest({ waitForSelector: '#app', timeoutMs: 9_000 })));
+
+        expect(message).toBe('screenshot "waitForSelector" never matched "#app" within 9000 ms.');
+        expect(message).not.toContain('Call log');
+        expect(message).not.toContain('locator');
+    });
+
+    it('blames the selector when the call watchdog closes the context under the wait (R5)', async () => {
+        // The watchdog starts BEFORE navigation, so it can win the race: it aborts the merged
+        // controller, the context closes, and the pending wait rejects with a closed-target
+        // error rather than `TimeoutError`. The caller did not abort, so the sentence is the
+        // selector's deadline — the exact shape a model with `waitForSelector` can act on.
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            waitForSelector: (_selector, _options, onClose) =>
+                new Promise<unknown>((_resolve, reject) => onClose(reject))
+        });
+        const engine = createPlaywrightEngine({}, { pool: fakePool(fake), resolver: noResolver });
+
+        const message = await rejectionOf(engine.open(urlRequest({ waitForSelector: '#app', timeoutMs: 25 })));
+
+        expect(message).toBe('screenshot "waitForSelector" never matched "#app" within 25 ms.');
+        // The watchdog really did the teardown: closing the context is what rejects the wait.
+        expect(events).toContain('context:close');
+    });
+
+    it('keeps the caller\'s cancellation ahead of the selector sentence (R5)', async () => {
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            waitForSelector: (_selector, _options, onClose) =>
+                new Promise<unknown>((_resolve, reject) => onClose(reject))
+        });
+        const engine = createPlaywrightEngine({}, { pool: fakePool(fake), resolver: noResolver });
+        const controller = new AbortController();
+
+        // Let the capture reach the selector wait, then cancel it.
+        const opening = engine.open(urlRequest({ waitForSelector: '#app', timeoutMs: 25 }), controller.signal);
+
+        setTimeout(() => controller.abort(), 5);
+
+        const message = await rejectionOf(opening);
+
+        // The cancellation sentence, never "waitForSelector never matched": the caller owns a
+        // remedy (`timeoutMs`) that does not apply to a call they stopped.
+        expect(message).toBe('screenshot was cancelled.');
+    });
+
+    it('keeps a non-timeout selector failure on the generic render sentence (R5)', async () => {
+        const events: FakeEvent[] = [];
+        const fake = createFakeChromium(events, {
+            waitForSelector: () => {
+                // No `name`, no timeout clause: an invalid selector is not a deadline, and the
+                // existing generic handling is what reports it.
+                throw new Error('Unexpected token "!" while parsing css selector');
+            }
+        });
+        const engine = createPlaywrightEngine({}, { pool: fakePool(fake), resolver: noResolver });
+
+        const message = await rejectionOf(engine.open(urlRequest({ waitForSelector: '#app' })));
+
+        expect(message).toBe('screenshot could not render the page; the browser navigation or capture failed.');
     });
 });
 

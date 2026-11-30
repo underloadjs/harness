@@ -123,17 +123,24 @@ const stubFetch = (respond: (url: string, init: RequestInit) => Response | Promi
 
 // `dns: { off: true }` keeps this suite offline and deterministic: the resolved-
 // address SSRF gate (F5) is ON by default in production and would otherwise make
-// a real DNS query per native test. The gate itself is tested separately below
-// with an INJECTED resolver, so nothing about its behaviour goes unverified.
+// a real DNS query per fetch — for the hosted providers as much as for native
+// since the N1 boundary gate. The gate itself is tested separately below with an
+// INJECTED resolver, so nothing about its behaviour goes unverified.
 const keyless = () => createWebFetchTool({ env: {}, dns: { off: true } });
 const withExa = () => createWebFetchTool({ env: { EXA_API_KEY: 'exa-secret-key' }, dns: { off: true } });
 const withLinkup = () =>
     createWebFetchTool({ env: { LINKUP_API_KEY: 'linkup-secret-key' }, dns: { off: true } });
 
 // Both hosted keys, so a test can prove `native` is still the default and that
-// the enum lists every provider this harness can call.
+// the enum lists every provider this harness can call. DNS stays OFF for the
+// same reason as `keyless`: every call through this fixture is a transport
+// assertion, and the hosted boundary gate's resolved pass has its own injected-
+// resolver tests below.
 const withHosted = () =>
-    createWebFetchTool({ env: { EXA_API_KEY: 'exa-secret-key', LINKUP_API_KEY: 'linkup-secret-key' } });
+    createWebFetchTool({
+        env: { EXA_API_KEY: 'exa-secret-key', LINKUP_API_KEY: 'linkup-secret-key' },
+        dns: { off: true }
+    });
 
 const streamOf = (chunks: readonly string[]): ReadableStream<Uint8Array> => {
     const encoder = new TextEncoder();
@@ -327,7 +334,7 @@ describe('factory and schema', () => {
 
     it('reads EXA_API_KEY from the injected env only, never per call', async () => {
         const getter = vi.fn(() => 'exa-secret-key');
-        const definition = createWebFetchTool({ env: {}, exa: { apiKey: getter } });
+        const definition = createWebFetchTool({ env: {}, exa: { apiKey: getter }, dns: { off: true } });
 
         stubFetch(() => response(JSON.stringify({ results: [{ title: 't', url: 'https://example.com', text: 'body' }] }), { headers: { 'content-type': 'application/json' } }));
 
@@ -366,7 +373,8 @@ describe('factory and schema', () => {
 
                     return 'linkup-secret-key';
                 }
-            }
+            },
+            dns: { off: true }
         });
 
         stubFetch(() =>
@@ -999,6 +1007,129 @@ describe('fetch: content shape and safety (defect fixes)', () => {
             /refused a redirect to a non-public address/
         );
     });
+
+    // R1/N1: the target gate used to exist only inside native's `requestPage`.
+    // Exa and Linkup received `invocation.url` unchanged, so a private or
+    // metadata target that native refused was still POSTed to the vendor for its
+    // crawler to fetch. The gate now runs once at the common provider boundary,
+    // through the same `assertPublicFetchTarget` helper native's first hop uses.
+    const allProviders = ['native', 'exa', 'linkup'] as const;
+
+    // Deterministic transport answers for the hosted adapters. The stub walks
+    // the FIXED provider endpoints first, so a positive control asserts "the
+    // page target became this provider request"; anything else is the page body
+    // native reads. No fixture resolves a live name.
+    const hostedKeys = { EXA_API_KEY: 'exa-secret-key', LINKUP_API_KEY: 'linkup-secret-key' };
+    const hostedAnswer = (url: string): Response | undefined => {
+        if (url === 'https://api.exa.ai/contents') {
+            return response(
+                JSON.stringify({
+                    results: [{ title: 'Exa Title', url: 'https://example.com/page', text: 'Rendered markdown body' }]
+                }),
+                { headers: { 'content-type': 'application/json' } }
+            );
+        }
+
+        if (url === 'https://api.linkup.so/v1/fetch') {
+            return response(JSON.stringify({ markdown: '# Public page' }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+
+        return undefined;
+    };
+
+    const providerTransport = {
+        native: 'https://example.com/page',
+        exa: 'https://api.exa.ai/contents',
+        linkup: 'https://api.linkup.so/v1/fetch'
+    } as const;
+
+    // The exact sentence `assertPublicFetchTarget` throws for a spelling-only
+    // refusal. Pinned whole so the hosted boundary cannot drift into its own
+    // wording (or lose the native sentence) without failing here.
+    const literalRefusal =
+        'fetch refuses this URL: it is not a public absolute http(s) address (loopback and private addresses are not fetched).';
+
+    const literalTargets = [
+        ['loopback', 'http://127.0.0.1:8765/x'],
+        ['cloud metadata', 'http://169.254.169.254/latest/meta-data/']
+    ] as const;
+
+    it.each(allProviders.flatMap((provider) => literalTargets.map(([kind, url]) => [provider, kind, url] as const)))(
+        '%s refuses a literal %s target with DNS off, before any fetch',
+        async (provider, _kind, url) => {
+            const fetchMock = stubFetch(() => html('<p>should never be read</p>'));
+            const tool = createWebFetchTool({ env: hostedKeys, dns: { off: true } });
+
+            await expect(call(tool, { url, provider })).rejects.toThrow(literalRefusal);
+
+            // Zero requests, and not merely "no page request": the fixed hosted
+            // endpoint must not be contacted either, because the refusal happens
+            // before dispatch.
+            expect(fetchMock).toHaveBeenCalledTimes(0);
+        }
+    );
+
+    it.each(allProviders)(
+        '%s refuses a public name that resolves privately, before any fetch',
+        async (provider) => {
+            const fetchMock = stubFetch(() => html('<p>should never be read</p>'));
+            const lookup = vi.fn(async () => ['127.0.0.1']);
+            const tool = createWebFetchTool({ env: hostedKeys, dns: { lookup } });
+
+            await expect(call(tool, { url: 'http://127.0.0.1.nip.io/x', provider })).rejects.toThrow(
+                'fetch refuses this URL: it is not a public absolute http(s) address (loopback and private addresses are not fetched) — 127.0.0.1 resolves to a non-public address.'
+            );
+
+            // The resolver saw the TARGET name, and the gate stopped the call
+            // before either the page or a provider endpoint was requested.
+            expect(lookup.mock.calls).toEqual([['127.0.0.1.nip.io']]);
+            expect(fetchMock).toHaveBeenCalledTimes(0);
+        }
+    );
+
+    it.each(allProviders)(
+        '%s still reaches its expected transport for a public target with the gate enabled',
+        async (provider) => {
+            const fetchMock = stubFetch((url) => hostedAnswer(url) ?? html('<p>public</p>'));
+            const lookup = vi.fn(async () => ['93.184.216.34']);
+            const tool = createWebFetchTool({ env: hostedKeys, dns: { lookup } });
+
+            const result = await call(tool, { url: 'https://example.com/page', provider });
+
+            expect(result.provider).toBe(provider);
+            // Exactly one request, to this provider's transport. Native hits the
+            // page; the hosted adapters hit their fixed endpoints with the page
+            // URL in the body.
+            expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([providerTransport[provider]]);
+            // The resolved pass ran against the TARGET, not the provider host.
+            expect(lookup.mock.calls).toEqual([['example.com']]);
+        }
+    );
+
+    it.each(['exa', 'linkup'] as const)(
+        '%s fails open when the resolver errors on an otherwise public target',
+        async (provider) => {
+            // The F5 contract is unchanged at the hosted boundary: a resolver
+            // failure is not a "this URL is private" verdict, so the call
+            // proceeds to the provider exactly as before N1.
+            const fetchMock = stubFetch((url) => hostedAnswer(url) ?? html('<p>unused</p>'));
+            const tool = createWebFetchTool({
+                env: hostedKeys,
+                dns: {
+                    lookup: async () => {
+                        throw new Error('SERVFAIL');
+                    }
+                }
+            });
+
+            const result = await call(tool, { url: 'https://example.com/page', provider });
+
+            expect(result.provider).toBe(provider);
+            expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([providerTransport[provider]]);
+        }
+    );
 
     it('follows a redirect to a public host and reports the hop', async () => {
         let hop = 0;

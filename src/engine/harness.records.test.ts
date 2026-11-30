@@ -1244,3 +1244,56 @@ describe('a delivered record answer never crosses the harness delivery cap (F7-4
         });
     });
 });
+
+// R2 — the named-id/keyset incompatibility is enforced by the SHARED engine, so both wire
+// doors that declare `ids` and `afterId` must answer with the same `invalid-input` sentence.
+// The compat controls travel through the same schemas: `ids: []` is a keyset page, and a
+// mutating call still projects a page the cursor can shape.
+describe('records — a non-mutating `ids` read refuses `afterId` on both wire surfaces (R2)', () => {
+    it('refuses named-id reads on `tasks` and `records`, and keeps empty-ids and mutation paging', async () => {
+        const writer = quiet(brain(scripted([answer('unused')])));
+
+        await writer.executeTool('tasks', { tasks: [{ text: 'One' }, { text: 'Two' }] });
+
+        const refusal =
+            'invalid-input: tasks "ids" and "afterId" cannot be combined: "ids" answers with the records it names, so the cursor would be ignored.';
+
+        // Single and several ids through the wrapper, then the same two shapes through the
+        // un-wrapped surface on the SAME collection (its label is the wrapper's tool name).
+        await expect(writer.executeTool('tasks', { ids: ['1'], afterId: '0' })).rejects.toThrow(refusal);
+        await expect(writer.executeTool('tasks', { ids: ['1', '2'], afterId: '0' })).rejects.toThrow(refusal);
+        await expect(
+            writer.executeTool('records', { collection: 'tasks', ids: ['1'], afterId: '0' })
+        ).rejects.toThrow(refusal);
+        await expect(
+            writer.executeTool('records', { collection: 'tasks', ids: ['1', '2'], afterId: '0' })
+        ).rejects.toThrow(refusal);
+
+        // `ids: []` is not a lookup: it remains an ordinary keyset page.
+        const keyset = (await writer.executeTool('tasks', { ids: [], afterId: '0' })) as {
+            tasks: Array<{ id: string }>;
+            page: Record<string, unknown>;
+        };
+
+        expect(keyset.tasks.map((task) => task.id)).toEqual(['1', '2']);
+        expect(keyset.page).toEqual({ offset: 0, limit: 20, hasMore: false, afterId: '0' });
+
+        // A mutating call still answers with a projected page, so `afterId` is NOT inert:
+        // the page starts after id 1 while `entry` echoes the patched record itself.
+        const mutated = (await writer.executeTool('tasks', {
+            tasks: [{ id: '1', completed: true }],
+            expects: [{ id: '1', rev: 1 }],
+            afterId: '1',
+            limit: 1
+        })) as {
+            tasks: Array<{ id: string }>;
+            page: Record<string, unknown>;
+            entry: { id: string; completed: boolean };
+        };
+
+        expect(mutated.tasks.map((task) => task.id)).toEqual(['2']);
+        expect(mutated.page).toEqual({ offset: 1, limit: 1, hasMore: false, afterId: '1' });
+        expect(mutated.entry.id).toBe('1');
+        expect(mutated.entry.completed).toBe(true);
+    });
+});

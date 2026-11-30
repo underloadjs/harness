@@ -40,6 +40,9 @@ import { createServer, type Server } from 'node:http';
 // `AddressInfo` is a `node:net` type — `http.Server#address()` returns it, but `node:http` does
 // not re-export it.
 import type { AddressInfo } from 'node:net';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { closeBrowserInstances } from './instances';
 import {
     createPlaywrightInstanceLauncher,
@@ -51,6 +54,26 @@ import { createBrowserToolset } from './index';
 import type { BrowserToolConfiguration, Tool } from '../../types';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// Repo-root `Temp/` — resolved by walking up to the repo root, because Vite's module URL in a
+// test transform is not guaranteed to be a `file:` URL. Scratch never lands in OS temp and
+// never depends on the runner's cwd (root run vs package run).
+const repositoryRoot = (): string => {
+    let current = process.cwd();
+
+    for (;;) {
+        if (existsSync(join(current, 'packages', 'underload', 'harness'))) return current;
+
+        const parent = dirname(current);
+
+        if (parent === current) return process.cwd();
+
+        current = parent;
+    }
+};
+
+const LOCAL_DIRECTORY = join(repositoryRoot(), 'Temp', 't5-instances-smoke');
+const ESCAPE_STYLESHEET = join(LOCAL_DIRECTORY, '..', 't5-instances-escape.css');
 
 // One real launch, once, at collection time. ANY failure (no package, no browser build, a
 // sandbox that cannot start a process) skips the file rather than failing it.
@@ -72,7 +95,7 @@ const browserUp = await loadPlaywrightModule()
 // page, not about this helper. The title is the observable channel: `browser action "list"` (and
 // every interaction result) reads `page.title()`, so a title that only a successful interaction
 // can produce is exact, readable evidence that the interaction reached the real DOM.
-const PAGES: Record<string, { type: string; body: string }> = {
+const PAGES: Record<string, { type: string; body: string | Buffer }> = {
     // `#go` re-titles the document with whatever is in `#field`. A `userType` that never arrived
     // leaves the title `form`; a `userClick` that never arrived leaves it `form` as well.
     '/form.html': {
@@ -88,11 +111,41 @@ const PAGES: Record<string, { type: string; body: string }> = {
     },
     // The subresource for the gate pin: served, so a Chromium that reached it is visible in the
     // hit log, and a Chromium that was aborted never appears there.
-    '/style.css': { type: 'text/css', body: 'body{background:#00ff00}' },
+    '/style.css': { type: 'text/css', body: 'body{background:rgb(1,2,3)}' },
+    // The two other asset classes an injected `baseUrl` document loads (R2/F1). The script
+    // writes a flag the report button reads; the image has a 1px natural width.
+    '/script.js': { type: 'application/javascript', body: 'window.__script = true;' },
+    '/img.png': {
+        type: 'image/png',
+        body: Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nWQAAAAASUVORK5CYII=',
+            'base64'
+        )
+    },
     // Served rather than 404'd, so a favicon request cannot silently add an unexpected path to
     // the ledger the subresource pin reads.
     '/favicon.ico': { type: 'image/png', body: '' }
 };
+
+// The injected document for the R2/F1 pin. The click reports the DOM facts each asset class
+// changes, in ONE title: background (stylesheet), naturalWidth (image), and script flag —
+// plus the base URI and the honest opaque address (`about:blank` / `null`). A baseURI-only
+// answer is exactly what this test used to settle for.
+const ASSET_HTML =
+    '<html><head><title>asset-page</title>'
+    + '<link rel="stylesheet" href="style.css">'
+    + '<script src="script.js"></script>'
+    + '</head><body style="margin:0">'
+    + '<img id="img" width="20" height="20" src="img.png">'
+    + '<button id="report" onclick="document.title = JSON.stringify({'
+    + 'bg: getComputedStyle(document.body).backgroundColor, '
+    + "img: document.getElementById('img').naturalWidth, "
+    + 'script: window.__script === true, '
+    + 'base: document.baseURI, '
+    + 'href: location.href, '
+    + 'origin: location.origin'
+    + '})">report</button>'
+    + '</body></html>';
 
 let server: Server | undefined;
 let hits: string[] = [];
@@ -142,6 +195,9 @@ afterAll(async () => {
     // closes it, and killing the server underneath a live Chromium leaves a browser pointed at
     // a dead origin.
     await closeBrowserInstances();
+
+    await rm(LOCAL_DIRECTORY, { recursive: true, force: true });
+    await rm(ESCAPE_STYLESHEET, { force: true });
 
     await new Promise<void>((done) => {
         if (server === undefined) done();
@@ -357,6 +413,273 @@ describe.skipIf(!browserUp)('a real Chromium through the browser tools', () => {
         expect(pngSize(expectPng(media[0]!, 1))).toEqual({ width: 320, height: 240 });
     });
 
+    it('opens a local HTML file, keeps the sibling grant, and drives the page (R1/R3)', { timeout: 60_000 }, async () => {
+        await mkdir(LOCAL_DIRECTORY, { recursive: true });
+        await writeFile(
+            join(LOCAL_DIRECTORY, 'form.html'),
+            '<html><head><title>local form</title><link rel="stylesheet" href="style.css">'
+                + `<link rel="stylesheet" href="../t5-instances-escape.css"></head><body style="margin:0">`
+                + '<input id="field" style="width:120px;height:24px">'
+                + '<button id="go" onclick="document.title=getComputedStyle(document.body).backgroundColor+\':\'+document.getElementById(\'field\').value">go</button>'
+                + '</body></html>',
+            'utf8'
+        );
+        // The sibling grant must let the first stylesheet in and the `../` escape out. The
+        // escape would paint the body red, so the computed colour is real evidence.
+        await writeFile(join(LOCAL_DIRECTORY, 'style.css'), 'body{background-color:#00ff00}', 'utf8');
+        await writeFile(ESCAPE_STYLESHEET, 'body{background-color:#ff0000}', 'utf8');
+
+        // The HTTP base the "HTML after a FILE page" leg needs: the same allowed loopback
+        // spelling every other live pin uses.
+        const { toolset, browsers } = createRecordingTools({ allowedHosts: LOCAL });
+        const file = join(LOCAL_DIRECTORY, 'form.html');
+
+        expect(await call(toolset.browser, { action: 'start', file })).toEqual({
+            id: 'browser-1',
+            url: `file://${file}`,
+            title: 'local form',
+            // The page asked for `../t5-instances-escape.css`, which is outside the granted
+            // directory: the document committed, the sheet did not, and the result names the
+            // rule (the same field the HTTP subresource pin below reads).
+            blockedNavigation:
+                "the browser refused a request this call triggered: a file: request left the active file's own directory; "
+                + "if that request was the navigation itself, the instance is now on the browser's error page, and its "
+                + 'cookies, scroll position, and form state are gone.'
+        });
+        expect(browsers).toHaveLength(1);
+
+        await toolset.userType({ browserId: 'browser-1', selector: '#field', text: 'hello' });
+
+        expect(await toolset.userClick({ browserId: 'browser-1', selector: '#go' })).toEqual({
+            browserId: 'browser-1',
+            clicked: true,
+            url: `file://${file}`,
+            title: 'rgb(0, 255, 0):hello'
+        });
+
+        const media = mediaOf(await toolset.screenshot({ browserId: 'browser-1' } as never));
+
+        expect(media).toHaveLength(1);
+        expectPng(media[0]!, 1);
+
+        // HTML AFTER A FILE DOCUMENT (R2/F1): the file grant is replaced by the safe scope,
+        // the injected document starts on a fresh page, and its baseUrl assets still load.
+        hits = [];
+        expect(
+            await call(toolset.browser, { action: 'navigate', id: 'browser-1', html: ASSET_HTML, baseUrl: `${origin}/` })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: 'asset-page' });
+
+        expect([...new Set(hits)].sort()).toEqual(['/img.png', '/script.js', '/style.css']);
+        expect(await toolset.userClick({ browserId: 'browser-1', selector: '#report' })).toEqual({
+            browserId: 'browser-1',
+            clicked: true,
+            url: 'about:blank',
+            title: JSON.stringify({
+                bg: 'rgb(1, 2, 3)',
+                img: 1,
+                script: true,
+                base: `${origin}/`,
+                href: 'about:blank',
+                origin: 'null'
+            })
+        });
+
+        expect(await call(toolset.browser, { action: 'killAll' })).toEqual({ killed: ['browser-1'] });
+        expect(await call(toolset.browser, { action: 'list' })).toEqual({ instances: [] });
+    });
+
+    it('renders an injected HTML source on a fresh page, and baseUrl assets really load (R2)', { timeout: 60_000 }, async () => {
+        const { toolset } = createRecordingTools({ allowedHosts: LOCAL });
+
+        // The exact DOM the report button writes: the computed background comes from the
+        // stylesheet, `naturalWidth` from the image, the flag from the script, and the base
+        // from the injected `<base>`. The SERVER HIT LEDGER beside it is the request proof —
+        // a document that only has a correct `baseURI` cannot produce either one.
+        const reportFacts = JSON.stringify({
+            bg: 'rgb(1, 2, 3)',
+            img: 1,
+            script: true,
+            base: `${origin}/`,
+            // The document is parsed from memory: its address and origin are the honest
+            // opaque blank ones, not the base URL.
+            href: 'about:blank',
+            origin: 'null'
+        });
+        // Chromium may ask for one image twice (a preload/decode pair), so the ledger is
+        // compared as the SET of paths while the DOM facts above stay exact.
+        const assetHits = (): string[] => [...new Set(hits)].sort();
+
+        hits = [];
+
+        // START with html + baseUrl: the fresh page is the fix for the PNA refusal an
+        // explicit about:blank produced, and all three classes must reach this server.
+        expect(
+            await call(toolset.browser, {
+                action: 'start',
+                html: ASSET_HTML,
+                baseUrl: `${origin}/`,
+                viewport: { width: 320, height: 240 }
+            })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: 'asset-page' });
+
+        expect(assetHits()).toEqual(['/img.png', '/script.js', '/style.css']);
+        expect(await toolset.userClick({ browserId: 'browser-1', selector: '#report' })).toEqual({
+            browserId: 'browser-1',
+            clicked: true,
+            url: 'about:blank',
+            title: reportFacts
+        });
+
+        const media = mediaOf(await toolset.screenshot({ browserId: 'browser-1' } as never));
+
+        expect(media).toHaveLength(1);
+        expectPng(media[0]!, 1);
+
+        // A later navigate with raw HTML and NO base keeps the honest `about:blank` report
+        // and must not fetch a relative asset from anywhere.
+        hits = [];
+        expect(
+            await call(toolset.browser, {
+                action: 'navigate',
+                id: 'browser-1',
+                html: '<html><body><p>next</p></body></html>'
+            })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: '' });
+        expect(hits).toEqual([]);
+
+        // HTML AFTER AN HTTP DOCUMENT: the previous origin must not survive, and the fresh
+        // page must still fetch every relative asset from the configured base.
+        expect(
+            await call(toolset.browser, { action: 'navigate', id: 'browser-1', url: pageUrl('/second.html') })
+        ).toEqual({ id: 'browser-1', url: pageUrl('/second.html'), title: 'second' });
+
+        hits = [];
+
+        expect(
+            await call(toolset.browser, { action: 'navigate', id: 'browser-1', html: ASSET_HTML, baseUrl: `${origin}/` })
+        ).toEqual({ id: 'browser-1', url: 'about:blank', title: 'asset-page' });
+
+        expect(assetHits()).toEqual(['/img.png', '/script.js', '/style.css']);
+        expect(await toolset.userClick({ browserId: 'browser-1', selector: '#report' })).toEqual({
+            browserId: 'browser-1',
+            clicked: true,
+            url: 'about:blank',
+            title: reportFacts
+        });
+        expect(listed(await call(toolset.browser, { action: 'list' }))).toEqual([
+            { id: 'browser-1', url: 'about:blank', title: reportFacts }
+        ]);
+
+        expect(await call(toolset.browser, { action: 'killAll' })).toEqual({ killed: ['browser-1'] });
+    });
+
+    // Symlink creation needs a POSIX host (Windows needs a privilege this suite cannot
+    // assume). This Linux environment runs the real repro, so the skip is disclosed rather
+    // than silently losing the case.
+    it.skipIf(process.platform === 'win32')('refuses symlinks whose real target leaves the file grant (R2/T8)', { timeout: 60_000 }, async () => {
+        const granted = join(LOCAL_DIRECTORY, 'links');
+        const outside = join(LOCAL_DIRECTORY, 'links-outside');
+
+        await rm(granted, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+        await mkdir(join(granted, 'inner'), { recursive: true });
+        await mkdir(outside, { recursive: true });
+        await writeFile(join(granted, 'style.css'), 'body{background-color:rgb(0,128,0)}', 'utf8');
+        await writeFile(join(granted, 'inner', 'border.css'), 'body{border-top:7px solid rgb(0,0,0)}', 'utf8');
+        await writeFile(join(granted, 'inner', 'left.css'), 'body{border-left:9px solid rgb(0,0,0)}', 'utf8');
+        await writeFile(join(outside, 'secret.css'), 'body{background-color:rgb(9,9,9)}', 'utf8');
+        await writeFile(join(outside, 'outside.html'), '<html><body><p>outside</p></body></html>', 'utf8');
+        // An explicitly selected SOURCE whose real target is outside the logical directory.
+        await symlink(join(outside, 'outside.html'), join(granted, 'alias.html'));
+
+        // Inside links: a file and a directory symlink whose real targets stay in the grant.
+        await symlink(join(granted, 'inner', 'border.css'), join(granted, 'inside-link.css'));
+        await symlink(join(granted, 'inner'), join(granted, 'inside-link-dir'));
+        // Escapes: a file symlink and a directory symlink pointing outside.
+        await symlink(join(outside, 'secret.css'), join(granted, 'outside-link.css'));
+        await symlink(outside, join(granted, 'outside-link-dir'));
+
+        const page = join(granted, 'page.html');
+
+        await writeFile(
+            page,
+            '<html><head><title>containment</title>'
+                + '<link rel="stylesheet" href="style.css">'
+                + '<link rel="stylesheet" href="inside-link.css">'
+                + '<link rel="stylesheet" href="inside-link-dir/left.css">'
+                + '<link rel="stylesheet" href="outside-link.css">'
+                + '<link rel="stylesheet" href="outside-link-dir/secret.css">'
+                + '<link rel="stylesheet" href="%2e%2e/links-outside/secret.css">'
+                + '</head><body style="margin:0">'
+                + '<button id="report" onclick="const style=getComputedStyle(document.body);'
+                + 'document.title=style.backgroundColor+\':\'+style.borderTopWidth+\':\'+style.borderLeftWidth">report</button>'
+                + '</body></html>',
+            'utf8'
+        );
+
+        const { toolset } = createRecordingTools();
+
+        try {
+            // The document commits; the three escaping requests do not. `blockedNavigation` is
+            // the report, and it names the rule rather than a host error.
+            expect(await call(toolset.browser, { action: 'start', file: page })).toEqual({
+                id: 'browser-1',
+                url: `file://${page}`,
+                title: 'containment',
+                blockedNavigation:
+                    "the browser refused a request this call triggered: a file: request left the active file's own directory; "
+                    + "if that request was the navigation itself, the instance is now on the browser's error page, and its "
+                    + 'cookies, scroll position, and form state are gone.'
+            });
+
+            // Green is the real stylesheet, 7px/9px are the two INTERNAL symlinks (file and
+            // directory). The escaping sheets would have painted the body rgb(9, 9, 9).
+            expect(await toolset.userClick({ browserId: 'browser-1', selector: '#report' })).toEqual({
+                browserId: 'browser-1',
+                clicked: true,
+                url: `file://${page}`,
+                title: 'rgb(0, 128, 0):7px:9px'
+            });
+
+            // THE TOP-LEVEL SEMANTICS: an escaping SOURCE symlink is refused by the same
+            // rule, never served under a grant of its real (outside) parent. The registry's
+            // start leg reports the HarnessError's own sentence.
+            expect(
+                await messageOf(call(toolset.browser, { action: 'start', file: join(granted, 'alias.html') }))
+            ).toBe("browser refused the page: a file: request left the active file's own directory.");
+        } finally {
+            await toolset.dispose();
+            await rm(granted, { recursive: true, force: true });
+            await rm(outside, { recursive: true, force: true });
+        }
+    });
+
+    it('refuses a missing local file before a browser is paid for (R4)', { timeout: 60_000 }, async () => {
+        const { toolset, browsers } = createRecordingTools();
+        const missing = join(LOCAL_DIRECTORY, 'missing.html');
+
+        expect(await messageOf(call(toolset.browser, { action: 'start', file: missing }))).toBe(
+            `browser "file" does not exist: ${missing}`
+        );
+        // The blank Chromium that the conservative interface opened was CLOSED, and no live
+        // instance was registered.
+        expect(browsers).toHaveLength(1);
+        expect(await call(toolset.browser, { action: 'list' })).toEqual({ instances: [] });
+
+        // On an EXISTING instance the preflight refuses before the goto, so the page is intact.
+        // The FAILED local start consumed `browser-1` (the id space never rewinds), so the
+        // blank instance is `browser-2`.
+        await call(toolset.browser, { action: 'start' });
+        expect(await messageOf(call(toolset.browser, { action: 'navigate', id: 'browser-2', file: missing }))).toBe(
+            `browser "file" does not exist: ${missing}`
+        );
+        expect(listed(await call(toolset.browser, { action: 'list' }))).toEqual([
+            { id: 'browser-2', url: 'about:blank', title: '' }
+        ]);
+
+        expect(await call(toolset.browser, { action: 'killAll' })).toEqual({ killed: ['browser-2'] });
+    });
+
     it('refuses a loopback page before a Chromium is paid for, on both legs', async () => {
         // The DEFAULT posture: no `allowedHosts`, no `allowPrivateHosts`.
         const { toolset, browsers } = createRecordingTools();
@@ -408,7 +731,7 @@ describe.skipIf(!browserUp)('a real Chromium through the browser tools', () => {
             title: 'sub',
             blockedNavigation:
                 'the browser refused a request this call triggered: the address is private or loopback, ' +
-                'which screenshot refuses unless the host is in `allowedHosts`; if that request was the ' +
+                'which browser refuses unless the host is in `allowedHosts`; if that request was the ' +
                 "navigation itself, the instance is now on the browser's error page, and its cookies, " +
                 'scroll position, and form state are gone.'
         });

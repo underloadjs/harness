@@ -971,12 +971,12 @@ a single counter, so the first profile of a session that already holds one task 
 | `tasks` entry **without** `id` | add one task (`text` required, trimmed, max 4000 chars) with the next stable id (`"1"`, `"2"`, …) |
 | `tasks` entry **with** a known `id` | patch that task: `text` and/or `completed`, whichever you send; omitted fields are unchanged |
 | `remove: ["7", "9"]` | remove those ids |
-| `ids: ["4"]` | read named records instead of a page — one id answers in `entry`, several in `entries`; a repeated id is read once, `offset` pages that list, and a read the byte budget cannot pay for in full continues at `offset: page.nextOffset` |
+| `ids: ["4"]` | read named records instead of a page — one id answers in `entry`, several in `entries`; a repeated id is read once, `offset` pages that list, and a read the byte budget cannot pay for in full continues at `offset: page.nextOffset`. A non-mutating, non-empty `ids` read cannot also send `afterId`: the answer returns exactly the records named, so the cursor would be ignored and the pair is refused (`ids: []` remains an ordinary keyset page, and a call that also writes may page its result with `afterId`) |
 | `where: { completed: true }` | equality filter for a list read (`{ field: value }`, AND across the keys), applied BEFORE ordering and paging, so the page and its cursors move over the matching records and `counts` describes the filtered set; it cannot combine with `since` or `ids` |
 | `expects: [{ id, rev }]` | the revisions you READ, one per id this call patches or removes; required for every such write whenever the runtime knows the caller — the lock and its ownership verbs are gone, so this is the only conflict control |
 | `since: <storeRev>` | also return the store events after that revision: `changes`, plus `changesHasMore` / `changesTruncated` / `oldestAvailableRev` / `droppedEvents` (see the change-feed bullet) |
 | `offset` / `limit` | index-page the returned list (limit 1-100, default 20) |
-| `afterId: "12"` | keyset-page it: the records with an id above `"12"`; cannot be combined with `offset` |
+| `afterId: "12"` | keyset-page it: the records with an id above `"12"`; cannot be combined with `offset`, or with a non-mutating, non-empty `ids` read (the named ids are the answer, so the cursor would be ignored; `ids: []` is still a keyset page and a mutating call may still page its result with `afterId`) |
 | `mergeDisjoint: true` | opt-in: apply a stale content patch when the concurrent change touched only fields this patch leaves out — and it belongs to a PATCH, so a call that sends none (a read, a removal, an addition) is refused rather than quietly ignoring it |
 
 ```text
@@ -1948,20 +1948,21 @@ await download({ url: 'https://example.com/a.zip', name: 'release.zip' });
 await download({ url: 'https://example.com/a.zip', path: 'raw/release.zip' });
 // -> toolMedia() envelope:
 //    { content: { url, finalUrl, contentType, kind, name, bytes, declaredBytes?,
-//                 media: 'attached', mediaId, saved, path?, saveError?,
-//                 searchable, note },
+//                 contentEncoding?, media: 'attached', mediaId, saved, path?,
+//                 saveError?, searchable, note },
 //      __toolMedia: [attachment] }
 ```
 
 | Rule | Value |
 |---|---|
-| Size cap | **20 MiB** (`20 * 1024 * 1024` raw, decoded bytes). Checked against `content-length` before the body is touched, then per streamed chunk for a host that lies or declares nothing |
+| Size cap | **20 MiB** (`20 * 1024 * 1024` decoded bytes). Checked against `content-length` before the body is touched, then per streamed chunk for a host that lies or declares nothing |
+| Size report | `declaredBytes` is the `content-length` the host declared — the **wire** size — while `bytes` is the **decoded** body this call delivered. When the host applies a transfer encoding the two differ, and `contentEncoding` names the normalized encoding (`gzip`, `br`, …); it is absent when the host declared none. Neither value is suppressed on a mismatch |
 | Timeout | 60 s for the whole transfer; `context.signal` is honoured, so `toolCancel`/run abort stops the socket instead of only its delivery |
 | Attempts | One; no retry |
 | Redirects | Followed **by hand**, at most 5 hops (the same cap `fetch` uses), and `finalUrl` reports where the bytes came from. Manual is the security requirement: the platform default would resolve a `Location` and connect before this tool could gate it |
 | Address | Absolute `http(s)`, no userinfo, at most 2,048 characters, and a **public** address on the first hop AND on every hop: loopback, `.localhost`, RFC1918, CGNAT, link-local and `169.254.169.254`, IPv6 loopback/ULA and the mapped forms are refused, as is a public NAME whose answer is private (`127.0.0.1.nip.io`). Parity with `fetch`, and the pre-existing behaviour of `fetch`. The limit that stays: with no resolver (no `node:dns`, a lookup error, or a lookup past its own 2 s watchdog) only the address FORM can be checked — a resolver failure is not a security verdict, so the call proceeds, and the tool description says so |
-| Disk | **Saved in the session's downloads folder.** The host supplies that folder (`ToolContext.downloadsDirectory`, from `HarnessConfiguration.downloadsDirectory`; the server supplies the session's own `harness/sessions/<id>/downloads`, deleted with the session by journal `remove()`), `path` is a subpath INSIDE it, and the result's `path` is ABSOLUTE. No folder ⇒ the call refuses BEFORE the transfer; a `path` that is absolute, carries a drive colon, or contains `..` is refused BEFORE the transfer too. A write failure never breaks the download: it lands in `saveError` with `saved: false`, and `note` tells the model the bytes are only in the message. The bytes ALSO ride on the committed `tool` message, so they survive history, snapshot restore and forks |
-| `name` | Optional plain filename, always sanitized (no path separators, no drive colon, ≤200 characters); otherwise the server `content-disposition` or the URL basename, with an extension fallback from the MIME. A `content-disposition` QUOTED string may contain `;` (`filename="report; final.png"` keeps its name), and RFC 5987 `filename*` wins over `filename` |
+| Disk | **Saved in the session's downloads folder.** The host supplies that folder (`ToolContext.downloadsDirectory`, from `HarnessConfiguration.downloadsDirectory`; the server supplies the session's own `harness/sessions/<id>/downloads`, deleted with the session by journal `remove()`), `path` is a subpath INSIDE it, and the result's `path` is ABSOLUTE. No folder ⇒ the call refuses BEFORE the transfer; a `path` that is absolute, carries a drive colon, contains `..`, or names a folder (a trailing separator or a `.` leaf, e.g. `raw/`, `.`) is refused BEFORE the transfer too. A write failure never breaks the download: it lands in `saveError` with `saved: false`, and `note` tells the model the bytes are only in the message. The bytes ALSO ride on the committed `tool` message, so they survive history, snapshot restore and forks |
+| `name` | Optional plain filename, always sanitized (no path separators, no drive colon, ≤200 characters); otherwise the server `content-disposition` or the URL basename. The MIME extension is a **fallback**, added only when the chosen name has no suffix of its own: `CHANGELOG.md` served as `text/plain` stays `CHANGELOG.md`, `hasext.ico` and a long `.webmanifest` suffix are left alone, an extensionless `report` becomes `report.txt`, and a dotfile-style `.env` counts as already suffixed. `name` is the provider/attachment LABEL; `path` is the disk destination and may gain a collision suffix, so the two are not required to be equal. A `content-disposition` QUOTED string may contain `;` (`filename="report; final.png"` keeps its name), and RFC 5987 `filename*` wins over `filename` |
 | `searchable` | Whether `grep` can search the saved file (text and under 1 MiB). A saved JPEG is addressable but not searchable, and `note` says which one the caller holds and to point the file tools at the absolute `path` — a root named EXPLICITLY is walked even when an enclosing `.gitignore` ignores that folder, which is what makes a session download reachable at all |
 
 What the model and the host see are different things, and that split is the

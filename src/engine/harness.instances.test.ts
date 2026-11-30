@@ -221,7 +221,16 @@ describe('registration of the browser-instance family', () => {
         // The positional-binding bug ./harness.ts:7252-7255 warns about would show up here as
         // `browser` carrying `screenshot`'s arguments, so each list is spelled out rather than
         // compared to a sibling row.
-        expect(propertyNames(rowFor(writer, 'browser'))).toEqual(['action', 'id', 'url', 'viewport', 'timeoutMs']);
+        expect(propertyNames(rowFor(writer, 'browser'))).toEqual([
+            'action',
+            'id',
+            'url',
+            'html',
+            'file',
+            'baseUrl',
+            'viewport',
+            'timeoutMs'
+        ]);
         expect(propertyNames(rowFor(writer, 'screenshot'))).toEqual([
             'url',
             'html',

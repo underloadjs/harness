@@ -23,7 +23,7 @@ export const metadata = {
     // identically in the configured description (`./../browser/index.ts` `descriptionFor`), and the
     // manifest carries this copy, so `yarn tools:manifest` has to be re-run when either moves.
     description:
-        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. `browserId` is a live browser instance the `browser` tool opened — the page it is showing, its cookies and its scroll position — and it replaces the render source. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. For the TEXT of a page use `fetch`; for a canvas use `userView` when this harness has canvas tools. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
+        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. The `file` source reads a local .html, .htm, .xhtml, or .svg document. `browserId` is a live browser instance the `browser` tool opened — the page it is showing, its cookies and its scroll position — and it replaces the render source. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. For the TEXT of a page use `fetch`; for a canvas use `userView` when this harness has canvas tools. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
     tags: [
         'browser',
         'screenshot',
@@ -49,7 +49,7 @@ export const metadata = {
             file: {
                 type: 'string',
                 description:
-                    'Path to a local .html/.htm/.xhtml file, relative to the working directory.'
+                    'Path to a local .html/.htm/.xhtml/.svg file, relative to the working directory. Relative same-directory assets remain readable; a same-directory symlink is read only when its real target also stays there.'
             },
 
             // A live `browser` instance to capture instead of rendering a page. It sits in

@@ -21,7 +21,8 @@
 // because the page already exists.
 
 import { describe, expect, it } from 'vitest';
-import { FIT_FAILURE_MESSAGE } from './fit';
+// `screenshot browserId` runs the REAL `fitScreenshot` (through the registry), so the fit
+// sentences below are pinned as literals; the fit module itself is not imported here.
 import { MAX_DOWNLOAD_ATTACHMENT_BYTES } from '../../shared/attachments';
 import { SCREENSHOT_METADATA, createBrowserToolset, createScreenshotTool } from './index';
 import { resolveToolParameters } from '../../core';
@@ -466,12 +467,25 @@ describe('the live capture result (R4)', () => {
         expect(loose.handles[0]!.specs).toEqual([{ type: 'png', scale: 'device' }]);
 
         // With no per-call figure the configuration target is the target — and it does NOT fit,
-        // so the ladder is refused rather than over-fitting the attachment.
+        // so the ladder is refused rather than over-fitting the attachment. R6: 2 000 is below
+        // the profile, so the sentence names `maxBytes`, not the attachment limit.
         const configured = createLiveTools(page, { maxBytes: 2_000 });
 
         await startLive(configured.toolset);
-        expect(await messageOf(captureLive(configured.toolset, { browserId: 'browser-1' }))).toBe(FIT_FAILURE_MESSAGE);
+        expect(await messageOf(captureLive(configured.toolset, { browserId: 'browser-1' }))).toBe(
+            'screenshot could not fit the page under "maxBytes" (2000); raise it or narrow the viewport.'
+        );
         expect(configured.handles[0]!.specs).toEqual(RUNGS);
+
+        // A per-call target BELOW the profile is named with its own number too, and it wins
+        // over the (absent) configuration target — the same effective-target decision the
+        // one-shot path makes in ./screenshot.test.ts.
+        const tight = createLiveTools(page, {});
+
+        await startLive(tight.toolset);
+        expect(await messageOf(captureLive(tight.toolset, { browserId: 'browser-1', maxBytes: 1_500 }))).toBe(
+            'screenshot could not fit the page under "maxBytes" (1500); raise it or narrow the viewport.'
+        );
 
         // An invented target cannot lift the media profile: `clampTarget`'s outer min is what
         // makes a model asking for 500 MiB harmless, and the live path clamps BEFORE the ladder

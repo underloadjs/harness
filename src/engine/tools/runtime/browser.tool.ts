@@ -15,7 +15,7 @@
 export const metadata = {
     name: 'browser',
     description:
-        'Open a dedicated browser instance that stays open across calls and get its id, like "browser-1". Actions: "start" opens one (optionally at a `url`), "navigate" opens a `url` in the instance named by `id`, "list" reports the live ids with their url and title, "kill" closes the instance named by `id`, "killAll" closes every instance this harness owns. With an id in hand, `userClick` and `userType` drive the page and `screenshot` captures it with `browserId`. An instance keeps its page between calls — cookies, scroll position, logged-in state. Only public pages are opened: loopback and private address forms are refused for the page AND for every subresource it loads, and a public name whose address is private is refused too whenever names can be resolved here. The gate judges the address a request asks for, so a page that reaches a private address through a redirect hop is the one thing it cannot see — the url a call reports is the fact, not the url you asked for. An instance is never closed for being idle; the harness closes them when it shuts down. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
+        'Open a dedicated browser instance that stays open across calls and get its id, like "browser-1". Actions: "start" opens one (optionally at a `url`), "navigate" opens a `url` in the instance named by `id`, "list" reports the live ids with their url and title, "kill" closes the instance named by `id`, "killAll" closes every instance this harness owns. With an id in hand, `userClick` and `userType` drive the page and `screenshot` captures it with `browserId`. With "start" or "navigate" you can also pass raw `html` (rendered with `page.setContent` on a fresh `about:blank` page; `baseUrl` may supply the base) or a local `file` ending in .html, .htm, .xhtml, or .svg. A url is http(s) only. An instance keeps its page between calls — cookies, scroll position, logged-in state. Only public pages are opened: loopback and private address forms are refused for the page AND for every subresource it loads, and a public name whose address is private is refused too whenever names can be resolved here. The gate judges the address a request asks for, so a page that reaches a private address through a redirect hop is the one thing it cannot see — the url a call reports is the fact, not the url you asked for. An instance is never closed for being idle; the harness closes them when it shuts down. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
     tags: [
         'browser',
         'browse',
@@ -51,6 +51,21 @@ export const metadata = {
                 type: 'string',
                 description:
                     'With "start": the page to open first. With "navigate": the page to open in the instance. Http(s) only.'
+            },
+            html: {
+                type: 'string',
+                description:
+                    'With "start" or "navigate": raw HTML to render in the instance with page.setContent() on a fresh about:blank page, so no previous origin or base survives.'
+            },
+            file: {
+                type: 'string',
+                description:
+                    'With "start" or "navigate": path to a local .html/.htm/.xhtml/.svg file, relative to the working directory. Relative same-directory assets, and same-directory symlinks whose real target stays there, remain readable; nothing outside that directory does.'
+            },
+            baseUrl: {
+                type: 'string',
+                description:
+                    'With "html" only: absolute http(s) base URL for relative assets. It is not a navigation and does not prove the page\'s origin.'
             },
             viewport: {
                 type: 'object',
