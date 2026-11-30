@@ -336,6 +336,21 @@ export const BUILTIN_TOOL_DESCRIPTORS: readonly BuiltinToolDescriptor[] = [
                     minimum: 1,
                     maximum: 100,
                     description: "Rows in the `list` page, 1-100 (default 5). Each details row carries the tool's full schema, so a page is also byte-budgeted and can carry fewer rows: `page.budgetTruncated` says when it did. Ignored by every other operation."
+                },
+                field: {
+                    type: "string",
+                    description: "details/source only: return ONE top-level field as a bounded byte window instead of the whole row - e.g. \"description\", \"parameters\", \"moduleText\", \"source\", \"dependencies\". An oversized answer names each omitted field in `fieldsWithheld` with its byte size and an executable `fetch` envelope: call `executeTool(fetch.tool, fetch.arguments)` for window 0. A `form: \"json\"` window is JSON text (an object/array field, or a string that is not well-formed UTF-16): concatenate the windows, then `JSON.parse`."
+                },
+                startByte: {
+                    type: "integer",
+                    minimum: 0,
+                    description: "With `field` (details/source): 0-based UTF-8 BYTE offset into the field's text (a string is its own text; any other value is its compact JSON text). Default 0. An offset inside a multi-byte character advances to the next character boundary and `offset` reports the byte used (`offsetAligned: true`); an offset past the end is an error quoting `totalBytes`. Continue with the previous answer's `nextOffset`."
+                },
+                maxBytes: {
+                    type: "integer",
+                    minimum: 1,
+                    maximum: 65536,
+                    description: "With `field` (details/source): most UTF-8 bytes to return, 1-65536 (default 16384). The window is also capped so the answer fits delivery, so `bytes` can be smaller than this. `bytes`, `totalBytes`, `hasMore` and `nextOffset` are UTF-8 bytes of the field text, not characters."
                 }
             },
             required: [

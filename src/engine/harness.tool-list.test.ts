@@ -684,8 +684,16 @@ describe('toolManage list paging', () => {
         // width this currency charges for a quote inside serialized JSON), the D1/D5 wording.
         // Only a DETAILS row carries parameters, so the registry figure above does not move.
         // 147,438 -> 147,646, re-probed against the regenerated ./core/tool-manifest.ts.
+        // D1 bounded inspection (2026-12-01): +1,183 — the SAME document carries the
+        // toolManage row's own `parameters` schema, and that schema gained the three
+        // window arguments (`field`/`startByte`/`maxBytes`) and their prose. The growth is
+        // one details row; the registry figure above does not move because toolList rows
+        // carry no schema. 147,646 -> 148,829, re-probed against the regenerated manifest.
+        // T10 (2026-12-01, F1/F2 correction): +254 — the same `field` property now states
+        // the EXECUTABLE `fetch` envelope and the `form: "json"` concatenate-then-parse
+        // rule. One details row again; 148,829 -> 149,083, re-probed against the manifest.
         // The refusal below is what this pin protects: a bigger document is still refused.
-        expect(wireBytes(unpaged)).toBe(147646);
+        expect(wireBytes(unpaged)).toBe(149083);
         expect(boundToolResult(JSON.stringify(unpaged)).rejected?.reason).toBe('oversized-json');
 
         // THE FIX: the default page is 5 rows, well inside both budgets, and the gate
@@ -701,7 +709,9 @@ describe('toolManage list paging', () => {
             hasMore: true,
             nextOffset: 5
         });
-        expect(wireBytes(page)).toBe(14661);
+        // D1 (2026-12-01): +1,183, then T10's F1/F2 wording +254, the toolManage row's
+        // schema growth recorded above (15,844 -> 16,098).
+        expect(wireBytes(page)).toBe(16098);
         expect(wireBytes(page)).toBeLessThan(MODEL_TOOL_RESULT_BUDGET_BYTES);
 
         const delivered = boundToolResult(JSON.stringify(page));
@@ -773,7 +783,10 @@ describe('toolManage list paging', () => {
             nextOffset: 5,
             budgetTruncated: true
         });
-        expect(wireBytes(forced)).toBe(14688);
+        // D1 (2026-12-01): +1,183, and T10 F1/F2: +254 — the same row's schema growth
+        // again. The page still cuts at 5 rows (the 6th, `records`, does not fit beside
+        // them), so only the carried row's size moved (15,871 -> 16,125).
+        expect(wireBytes(forced)).toBe(16125);
         expect(wireBytes(forced)).toBeLessThanOrEqual(TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES);
 
         // A page short because of `limit` carries no `budgetTruncated`.

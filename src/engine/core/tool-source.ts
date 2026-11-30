@@ -106,6 +106,7 @@ import type * as TypeScriptApi from 'typescript';
 import { HarnessError, toErrorInfo } from '../util';
 import type { Tool, ToolConfiguration, ToolVisibility } from '../types';
 import { createDynamicTool } from './creation';
+import { checkToolSchemaDefinition } from './schema-validation';
 import { normalizeTags, tool } from './tool';
 // Live core namespaces are imported NARROWLY. Importing `./index` here creates a
 // cycle (`index` re-exports this module) that lost the namespace during bundled
@@ -115,6 +116,12 @@ import * as toolApi from './tool';
 import * as discoveryApi from './discovery';
 import * as creationApi from './creation';
 import * as resultBudgetApi from './result-budget';
+// Bounded inspection (D1/D2, 2026-12-01) joins the LIVE core namespace for the same
+// reason the media/text seams do: `toolList`/`toolManage` are compiled from source at
+// startup, so a fresh copy of these helpers would be a CAPTURED dependency and would
+// break the `dependencies: []` contract scripts/check-package-tools.ts pins for every
+// startup entry. The entries import them from `../core` like `modelPayloadBytes`.
+import * as toolInspectApi from './tool-inspect';
 import * as schemaValidationApi from './schema-validation';
 import * as taskApi from './task';
 import * as profileApi from './profile';
@@ -473,6 +480,7 @@ const liveCoreApi = (): Record<string, unknown> => {
         discoveryApi,
         creationApi,
         resultBudgetApi,
+        toolInspectApi,
         schemaValidationApi,
         taskApi,
         profileApi,
@@ -1641,6 +1649,19 @@ const assertToolContract = (definition: Tool): void => {
         } catch {
             throw new HarnessError(`Tool "${definition.name}" parameters must be JSON-serialisable.`);
         }
+
+        // `schema:json` only promises JSON-serialisability. A `type` name outside
+        // the runtime validator's vocabulary is a definition mistake: the gate
+        // would reject every argument and blame the caller. Check it HERE so a
+        // module export, a candidate override, and a host definition all hit the
+        // same registration-time contract.
+        const definitionCheck = checkToolSchemaDefinition(definition.parameters);
+
+        if (!definitionCheck.valid) {
+            throw new HarnessError(
+                `Tool "${definition.name}" parameters ${definitionCheck.message}`
+            );
+        }
     }
 };
 
@@ -1942,6 +1963,17 @@ export const prepareToolCandidate = (
         };
 
         const definition = createDynamicTool(creation, {});
+
+        // D7: `createDynamicTool` intentionally defaults a CREATED tool to
+        // searchable (core is harness-owned). A registration candidate may still
+        // carry an explicit visibility — a runtime update of an existing core name,
+        // or a kernel reload preserving the installed declaration — so apply it
+        // after construction. New model-authored names are refused upstream by the
+        // harness `modelAuthored` policy; this only keeps the shared kernel capable
+        // of representing the rest of the lifecycle.
+        if (candidate.visibility !== undefined) definition.visibility = candidate.visibility;
+        assertToolContract(definition);
+
         // Same body/name can still install different metadata/schema, so the
         // revision covers the full installed contract rather than source alone.
         const revision = revisionOf([

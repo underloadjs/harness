@@ -47,6 +47,7 @@ const moduleFor = (options: {
     description?: string;
     tags?: string[];
     parameters?: Record<string, unknown>;
+    visibility?: 'core' | 'searchable';
     body: string;
 }): string => `
 export const metadata = {
@@ -57,6 +58,11 @@ export const metadata = {
         options.parameters === undefined
             ? '{}'
             : `{ parameters: ${JSON.stringify(options.parameters)} }`
+    },
+    ...${
+        options.visibility === undefined
+            ? '{}'
+            : `{ visibility: ${JSON.stringify(options.visibility)} }`
     }
 };
 
@@ -620,6 +626,61 @@ describe('self-modifying tool kernel', () => {
             moduleText: moduleFor({ name: 'stillWorks', body: "return 'ok';" })
         });
         expect(registered).toMatchObject({ name: 'stillWorks', created: true });
+    });
+
+    // D3: the kernel intentionally accepts a sourcePath + moduleText pair for a
+    // captured snapshot/restore (tool-source.test.ts pins it). The MODEL-FACING
+    // surface must not, because a later reload reads the disk and can silently swap
+    // the implementation the model was told it installed. Every forbidden pair is
+    // refused before a candidate reaches the kernel.
+    it('rejects every conflicting toolRegistry source combination before registration', async () => {
+        const writer = makeHarness();
+        const before = writer.tools.toolRegistry;
+
+        await expect(
+            writer.executeTool('toolRegistry', {
+                sourcePath: 'tools/runtime/toolRegistry.tool.ts',
+                moduleText: moduleFor({ name: 'conflictPathText', body: "return 'x';" })
+            })
+        ).rejects.toThrow(
+            'toolRegistry `sourcePath` and `moduleText` are mutually exclusive: pass exactly one source form.'
+        );
+
+        await expect(
+            writer.executeTool('toolRegistry', {
+                sourcePath: 'tools/runtime/toolRegistry.tool.ts',
+                source: "return 'x';"
+            })
+        ).rejects.toThrow(
+            'toolRegistry `sourcePath` and `source` are mutually exclusive: `sourcePath` is a module entry and `source` is a legacy async function body.'
+        );
+
+        await expect(
+            writer.executeTool('toolRegistry', {
+                moduleText: moduleFor({ name: 'conflictTextBody', body: "return 'x';" }),
+                source: "return 'x';"
+            })
+        ).rejects.toThrow(
+            'toolRegistry `moduleText` and `source` are mutually exclusive: `moduleText` is a full module and `source` is a legacy async function body.'
+        );
+
+        // Nothing was registered or replaced by any rejected call.
+        expect(writer.tools.toolRegistry).toBe(before);
+        expect(writer.tools.conflictPathText).toBeUndefined();
+        expect(writer.tools.conflictTextBody).toBeUndefined();
+    });
+
+    // D9: an empty request used to fall through to the kernel's
+    // `Tool "undefined" requires a sourcePath, moduleText, or legacy source body.`
+    it('names the missing source form for an empty toolRegistry request without mutating state', async () => {
+        const writer = makeHarness();
+        const names = Object.keys(writer.tools);
+
+        await expect(writer.executeTool('toolRegistry', {})).rejects.toThrow(
+            'toolRegistry requires exactly one source form: `sourcePath` (editable file), `moduleText` (full module source), or `source` (legacy async function body).'
+        );
+
+        expect(Object.keys(writer.tools)).toEqual(names);
     });
 
     it('allows replacing built-in and previously reserved names without a special prohibition', async () => {

@@ -5,7 +5,15 @@
 // toolRegistry. This module owns only the model-facing contract; it never writes a
 // file or publishes a definition itself.
 import type { CoreToolMetadata } from '../../core';
-import { modelPayloadBytes } from '../../core';
+import {
+    INSPECTION_DELIVERY_BUDGET_BYTES,
+    INSPECTION_WINDOW_DEFAULT_BYTES,
+    INSPECTION_WINDOW_MAX_BYTES,
+    inspectionFits,
+    inspectionWindow,
+    modelPayloadBytes,
+    withholdFields
+} from '../../core';
 import type { HarnessToolManageParameters, ToolContext } from '../../types';
 
 // Active management surface: inspect source/path, create/update folder entries,
@@ -33,11 +41,40 @@ export const TOOL_MANAGE_NAME = 'toolManage';
 // loop below can stop at one row and the five-row default is a budget decision, not a
 // courtesy.
 //
-// Only `list` pages. `details`/`source`/`path` answer about ONE tool and the
-// mutations return their own receipts, so paging them would move a shape a caller
-// already parses for no benefit. `offset`/`limit` are therefore accepted by the
-// schema (otherwise `additionalProperties: false` rejects a `{operation:"list",
-// limit:5}` call) and applied to `list` only.
+// Only `list` pages by ROW. `details`/`source` answer about ONE tool and the mutations
+// return their own receipts, so a row cursor would move a shape a caller already parses
+// for no benefit. `offset`/`limit` are therefore accepted by the schema (otherwise
+// `additionalProperties: false` rejects a `{operation:"list", limit:5}` call) and
+// applied to `list` only.
+//
+// D1 (2026-12-01): details/source are still unbounded in their CONTENT, which is the
+// separate defect. One `parameters` schema, description, module body or captured
+// dependency can exceed the 32,768-byte delivery cap by itself, and `boundToolResult`
+// REFUSES an oversized JSON document whole (../../core/result-budget.ts:705-740), so
+// `details` and `source` on such a tool answered nothing at all — the `offset`/`limit`
+// the schema declared were inert here, and the refusal's "narrower fields" named an
+// argument this schema did not have.
+//
+// The contract that closes it (implemented by `inspectResultFor` below, wire helpers in
+// ../../core/tool-inspect.ts):
+//   - a row that fits the DELIVERY budget is returned BYTE FOR BYTE as before;
+//   - an oversized row keeps every field it can and WITHHOLDS the largest ones, naming
+//     each in `fieldsWithheld` ({ bytes, form, fetch }) and setting `budgetTruncated`.
+//     A withheld field is ABSENT, never clipped: a preview in `description` would be the
+//     one thing a caller must never mistake for the full description;
+//   - `field` (+ optional `startByte`/`maxBytes`) fetches ONE field as a resumable UTF-8
+//     byte window with `bytes`/`totalBytes`/`hasMore`/`nextOffset`, so every withheld
+//     byte stays recoverable at full fidelity, runtime-only tools and captured
+//     dependencies included. The marker's `fetch` is an EXECUTABLE envelope
+//     (`{ tool, arguments }`): `executeTool(fetch.tool, fetch.arguments)` answers window 0
+//     with no key to strip, so the recovery advice always consists of arguments this
+//     schema declares (T10/F1 — a flat marker failed `additionalProperties: false`).
+//
+// NEW ARGUMENT NAMES, not a second meaning for `offset`/`limit`: `limit` is bounded 1-100
+// for a ROW page (../toolList.tool.ts's schema and this one), and a byte window needs a
+// different bound. `startByte`/`maxBytes` are the names the `read` tool already
+// publishes for a byte window (../../tools/files/read.tool.ts:890-916), so the unit and
+// the alignment rule are the ones a model has already been taught elsewhere.
 //
 // SAME LITERAL DISCIPLINE as ./toolList.tool.ts's `TOOL_LIST_*` constants: the budget is a module-local
 // number strictly under the 32,768-byte delivery cap (the 24 KiB margin
@@ -172,6 +209,29 @@ export const TOOL_MANAGE_METADATA: CoreToolMetadata = {
                 maximum: 100,
                 description:
                     'Rows in the `list` page, 1-100 (default 5). Each details row carries the tool\'s full schema, so a page is also byte-budgeted and can carry fewer rows: `page.budgetTruncated` says when it did. Ignored by every other operation.'
+            },
+            // details/source bounded inspection (D1). These three are the smallest
+            // contract that makes an omitted field recoverable: a projection (`field`)
+            // plus a resumable byte window (`startByte`/`maxBytes`). They are refused on
+            // any other operation rather than silently ignored — an inert `field` on a
+            // `list` call would read as "list this field" and is not one.
+            field: {
+                type: 'string',
+                description:
+                    'details/source only: return ONE top-level field as a bounded byte window instead of the whole row - e.g. "description", "parameters", "moduleText", "source", "dependencies". An oversized answer names each omitted field in `fieldsWithheld` with its byte size and an executable `fetch` envelope: call `executeTool(fetch.tool, fetch.arguments)` for window 0. A `form: "json"` window is JSON text (an object/array field, or a string that is not well-formed UTF-16): concatenate the windows, then `JSON.parse`.'
+            },
+            startByte: {
+                type: 'integer',
+                minimum: 0,
+                description:
+                    'With `field` (details/source): 0-based UTF-8 BYTE offset into the field\'s text (a string is its own text; any other value is its compact JSON text). Default 0. An offset inside a multi-byte character advances to the next character boundary and `offset` reports the byte used (`offsetAligned: true`); an offset past the end is an error quoting `totalBytes`. Continue with the previous answer\'s `nextOffset`.'
+            },
+            maxBytes: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 65536,
+                description:
+                    'With `field` (details/source): most UTF-8 bytes to return, 1-65536 (default 16384). The window is also capped so the answer fits delivery, so `bytes` can be smaller than this. `bytes`, `totalBytes`, `hasMore` and `nextOffset` are UTF-8 bytes of the field text, not characters.'
             }
         },
         required: ['operation'],
@@ -211,6 +271,95 @@ const pageCursorOf = (value: unknown, fallback: number, minimum: number, maximum
     return integer;
 };
 
+// details/source bounding (D1, 2026-12-01). `result` is the runtime's full, detached
+// inspection row; this layer decides whether the MODEL can receive it whole. The row is
+// freshly built by the runtime per call (`toolDetailsFor` / `toolSourceForManage`,
+// ../../harness.ts:3519-3597), so mutating it here cannot reach the registry.
+//
+// THREE ANSWERS, and only the first is a pre-D1 shape:
+//   1. fits the DELIVERY budget + no window arguments -> the row BYTE FOR BYTE (no new
+//      key, no marker, nothing to learn);
+//   2. fits -> unchanged; does NOT fit -> the largest fields are withheld and NAMED
+//      (`fieldsWithheld`, `budgetTruncated`) so the answer is deliverable and every
+//      omitted byte has a named window call;
+//   3. `field` requested -> a resumable UTF-8 byte window envelope, the recovery door
+//      for every withheld field (and a legitimate call for a field that was never
+//      withheld: a caller may prefer a window to a whole schema).
+const inspectResultFor = (
+    operation: 'details' | 'source',
+    values: Record<string, unknown>,
+    result: unknown
+): unknown => {
+    // A runtime refusal is not a row: forward it exactly as the runtime wrote it.
+    if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
+
+    const row = result as Record<string, unknown>;
+    const requestedField = values.field;
+
+    if (requestedField === undefined && values.startByte === undefined && values.maxBytes === undefined) {
+        // Small answers are EXACT — the same rule ../core/result-budget.ts:699-703 applies
+        // to delivery, and the reason every existing details/source assertion in
+        // ./harness.tool-folders.test.ts still sees the shape it pinned.
+        if (inspectionFits(row, INSPECTION_DELIVERY_BUDGET_BYTES)) return row;
+
+        // Oversized: withhold the LARGEST fields, never clip one. A clipped description
+        // in the `description` key is the single thing a caller must not mistake for the
+        // full description; an ABSENT key named in `fieldsWithheld` cannot be misread.
+        withholdFields(row, { operation, name: String(row.name) }, () =>
+            inspectionFits(row, INSPECTION_DELIVERY_BUDGET_BYTES)
+        );
+
+        return row;
+    }
+
+    // `startByte`/`maxBytes` without `field` is a caller mistake, not an inert key: there
+    // is no implicit field for a window to start in. Naming the missing argument is the
+    // recovery (the F14 rule in ../core/result-budget.ts:527-568).
+    if (requestedField === undefined) {
+        throw new Error(
+            'toolManage `startByte`/`maxBytes` window one field and require `field` (details/source only).'
+        );
+    }
+
+    if (typeof requestedField !== 'string' || requestedField.length === 0) {
+        throw new Error(
+            'toolManage `field` must be a non-empty string naming one field of the details/source answer.'
+        );
+    }
+
+    // The field set is the runtime's own row, not a second enum that can drift from it.
+    // A name the row does not carry is refused with the names it does carry, so an
+    // unavailable field (e.g. `moduleText` on a prepared definition, or `parameters` on a
+    // tool with no schema) is a clean, actionable error rather than an empty window.
+    if (!Object.prototype.hasOwnProperty.call(row, requestedField) || row[requestedField] === undefined) {
+        const available = Object.keys(row).filter((key) => row[key] !== undefined);
+
+        throw new Error(
+            `toolManage ${operation} has no field "${requestedField}". Available fields: ${available.join(', ')}.`
+        );
+    }
+
+    // Cursor clamping mirrors `offset`/`limit`: the schema gates the model path, and the
+    // direct-caller path gets the nearest legal window instead of a NaN cursor. An offset
+    // PAST the end is deliberately NOT clamped — ../../core/tool-inspect.ts throws with `totalBytes`,
+    // because an empty window would read as an empty field (../files/read.tool.ts:963-972
+    // makes the same call for `startByte`).
+    const startByte = pageCursorOf(values.startByte, 0, 0, Number.MAX_SAFE_INTEGER);
+    const maxBytes = pageCursorOf(
+        values.maxBytes,
+        INSPECTION_WINDOW_DEFAULT_BYTES,
+        1,
+        INSPECTION_WINDOW_MAX_BYTES
+    );
+
+    return inspectionWindow(
+        { name: String(row.name), field: requestedField },
+        row[requestedField],
+        startByte,
+        maxBytes
+    );
+};
+
 export const execute = (context: ToolContext) => {
     const harness = context.harness;
 
@@ -225,13 +374,45 @@ export const execute = (context: ToolContext) => {
     // `list` branch reads `operation` only, so the paging keys are inert there, and
     // the page is cut below, in the model-facing layer.
     const values = context.parameters ?? { operation: 'list' };
-    const parameters = values as HarnessToolManageParameters;
+
+    // The window arguments belong to details/source and are REFUSED elsewhere. `offset`/
+    // `limit` keep their documented "ignored outside list" behaviour (a caller that
+    // attaches them to `details` gets the same answer it always did), but an ignored
+    // `field` would read as "project this row to one field", which is a different call
+    // than the one this tool would make.
+    if (
+        values.operation !== 'details' &&
+        values.operation !== 'source' &&
+        (values.field !== undefined || values.startByte !== undefined || values.maxBytes !== undefined)
+    ) {
+        throw new Error(
+            'toolManage `field`/`startByte`/`maxBytes` apply to operation "details" or "source" only; use `offset`/`limit` for a "list" page.'
+        );
+    }
+
+    // INTERNAL PROVENANCE (D6). This entry is the model-facing surface, so every
+    // mutation it forwards is model-authored. The marker is stamped on a COPY and
+    // cannot be supplied by the caller: the model schema is closed, and this
+    // assignment overrides anything that arrived. It travels inside `parameters`
+    // so the worker-lane route forwards it to the canonical harness unchanged,
+    // where `acceptTool` enforces the searchable-only policy for new names.
+    const parameters: HarnessToolManageParameters = {
+        ...(values as HarnessToolManageParameters),
+        modelAuthored: true
+    };
     const result = harness.runtime.manageTool(context.agent, parameters);
 
-    // Everything except `list` keeps its existing shape exactly: `details`, `source`,
-    // `path`, `create`, `update`, `reload` and the operator operations are untouched,
-    // and a runtime refusal (anything that is not the `{ tools: [...] }` envelope) is
-    // forwarded as-is rather than paged.
+    // details/source answer about ONE row and can be oversized by themselves (D1): the
+    // bound is applied to the model-facing copy, never to `harness.runtime.manageTool`,
+    // which stays the whole host/RPC surface (../../server/api-reads.ts reads it).
+    if (parameters.operation === 'details' || parameters.operation === 'source') {
+        return inspectResultFor(parameters.operation, values as Record<string, unknown>, result);
+    }
+
+    // Everything else keeps its existing shape exactly: `path`, `create`, `update`,
+    // `reload` and the operator operations are untouched, and a runtime refusal
+    // (anything that is not the `{ tools: [...] }` envelope) is forwarded as-is rather
+    // than paged.
     if (parameters.operation !== 'list') return result;
 
     const listed = result as { tools?: unknown };
@@ -283,6 +464,27 @@ export const execute = (context: ToolContext) => {
     while (rows.length > 1 && modelPayloadBytes(JSON.stringify(paged)) > TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES) {
         rows = rows.slice(0, -1);
         budgetTruncated = true;
+        paged = assemble();
+    }
+
+    // D2 (2026-12-01): THE LONE-ROW DEAD END. The loop above is a no-op on a page of one,
+    // so a single row larger than the page budget used to reach delivery as-is and be
+    // REFUSED whole — which threw away the page, the cursor and every row after it. That
+    // row is now COMPACTED instead of dropped: its largest fields are withheld and NAMED
+    // (`fieldsWithheld` + `budgetTruncated` on the row), the row keeps its name, and
+    // `nextOffset` advances past it, so the walk continues and the omitted bytes stay
+    // reachable through the `fetch` call the marker carries.
+    //
+    // Compaction is the LAST resort on purpose: the loop above first sheds trailing rows,
+    // which loses nothing a cursor cannot recover and keeps every other row whole. This
+    // branch runs only when the page is down to the one row that cannot be shed.
+    if (rows.length > 0 && modelPayloadBytes(JSON.stringify(paged)) > TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES) {
+        budgetTruncated = true;
+        withholdFields(
+            rows[0],
+            { operation: 'details', name: String(rows[0].name) },
+            () => modelPayloadBytes(JSON.stringify(assemble())) <= TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES
+        );
         paged = assemble();
     }
 

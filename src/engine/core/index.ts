@@ -157,6 +157,27 @@ export type {
     ToolSourceLiveDependency,
     ToolSourceRecord
 } from './tool-source';
+// Bounded inspection shared by the two model-facing registry entries (D1/D2,
+// 2026-12-01): the field-withholding projection and the resumable UTF-8 byte window.
+// It lives in `core/` because harness-internal modules resolve to LIVE package modules
+// and are excluded from a candidate's captured `dependencies` (./tool-source.ts:71-78),
+// which is what keeps `toolList`/`toolManage` at `dependencies: []` (the package check
+// and startup record pins). See ./tool-inspect.ts for the wire contract and units.
+export {
+    INSPECTION_DELIVERY_BUDGET_BYTES,
+    INSPECTION_WINDOW_DEFAULT_BYTES,
+    INSPECTION_WINDOW_MAX_BYTES,
+    inspectionFieldText,
+    inspectionFits,
+    inspectionPayloadBytes,
+    inspectionWindow,
+    withholdFields
+} from './tool-inspect';
+export type {
+    InspectionFieldForm,
+    InspectionWindow,
+    InspectionWithheldField
+} from './tool-inspect';
 export {
     DEFAULT_MODEL_CONTEXT_TOKENS,
     MODEL_TOKEN_BYTES,
@@ -182,6 +203,7 @@ export {
     MAX_CREATED_SCHEMA_DEPTH,
     MAX_CREATED_SCHEMA_NODES,
     checkToolSchemaComplexity,
+    checkToolSchemaDefinition,
     resolveToolParameters,
     validateSchemaValue
 } from './schema-validation';

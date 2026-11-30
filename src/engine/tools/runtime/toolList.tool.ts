@@ -5,7 +5,8 @@
 // live harness runtime. The harness owns registry state; replacing this file
 // replaces only the model-facing shape, never the inventory operation.
 import type { CoreToolMetadata } from '../../core';
-import { modelPayloadBytes } from '../../core';
+import { modelPayloadBytes, withholdFields } from '../../core';
+import type { InspectionWithheldField } from '../../core';
 import type { HarnessToolListEntry } from '../../types';
 import type { ToolContext } from '../../types';
 
@@ -65,7 +66,20 @@ export type ToolListFields = 'name' | 'name+description';
 
 // One row. `description` is present only in the default projection, so a
 // `fields: "name"` page contains no empty strings to skip over.
-export type ToolListRow = { name: string; description?: string };
+//
+// A row whose description alone exceeds the page budget is COMPACTED rather than
+// dropped: `description` is ABSENT and named in `fieldsWithheld`, with the byte size
+// and the `toolManage` call that windows it, and `budgetTruncated` marks the row. A
+// caller must never read the absence as the `fields: "name"` projection — that one has
+// no marker — nor as an empty description, which is why the field is never clipped to a
+// preview (the same doctrine ../../core/records.ts:794-807 applies to a withheld record
+// field).
+export type ToolListRow = {
+    name: string;
+    description?: string;
+    fieldsWithheld?: Record<string, InspectionWithheldField>;
+    budgetTruncated?: true;
+};
 
 // The page envelope, modelled on ../core/records.ts:3152-3177 and
 // ../core/knowledge.ts:1762-1789: `offset` is the index this page ACTUALLY starts at
@@ -247,6 +261,29 @@ export const execute = (context: ToolContext) => {
     while (rows.length > 1 && modelPayloadBytes(JSON.stringify(result)) > TOOL_LIST_PAGE_BUDGET_BYTES) {
         rows = rows.slice(0, -1);
         budgetTruncated = true;
+        result = assemble();
+    }
+
+    // THE LONE-ROW DEAD END (D2, 2026-12-01 — the same class as toolManage's list page).
+    // The loop above cannot touch a page of one, so before this branch existed a single
+    // `name+description` row whose description exceeded the page budget was delivered
+    // as-is and REFUSED whole by ../../core/result-budget.ts:705-740: the model lost the
+    // page, the cursor and the tool's name, and `fields: "name"` was the only way back.
+    //
+    // The row is now COMPACTED, not dropped: `description` is withheld and NAMED on the
+    // row (`fieldsWithheld.description` with its byte size, text form and an executable
+    // `fetch` envelope — `executeTool(fetch.tool, fetch.arguments)` is window 0;
+    // `budgetTruncated: true`). The name is kept — it is the key the caller needs to
+    // address the tool again — `nextOffset` advances past the row, and the omitted
+    // description stays recoverable at full fidelity through that marker. A row that fits
+    // is untouched: this branch never runs for a small page.
+    if (rows.length > 0 && modelPayloadBytes(JSON.stringify(result)) > TOOL_LIST_PAGE_BUDGET_BYTES) {
+        budgetTruncated = true;
+        withholdFields(
+            rows[0] as unknown as Record<string, unknown>,
+            { operation: 'details', name: rows[0].name },
+            () => modelPayloadBytes(JSON.stringify(assemble())) <= TOOL_LIST_PAGE_BUDGET_BYTES
+        );
         result = assemble();
     }
 

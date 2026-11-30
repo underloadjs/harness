@@ -19,6 +19,7 @@ import {
     MAX_CREATED_SCHEMA_DEPTH,
     MAX_CREATED_SCHEMA_NODES,
     checkToolSchemaComplexity,
+    checkToolSchemaDefinition,
     resolveToolParameters,
     validateSchemaValue
 } from '../index';
@@ -195,6 +196,142 @@ describe('validateSchemaValue', () => {
         // description/format/$schema are model documentation, not constraints.
         expect(validateSchemaValue({ type: 'string', description: 'x', format: 'uri' }, 'v')).toEqual({
             valid: true
+        });
+    });
+});
+
+describe('checkToolSchemaDefinition', () => {
+    it('accepts every type name the runtime validator implements, including lists', () => {
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                properties: {
+                    nothing: { type: 'null' },
+                    flag: { type: 'boolean' },
+                    nested: { type: 'object' },
+                    list: { type: 'array', items: { type: 'string' } },
+                    ratio: { type: 'number' },
+                    count: { type: 'integer' },
+                    name: { type: 'string' },
+                    either: { type: ['string', 'integer', 'boolean'] },
+                    choice: { oneOf: [{ type: 'number' }, { type: 'null' }] }
+                }
+            })
+        ).toEqual({ valid: true });
+    });
+
+    it('ignores a type-shaped value under a keyword the validator does not enforce', () => {
+        // `$defs` is not part of the runtime vocabulary, so a schema under it is
+        // documentation, not a constraint. The definition gate must not invent
+        // enforcement for extension keywords.
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                $defs: { Bad: { type: 'not-a-real-type' } }
+            })
+        ).toEqual({ valid: true });
+    });
+
+    it('rejects a nested unsupported type with its exact schema path', () => {
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                properties: {
+                    count: { type: 'not-a-real-type' }
+                }
+            })
+        ).toEqual({
+            valid: false,
+            message:
+                'at $.properties.count.type declares unsupported JSON Schema type "not-a-real-type"; supported types are: null, boolean, object, array, number, integer, string.'
+        });
+    });
+
+    it('checks every element of a type list and points at the failing index', () => {
+        expect(checkToolSchemaDefinition({ type: ['string', 'mystery'] })).toEqual({
+            valid: false,
+            message:
+                'at $.type[1] declares unsupported JSON Schema type "mystery"; supported types are: null, boolean, object, array, number, integer, string.'
+        });
+
+        expect(
+            checkToolSchemaDefinition({
+                type: 'string',
+                oneOf: [{ type: 'array', items: { type: 42 as unknown as string } }]
+            })
+        ).toEqual({
+            valid: false,
+            message:
+                'at $.oneOf[0].items.type must be a string or array of strings naming a supported JSON Schema type; supported types are: null, boolean, object, array, number, integer, string.'
+        });
+    });
+
+    it('rejects empty enum and oneOf lists with their exact paths', () => {
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                properties: { choice: { enum: [] } }
+            })
+        ).toEqual({
+            valid: false,
+            message:
+                'at $.properties.choice.enum must contain at least one allowed value; an empty enum rejects every value.'
+        });
+
+        expect(checkToolSchemaDefinition({ oneOf: [] })).toEqual({
+            valid: false,
+            message:
+                'at $.oneOf must contain at least one alternative; an empty oneOf matches no value.'
+        });
+    });
+
+    it('rejects a required name that additionalProperties:false excludes', () => {
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                properties: { present: { type: 'string' } },
+                required: ['missing'],
+                additionalProperties: false
+            })
+        ).toEqual({
+            valid: false,
+            message:
+                'at $.required names "missing", which is not declared in $.properties while additionalProperties is false; every call is rejected.'
+        });
+
+        // The same required name is legal when additionalProperties is NOT false,
+        // because the validator does not enforce an object-valued form.
+        expect(
+            checkToolSchemaDefinition({
+                type: 'object',
+                required: ['extra'],
+                additionalProperties: { type: 'string' }
+            })
+        ).toEqual({ valid: true });
+
+        // And it stays legal when the schema also accepts a non-object: a scalar
+        // skips the object branch, so this declaration is not always uncallable.
+        expect(
+            checkToolSchemaDefinition({
+                type: ['object', 'string'],
+                required: ['extra'],
+                additionalProperties: false
+            })
+        ).toEqual({ valid: true });
+    });
+
+    it('rejects nesting beyond the runtime validator depth with its exact path', () => {
+        // The runtime validator answers "cannot be validated" at depth 25. Build a
+        // chain deeper than that; the gate must name the first unreachable node.
+        let schema: Record<string, unknown> = { type: 'string' };
+
+        for (let level = 0; level < 30; level++) {
+            schema = { type: 'array', items: schema };
+        }
+
+        expect(checkToolSchemaDefinition(schema)).toEqual({
+            valid: false,
+            message: `at ${'$' + '.items'.repeat(25)} is nested deeper than the runtime validator can validate (maximum 24 levels).`
         });
     });
 });

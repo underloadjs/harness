@@ -892,7 +892,13 @@ await check('opt-in web source entries compile and keep source records', async (
     for (const file of WEB_SOURCE_ENTRIES) {
         const name = file.replace(/\.tool\.ts$/, '');
         const sourcePath = `tools/runtime/${file}`;
-        const result = await H.executeTool('toolRegistry', { name, sourcePath });
+        // These rows are HARNESS-OWNED core declarations (`search`/`fetch`) or
+        // opt-in rows registered by the host. A MODEL-facing new core name is now
+        // refused by the shared kernel (D6: model-authored tools are searchable,
+        // core is harness-owned), so this package check uses the trusted host
+        // registration API. The compile/load/record assertions are the same kernel
+        // path; only the model/provenance marker differs.
+        const result = await H.registerTool({ name, sourcePath });
 
         assert.equal(result.name, name);
         assert.equal(result.created, true);

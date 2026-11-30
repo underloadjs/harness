@@ -1317,6 +1317,13 @@ export type HarnessToolRegistrationCandidate = {
     moduleText?: string;
     sourcePath?: string;
     dependencies?: readonly HarnessToolSourceDependency[];
+    // INTERNAL provenance marker set by the model-facing source entries
+    // (tools/runtime/toolRegistry.tool.ts and toolManage.tool.ts). It is not part of
+    // any model-facing schema: the entries build the candidate themselves, so a
+    // model cannot set it. The kernel uses it for the declaration/state policy that
+    // model-authored registrations cannot create or promote a name to `core`
+    // (`core/creation.ts`'s searchable invariant, applied at the shared boundary).
+    modelAuthored?: boolean;
     // An already-constructed definition. It is published as-is (never cloned), so
     // what the host built is what the registry holds.
     definition?: Tool;
@@ -1386,6 +1393,28 @@ export type HarnessToolManageParameters = {
     parameters?: Record<string, unknown>;
     visibility?: ToolVisibility;
     dependencies?: readonly HarnessToolSourceDependency[];
+    // Bounded inspection (D1, 2026-12-01). `details`/`source` ONLY; the model-facing
+    // entry (tools/runtime/toolManage.tool.ts) consumes them, the runtime ignores them.
+    // They mirror the published schema for a host/lane that forwards the same object.
+    //
+    // `field` names ONE top-level field of the inspection answer to fetch as a resumable
+    // byte window instead of the whole row. `startByte` is a 0-based UTF-8 BYTE offset
+    // into that field's canonical text form (a well-formed string is its own text; an
+    // object/array, or a string that is not well-formed UTF-16, is its compact JSON text).
+    // An offset inside a multi-byte character advances to the next boundary and is echoed
+    // with `offsetAligned: true`; an offset past `totalBytes` is an error. `maxBytes` is
+    // 1-65536 (default 16384), also capped so the answer fits delivery. A `form: "json"`
+    // window must be concatenated and then `JSON.parse`d. `offset`/`limit` stay the
+    // `list` row cursor and never window a field; the entry schema carries the
+    // authoritative prose and bounds.
+    field?: string;
+    startByte?: number;
+    maxBytes?: number;
+    // INTERNAL provenance marker stamped by tools/runtime/toolManage.tool.ts before
+    // it delegates to the runtime. A model cannot set it (the tool schema is closed),
+    // and the entry overwrites it, so it cannot be forged through model arguments.
+    // It travels inside `parameters` so the worker-lane route forwards it unchanged.
+    modelAuthored?: boolean;
 };
 
 // Harness-owned, stable tool memory. It survives implementation replacement and

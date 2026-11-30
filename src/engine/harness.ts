@@ -354,6 +354,9 @@ import {
     // Issue 0003: the source record of an already-constructed definition (a shared
     // tool catalogue), derived from captured bytes without re-evaluating the module.
     prepareToolSourceRecord,
+    // Definition schemas are checked at registration by the same helper the created
+    // and compiled paths use, so no route can install an unenforceable `type`.
+    checkToolSchemaDefinition,
     deleteToolSourceFile,
     discoverToolFolderSources,
     readToolSourceFile,
@@ -3217,6 +3220,19 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     `Tool "${definition.name}" parameters must be JSON-serialisable.`
                 );
             }
+
+            // A host-built definition bypasses tool()'s constructor, so the same
+            // schema-definition gate the compiled and function-body paths run is
+            // applied here. Without it, `registerTool({ definition })` and a
+            // configured `tools: { ... }` row could install a schema whose every
+            // call fails and blames the arguments.
+            const definitionCheck = checkToolSchemaDefinition(definition.parameters);
+
+            if (!definitionCheck.valid) {
+                throw new HarnessError(
+                    `Tool "${definition.name}" parameters ${definitionCheck.message}`
+                );
+            }
         }
 
         return {
@@ -3294,6 +3310,24 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         const existing = tools[name];
         const existed = existing !== undefined;
         const replacingCreated = createdToolRecords.has(name);
+
+        // 1b. DECLARATION/STATE POLICY (D6). A model-facing registration may keep an
+        // EXISTING core tool core — replacing the harness's own rows is supported —
+        // but it can never create a new core name or promote a searchable one. The
+        // check runs AFTER prepare (so core declared inside module metadata is seen,
+        // not only a candidate `visibility` argument) and BEFORE every mutation, so
+        // a rejection leaves the registry, budget, source records and enabled set
+        // untouched. Trusted host registrations and snapshot restore carry no
+        // `modelAuthored` marker and keep the historical behaviour.
+        if (
+            intent.modelAuthored === true &&
+            prepared.tool.visibility === 'core' &&
+            existing?.visibility !== 'core'
+        ) {
+            throw new HarnessError(
+                `Tool "${name}" cannot be made core by a model-facing registration: model-authored tools are searchable and core is harness-owned. Keep visibility "searchable", or replace an existing core tool.`
+            );
+        }
 
         // 2. Budget: only a NEW name registered after startup counts. Replacing an
         // existing definition never exhausts the budget.
@@ -3581,6 +3615,9 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         ...(parameters.visibility === undefined
             ? {}
             : { visibility: parameters.visibility }),
+        // The marker rides on the candidate so the shared publish boundary can
+        // enforce the model-authored visibility policy for every manage mutation.
+        ...(parameters.modelAuthored === true ? { modelAuthored: true } : {}),
         ...(sourcePath === undefined ? {} : { sourcePath }),
         ...(moduleText === undefined ? {} : { moduleText }),
         // Captured dependencies belong to moduleText only; a disk path reads its
@@ -3589,6 +3626,71 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             ? { dependencies: parameters.dependencies }
             : {})
     });
+
+    // Metadata inherited by a mutation that does not carry its own. The CURRENT
+    // installed definition is the live contract, so it wins over the persisted
+    // creation record when both exist; the record is the fallback for a source
+    // revision whose name is not currently registered. Parameters are deep-cloned
+    // because `prepareToolCandidate` may store them on the installed definition.
+    //
+    // D5/D7: only the LEGACY function-body forms call this helper — a reload or
+    // update whose `source` is an async body has nowhere to declare
+    // description/tags/schema/visibility. Explicit overrides are copied last and
+    // win. Module forms (disk path or captured moduleText) do NOT use it: their
+    // own metadata is authoritative, so a reload/update publishes the module's
+    // current values instead of masking an edit with the installed ones.
+    type ToolMetadataOverrides = Pick<
+        HarnessToolRegistrationCandidate,
+        'description' | 'tags' | 'parameters' | 'visibility'
+    >;
+
+    const inheritToolMetadata = (
+        name: string | undefined,
+        overrides: ToolMetadataOverrides
+    ): ToolMetadataOverrides => {
+        const definition = name === undefined ? undefined : tools[name];
+        const created = definition === undefined && name !== undefined
+            ? createdToolRecords.get(name)
+            : undefined;
+        const inherited: ToolMetadataOverrides =
+            definition !== undefined
+                ? {
+                      description: definition.description,
+                      tags: [...definition.tags],
+                      ...(definition.parameters === undefined
+                          ? {}
+                          : {
+                                parameters: JSON.parse(
+                                    JSON.stringify(definition.parameters)
+                                ) as Record<string, unknown>
+                            }),
+                      visibility: definition.visibility
+                  }
+                : created !== undefined
+                  ? {
+                        description: created.description,
+                        tags: [...created.tags],
+                        ...(created.parameters === undefined
+                            ? {}
+                            : {
+                                  parameters: JSON.parse(
+                                      JSON.stringify(created.parameters)
+                                  ) as Record<string, unknown>
+                              }),
+                        ...(created.visibility === undefined
+                            ? {}
+                            : { visibility: created.visibility })
+                    }
+                  : {};
+        const merged: ToolMetadataOverrides = { ...inherited };
+
+        if (overrides.description !== undefined) merged.description = overrides.description;
+        if (overrides.tags !== undefined) merged.tags = [...overrides.tags];
+        if (overrides.parameters !== undefined) merged.parameters = overrides.parameters;
+        if (overrides.visibility !== undefined) merged.visibility = overrides.visibility;
+
+        return merged;
+    };
 
     // Persisted create/update target selection. "folder" is the default. A create
     // without a path writes <name>.tool.ts in the LAST configured folder (later
@@ -3918,11 +4020,28 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     // later default update can still target the folder file, while
                     // the captured source record itself stays honest (moduleText,
                     // no sourcePath). A runtime CREATE has no owning file.
+                    //
+                    // D7: a legacy function body carries NO metadata of its own, so
+                    // an UPDATE inherits every omitted field from the live
+                    // definition (description/tags/parameters/visibility). The same
+                    // helper reload uses, so the two lifecycle operations cannot
+                    // drift. Module forms keep their own metadata: they are
+                    // authoritative for an update, and only explicit overrides win.
+                    const inheritedUpdate =
+                        operation === 'update'
+                            ? inheritToolMetadata(values.name, {
+                                  description: values.description,
+                                  tags: values.tags,
+                                  parameters: values.parameters,
+                                  visibility: values.visibility
+                              })
+                            : {};
                     const { result } = acceptTool(
                         hasModule
                             ? manageCandidate(values, undefined, values.moduleText)
                             : {
                                   ...manageCandidate(values),
+                                  ...inheritedUpdate,
                                   source: values.source
                               },
                         {
@@ -4089,13 +4208,28 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     );
                 }
 
+                // D5: only the LEGACY function-body form has nowhere to declare
+                // description/tags/schema/visibility, so its reload must inherit the
+                // live metadata or every rebuild fails the contract. A module form
+                // (disk path or captured moduleText) is authoritative for its own
+                // metadata: reload deliberately re-reads/recompiles it so edited
+                // description/tags/schema take effect. Retaining installed metadata
+                // there would mask the edit and keep validating against a stale
+                // schema.
+                const provenance =
+                    values.modelAuthored === true ? { modelAuthored: true } : {};
+
                 // Disk-backed revisions are re-read deliberately: reload means
                 // "compile what is on disk now". Captured-only revisions reuse the
                 // exact captured bytes so a deleted path cannot silently restore a
                 // different file.
                 if (record.sourcePath !== undefined && sourceStartupSupported) {
                     const { result } = acceptTool(
-                        { name: values.name, sourcePath: record.sourcePath },
+                        {
+                            name: values.name,
+                            ...provenance,
+                            sourcePath: record.sourcePath
+                        },
                         { record: false }
                     );
                     return { ...result, operation, reloaded: true, fromDisk: true };
@@ -4105,6 +4239,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     const { result } = acceptTool(
                         {
                             name: values.name,
+                            ...provenance,
                             moduleText: record.moduleText,
                             ...(record.dependencies.length === 0
                                 ? {}
@@ -4117,7 +4252,12 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
 
                 if (record.source !== undefined) {
                     const { result } = acceptTool(
-                        { name: values.name, source: record.source },
+                        {
+                            name: values.name,
+                            ...inheritToolMetadata(values.name, {}),
+                            ...provenance,
+                            source: record.source
+                        },
                         { record: false }
                     );
                     return { ...result, operation, reloaded: true, fromDisk: false };
@@ -20251,6 +20391,7 @@ export {
     resolveToolParameters,
     validateSchemaValue,
     checkToolSchemaComplexity,
+    checkToolSchemaDefinition,
     MAX_CREATED_SCHEMA_DEPTH,
     MAX_CREATED_SCHEMA_NODES,
     MAX_CREATED_SCHEMA_BYTES,

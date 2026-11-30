@@ -142,10 +142,56 @@ export const execute = async (context: ToolContext) => {
         throw new Error('toolRegistry does not accept a prebuilt definition; pass sourcePath or moduleText.');
     }
 
+    // THE MODEL-FACING SOURCE BOUNDARY (D3/D9). The kernel deliberately accepts
+    // `sourcePath` + `moduleText` together for a captured snapshot/restore (the path
+    // is the resolution identity, the text is the revision bytes — see
+    // core/tool-source.ts `captureModuleCandidate`). Rejecting that pair globally
+    // would break restore, so the exclusivity contract is enforced HERE, before a
+    // candidate exists, and only for the model-facing surface. The same guard turns
+    // an empty request into a named diagnostic instead of a `Tool "undefined"`
+    // fallback from the kernel.
+    const hasSourcePath = parameters.sourcePath !== undefined;
+    const hasModuleText = parameters.moduleText !== undefined;
+    const hasLegacySource = parameters.source !== undefined;
+
+    if (hasSourcePath && typeof parameters.sourcePath !== 'string') {
+        throw new Error('toolRegistry `sourcePath` must be a string.');
+    }
+    if (hasModuleText && typeof parameters.moduleText !== 'string') {
+        throw new Error('toolRegistry `moduleText` must be a string.');
+    }
+    if (hasLegacySource && typeof parameters.source !== 'string') {
+        throw new Error('toolRegistry `source` must be a string (the legacy async function body).');
+    }
+
+    if (hasSourcePath && hasModuleText) {
+        throw new Error(
+            'toolRegistry `sourcePath` and `moduleText` are mutually exclusive: pass exactly one source form.'
+        );
+    }
+    if (hasSourcePath && hasLegacySource) {
+        throw new Error(
+            'toolRegistry `sourcePath` and `source` are mutually exclusive: `sourcePath` is a module entry and `source` is a legacy async function body.'
+        );
+    }
+    if (hasModuleText && hasLegacySource) {
+        throw new Error(
+            'toolRegistry `moduleText` and `source` are mutually exclusive: `moduleText` is a full module and `source` is a legacy async function body.'
+        );
+    }
+    if (!hasSourcePath && !hasModuleText && !hasLegacySource) {
+        throw new Error(
+            'toolRegistry requires exactly one source form: `sourcePath` (editable file), `moduleText` (full module source), or `source` (legacy async function body).'
+        );
+    }
+
     // Build the candidate explicitly instead of forwarding unknown keys: the
     // kernel's accepted surface stays small and a typo cannot be mistaken for an
-    // intended field.
+    // intended field. The `modelAuthored` marker is internal provenance, not a
+    // parameter the model can set: this object is built here, and it tells the
+    // kernel that a new name must stay searchable (D6).
     const candidate: HarnessToolRegistrationCandidate = {
+        modelAuthored: true,
         ...(typeof parameters.name === 'string' ? { name: parameters.name } : {}),
         ...(typeof parameters.description === 'string'
             ? { description: parameters.description }

@@ -560,7 +560,14 @@ const NARROWING_ADVICE: Readonly<Record<string, string>> = {
     glob: '(a smaller `maxResults`, narrower `paths`, or fewer `patterns`)',
     // files: the budget is shared by the whole call, so the fix is a smaller call — the
     // receipts of the other operations are what filled it (tools/files/files.tool.ts).
-    files: '(fewer operations in one call, or a smaller list `limit`)'
+    files: '(fewer operations in one call, or a smaller list `limit`)',
+    // toolManage: `list` pages by `limit`/`offset`; `details`/`source` bound ONE field by
+    // `field` + `startByte`/`maxBytes` (D1, 2026-12-01). Every name here is in that
+    // entry's published schema — the historical "fewer ids, narrower fields" was not.
+    toolManage: '(a smaller `limit` or an `offset` for `list`, or one `field` with `startByte`/`maxBytes`)',
+    // toolList: the page is name+description, so the remedies are fewer rows or the
+    // names-only projection; there is no `ids`/`fields`-narrowing beyond that.
+    toolList: '(a smaller `limit`, or `fields: "name"`)'
 };
 
 // The parenthetical for one refusal: the tool's own advice, or the historical phrase.

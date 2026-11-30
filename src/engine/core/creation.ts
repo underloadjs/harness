@@ -46,7 +46,7 @@
 import { HarnessError, toErrorInfo } from '../util';
 import type { Tool, ToolContext, ToolCreation } from '../types';
 import { tool } from './tool';
-import { checkToolSchemaComplexity } from './schema-validation';
+import { checkToolSchemaComplexity, checkToolSchemaDefinition } from './schema-validation';
 
 // A wire-safe tool name: one letter first, then letters/digits/_/-, at most 64
 // characters. The OpenAI function-name alphabet is the practical constraint.
@@ -171,6 +171,16 @@ export const createDynamicTool = (
 
         if (!complexity.valid) {
             throw new HarnessError(`Tool "${name}" parameters ${complexity.message}.`);
+        }
+
+        // The schema's own `type` declarations must be enforceable by the runtime
+        // gate. Without this, `{ type: "not-a-real-type" }` registers happily and
+        // every later call is blamed on the ARGUMENT (`$ must be of type …`) even
+        // though no value can satisfy it. Reject the schema where it is authored.
+        const definition = checkToolSchemaDefinition(parameters);
+
+        if (!definition.valid) {
+            throw new HarnessError(`Tool "${name}" parameters ${definition.message}`);
         }
     }
 

@@ -2074,6 +2074,66 @@ folders. `persist: "runtime"` is the explicit no-disk mode and cannot combine wi
 `maxCreatedTools`; restart re-scans the folder. Failed writes restore the prior
 bytes (or delete the new file) and surface rollback failure.
 
+**Bounded inspection (D1/D2, 2026-12-01):** a details row carries the whole
+`parameters` schema and `source` carries the module text plus every captured helper, so
+one tool can exceed the 32,768-byte delivery cap by itself; before this change
+`boundToolResult` refused those documents whole (no bytes, no cursor), and a single
+oversized row did the same to a `toolManage list` / `toolList` page. The rule now is
+that the PRODUCER bounds every answer, in the same payload currency the cap is measured
+in (`modelPayloadBytes`), and NOTHING it can produce is refused:
+
+- A LIST page drops whole trailing rows first (24 KiB budget, existing behaviour). If
+  the page is down to one row and is still over budget, that row is **compacted**, not
+  dropped: the largest fields are deleted from the row and named in
+  `fieldsWithheld`, with `{ bytes (UTF-8), form: "text" | "json", fetch: { tool,
+  arguments: { operation, name, field } } }`, and the row carries
+  `budgetTruncated: true`. `fetch` is EXECUTABLE: `executeTool(fetch.tool,
+  fetch.arguments)` answers window 0 verbatim, and the halves are nested because `tool`
+  is not a toolManage parameter — passing the envelope itself must fail the closed
+  schema. The tool `name` is never withheld, and `nextOffset` advances past the row, so
+  every name stays enumerable and the omitted bytes stay reachable. A field is never
+  CLIPPED into its own key — an absent key named in `fieldsWithheld` cannot be mistaken
+  for an empty value. The marker's exact shape:
+
+  ```json
+  "fieldsWithheld": { "parameters": {
+      "bytes": 42255,
+      "form": "json",
+      "fetch": { "tool": "toolManage",
+                 "arguments": { "operation": "details", "name": "hugeSchema", "field": "parameters" } }
+  } }
+  ```
+
+  so `executeTool(fetch.tool, fetch.arguments)` is window 0 — no key to strip. The window
+  answer is `{ name, field, form, offset, offsetAligned?, bytes, totalBytes, hasMore,
+  nextOffset?, text }`.
+- `details` / `source` apply the same rule to the single row, but against the delivery
+  cap itself (no page envelope to reserve for): a row that fits is returned byte for
+  byte with no marker; an oversized row keeps every field it can and names the rest.
+- The recovery door is `toolManage` `field` + `startByte` / `maxBytes` (details/source
+  only; refused on every other operation rather than silently inert). `field` is the
+  row's own top-level key (`description`, `parameters`, `moduleText`, `source`,
+  `dependencies`, …), and the window runs over the field's canonical TEXT form: a
+  well-formed string is its own text, anything else is its compact JSON text. A string
+  that is NOT well-formed UTF-16 is also `form: "json"`: UTF-8 cannot carry a lone
+  surrogate (`TextEncoder` substitutes U+FFFD), while modern `JSON.stringify` escapes it
+  as `\udXXX`, so the window stays lossless down to the exact code unit. A `form:
+  "json"` answer is JSON text — concatenate every window, then `JSON.parse`; a `form:
+  "text"` answer concatenates directly. `offset`, `nextOffset`,
+  `bytes` and `totalBytes` are **UTF-8 bytes**, not characters or UTF-16 units; an
+  offset inside a multi-byte character advances to the next boundary and is echoed with
+  `offsetAligned: true`; an offset past `totalBytes` is an error quoting the total, while
+  exactly at it is a terminal empty window. The answer is `{ name, field, form, offset,
+  bytes, totalBytes, hasMore, nextOffset?, text }`, capped at the delivery budget (a
+  quote-heavy window returns fewer bytes than `maxBytes`), and `hasMore` always implies
+  `nextOffset > offset`, so a walk cannot stall. `bytes` in a marker equals the window's
+  `totalBytes` for the same field, because both count the same canonical text.
+  `offset`/`limit` keep their row meaning for `list` and are NOT the window cursor.
+- The shared implementation is `src/core/tool-inspect.ts` (in `core/` so the two source
+  entries keep `dependencies: []`; `core` resolves live). A Rust port mirrors the wire
+  shape above; the only ordering rule that matters is "largest field first" for
+  deterministic compaction.
+
 ---
 
 ## Session tasks

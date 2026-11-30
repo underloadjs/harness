@@ -80,6 +80,184 @@ const invalid = (message: string): SchemaCheck => ({ valid: false, message });
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// The `type` names THIS validator can actually enforce. `matchesType` compares every
+// other name against `jsonTypeOf(value)`, so an unknown name never matches any
+// value — a declaration mistake that would otherwise make EVERY call fail with an
+// argument-type error. `integer` is the one composite name: it is a finite number
+// with no fractional part.
+const TOOL_SCHEMA_TYPE_NAMES = [
+    'null',
+    'boolean',
+    'object',
+    'array',
+    'number',
+    'integer',
+    'string'
+] as const;
+
+const SUPPORTED_TOOL_SCHEMA_TYPES = TOOL_SCHEMA_TYPE_NAMES.join(', ');
+
+const isSupportedToolSchemaType = (value: string): boolean =>
+    (TOOL_SCHEMA_TYPE_NAMES as readonly string[]).includes(value);
+
+// Whether every value the validator accepts must be an OBJECT. This is the narrow
+// scope in which a `required`/`additionalProperties:false` contradiction is truly
+// unsatisfiable: with a non-object alternative, or with no `type` at all, a scalar
+// value skips the object branch and can still be accepted.
+const isObjectOnlySchemaType = (type: unknown): boolean =>
+    type === 'object' ||
+    (Array.isArray(type) &&
+        type.length > 0 &&
+        type.every((name) => name === 'object'));
+
+// One recognized `type` keyword. A JSON Schema type is a name or a list of names;
+// either form is checked against the validator's vocabulary. The path points at the
+// exact keyword (and array index) so a model can repair the declaration.
+const checkDeclaredTypeKeyword = (type: unknown, path: string): SchemaCheck => {
+    if (Array.isArray(type)) {
+        for (let index = 0; index < type.length; index++) {
+            const name = type[index];
+
+            if (typeof name !== 'string') {
+                return invalid(
+                    `at ${path}.type[${index}] must be a string naming a supported JSON Schema type; supported types are: ${SUPPORTED_TOOL_SCHEMA_TYPES}.`
+                );
+            }
+
+            if (!isSupportedToolSchemaType(name)) {
+                return invalid(
+                    `at ${path}.type[${index}] declares unsupported JSON Schema type ${JSON.stringify(name)}; supported types are: ${SUPPORTED_TOOL_SCHEMA_TYPES}.`
+                );
+            }
+        }
+
+        return VALID;
+    }
+
+    if (typeof type !== 'string') {
+        return invalid(
+            `at ${path}.type must be a string or array of strings naming a supported JSON Schema type; supported types are: ${SUPPORTED_TOOL_SCHEMA_TYPES}.`
+        );
+    }
+
+    if (!isSupportedToolSchemaType(type)) {
+        return invalid(
+            `at ${path}.type declares unsupported JSON Schema type ${JSON.stringify(type)}; supported types are: ${SUPPORTED_TOOL_SCHEMA_TYPES}.`
+        );
+    }
+
+    return VALID;
+};
+
+// SCHEMA-DEFINITION validation (separate from argument validation above and from the
+// complexity gate below). `checkToolSchemaComplexity` answers "is this schema small
+// enough to ship"; this answers "can the runtime gate enforce the declarations this
+// schema makes". It rejects only recognized CONTRADICTIONS the validator would turn
+// into a permanently uncallable tool:
+//
+//   - a `type` name outside the validator's vocabulary;
+//   - an empty `enum` or `oneOf` (the validator matches no value);
+//   - a `required` name absent from `properties` while
+//     `additionalProperties: false` (missing is rejected as required, present is
+//     rejected as extra);
+//   - a schema nested beyond the validator's own depth ceiling.
+//
+// No extension keyword is interpreted, and unknown keywords remain ignored as
+// documented at the top of this file.
+//
+// The walk mirrors the validator's own RECOGNIZED subschema positions:
+// `properties.*`, `items`, and `oneOf[*]`. A nested declaration anywhere else (for
+// example under `$defs` or an object-valued `additionalProperties`) is not a
+// constraint this validator enforces, so it is deliberately not judged here.
+export const checkToolSchemaDefinition = (schema: unknown): SchemaCheck => {
+    const walk = (node: unknown, path: string, depth: number): SchemaCheck => {
+        if (!isPlainObject(node)) return VALID;
+
+        // The runtime walker answers "cannot be validated" at this same ceiling.
+        // Treating it as VALID here let module/host routes install a schema whose
+        // every call fails at the depth guard. The object at this path is the
+        // declaration the runtime cannot evaluate, so name it exactly.
+        if (depth > MAX_VALIDATION_DEPTH) {
+            return invalid(
+                `at ${path} is nested deeper than the runtime validator can validate (maximum ${MAX_VALIDATION_DEPTH} levels).`
+            );
+        }
+
+        if (node.type !== undefined) {
+            const typeCheck = checkDeclaredTypeKeyword(node.type, path);
+            if (!typeCheck.valid) return typeCheck;
+        }
+
+        // An empty set has no accepting member: every call fails regardless of the
+        // argument. Non-empty lists keep their existing exact semantics.
+        if (Array.isArray(node.enum) && node.enum.length === 0) {
+            return invalid(
+                `at ${path}.enum must contain at least one allowed value; an empty enum rejects every value.`
+            );
+        }
+
+        if (Array.isArray(node.oneOf) && node.oneOf.length === 0) {
+            return invalid(
+                `at ${path}.oneOf must contain at least one alternative; an empty oneOf matches no value.`
+            );
+        }
+
+        // `required` and `additionalProperties: false` must agree. The validator
+        // requires every named key, then computes the allowed key set from
+        // `properties` alone, so a required key outside that set makes both the
+        // present and absent OBJECT impossible. Only an object-only `type` makes
+        // that contradiction total: a schema that also accepts non-objects (or
+        // declares no type) can still be called with a scalar, and is preserved.
+        if (
+            node.additionalProperties === false &&
+            isObjectOnlySchemaType(node.type) &&
+            Array.isArray(node.required)
+        ) {
+            const properties = isPlainObject(node.properties) ? node.properties : {};
+
+            for (const key of node.required) {
+                if (typeof key !== 'string') continue;
+                if (Object.prototype.hasOwnProperty.call(properties, key)) continue;
+
+                return invalid(
+                    `at ${path}.required names ${JSON.stringify(key)}, which is not declared in ${path}.properties while additionalProperties is false; every call is rejected.`
+                );
+            }
+        }
+
+        if (isPlainObject(node.properties)) {
+            for (const [key, propertySchema] of Object.entries(node.properties)) {
+                const propertyCheck = walk(
+                    propertySchema,
+                    `${childPath(path, 'properties')}.${key}`,
+                    depth + 1
+                );
+                if (!propertyCheck.valid) return propertyCheck;
+            }
+        }
+
+        if (node.items !== undefined) {
+            const itemsCheck = walk(node.items, childPath(path, 'items'), depth + 1);
+            if (!itemsCheck.valid) return itemsCheck;
+        }
+
+        if (Array.isArray(node.oneOf)) {
+            for (let index = 0; index < node.oneOf.length; index++) {
+                const branchCheck = walk(
+                    node.oneOf[index],
+                    `${childPath(path, 'oneOf')}[${index}]`,
+                    depth + 1
+                );
+                if (!branchCheck.valid) return branchCheck;
+            }
+        }
+
+        return VALID;
+    };
+
+    return walk(schema, '$', 0);
+};
+
 // The JSON type of a runtime value, as a schema would spell it.
 const jsonTypeOf = (value: unknown): string => {
     if (value === null) return 'null';

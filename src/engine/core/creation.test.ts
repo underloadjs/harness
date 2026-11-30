@@ -115,6 +115,40 @@ describe('createDynamicTool', () => {
             'Tool "double" source is longer than 20000 characters; split the work instead.'
         );
     });
+
+    // D4: `schema:json` used to mean "JSON-serialisable", so an unknown `type`
+    // registered and every later call failed with an argument-type message. The
+    // declaration is now rejected where it is authored, with the exact schema path.
+    it('rejects an unenforceable nested type at creation and names its schema path', () => {
+        expect(() =>
+            createDynamicTool({
+                ...creation,
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        count: { type: 'not-a-real-type' }
+                    }
+                }
+            })
+        ).toThrow(
+            'Tool "double" parameters at $.properties.count.type declares unsupported JSON Schema type "not-a-real-type"; supported types are: null, boolean, object, array, number, integer, string.'
+        );
+    });
+
+    it('accepts the supported type-list form and keeps the tool callable', async () => {
+        const made = createDynamicTool({
+            ...creation,
+            parameters: {
+                type: 'object',
+                properties: { value: { type: ['string', 'null'] } },
+                required: ['value']
+            },
+            source: 'return typeof args.value;'
+        });
+
+        await expect(made({ value: 'x' })).resolves.toBe('string');
+        await expect(made({ value: null })).resolves.toBe('object');
+    });
 });
 
 describe('compileToolSource', () => {
