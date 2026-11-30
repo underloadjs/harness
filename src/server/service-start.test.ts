@@ -235,7 +235,17 @@ const TOOL_NAMES = [
     'screenshot',
     'browser',
     'userClick',
-    'userType'
+    'userType',
+    // THE CANVAS ROWS join that tail on 2026-11-30 (canvas-tool spec §12.2): three rows after
+    // the four browser doors, in the kernel's registration order (./harnesses/canvas.ts
+    // `CANVAS_TOOL_NAMES` — 259, 260, 261), LISTED in both opt-in states, and the one family
+    // whose rows do not share one verdict: `canvas`/`userDraw` need only the `canvas` opt-in,
+    // `userView` additionally needs the optional `playwright` package. They are the only canvas
+    // rows over HTTP for the same reason the four above are the only browser rows: the core
+    // block filters the whole `canvas` activation (./harnesses/core.ts).
+    'canvas',
+    'userDraw',
+    'userView'
 ];
 
 const parseSse = (text: string): SessionStreamItem[] => {

@@ -914,6 +914,12 @@ describe('tool description discovery contract', () => {
             // Same reason as in `toolList`: the F2 paging wording of this row answers the
             // `page` tag the spec-mandated `screenshot` tag list put in the vocabulary.
             'page',
+            // `path`: the same two-directional rule again. The 2026-11-30 canvas family's
+            // `userDraw` row advertises the `path` tag (src/engine/tools/canvas/index.ts
+            // `USER_DRAW_TAGS`), the tag vocabulary is derived from every scanned descriptor
+            // rather than from the live registry, and this row's paging wording already says
+            // "path" — the sentence itself is unchanged.
+            'path',
             'process',
             'registry',
             // `session` and `text`: the same two-directional rule as `page` above — the live

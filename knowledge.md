@@ -2,8 +2,29 @@
 
 Plugin-first CLI agent harness. `agent` is the brain, `tool` is an action, `harness` is the loop.
 
-> **Last verified:** 2026-11-29 (browser toolset) for the live-instance half of
-> `configuration.browser`, documented from the code, its suites and one measurement rather than from
+> **Last verified:** 2026-11-30 (canvas toolset) for the retained-vector half of
+> `configuration.canvas`, documented from the code and its suites rather than from the brief — the
+> record is `docs/tasks/2026-11-30-canvas-tool.md` and the claims here are the enforcing lines: the
+> three rows ONE activation registers (`canvas` at order 259, `userDraw` 260, `userView` 261,
+> `src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts`, over ONE registry and ONE router at
+> `src/engine/harness.ts:7423-7479`), the draw receipt that carries NO image
+> (`{ surfaceId, applied, revision, sceneOps, bounds, clipped }`,
+> `src/engine/tools/canvas/instances.ts:995-1005`, pinned by
+> `src/engine/tools/canvas/index.test.ts:424`, `:707` because an attachment there would defeat the
+> duplicate rule the split exists to use), the view whose arguments are deliberately stable and whose
+> summary is a four-field state identity beside a `canvas-1.png` attachment
+> (`src/engine/tools/surface/index.ts:216-253`, `:385-402`), the eight-scene cap and the
+> monotonic-ids and per-canvas queue that make a render depict a committed revision
+> (`src/engine/tools/canvas/instances.ts:90`, `:451`, `:491-499`), the ONE lazy link to Chromium
+> (`src/engine/tools/canvas/render.ts:76`, the dynamic `import` at `:193`) — disclosed as having NO
+> live-browser smoke test, so every rendering claim is pinned against the `render` seam —, the
+> economy that stays the operator's because `DROP_DUPLICATE_CALLS_DEFAULT` is `false`
+> (`src/engine/plugins/context-trimmer.plugin.ts:792`) with BOTH directions pinned by the `DUP-VIEW`
+> family (`src/engine/plugin/context-trimmer.test.ts:6042-6369`), and the server's per-ROW verdict
+> that keeps `userView` `unconfigured` without Playwright while the two drawing rows stay callable
+> (`src/server/harnesses/canvas.ts:269`, `:299`, and the session gate's 403 measured in
+> `src/server/api.test.ts:3842-3880`). Before that, 2026-11-29 (browser toolset) for the
+> live-instance half of `configuration.browser`, documented from the code, its suites and one measurement rather than from
 > a brief — the record is `docs/tasks/2026-11-29-browser-tool.md` and the claims here are the
 > enforcing lines: the four rows ONE activation registers (`screenshot` at order 255 and `browser`
 > 256, `userClick` 257, `userType` 258, `src/engine/tools/runtime/{screenshot,browser,userClick,userType}.tool.ts`),
@@ -1187,6 +1208,7 @@ reach into `src/`.
 - [Web fetch](#web-fetch) — opt-in `fetch`: keyless `native` default, hosted `exa`/`linkup`
 - [Web download](#web-download) — always-registered `download`: 20 MiB bytes as model media, saved in the session's folder, saved in the session folder
 - [Browser toolset](#browser-toolset-one-shot-captures-and-live-instances) — opt-in `browser`: four tools, Chromium pixels, and pages that stay open
+- [Canvas toolset](#canvas-toolset-retained-vector-surfaces-and-why-userdraw-returns-no-image) — opt-in `canvas`: retained vector surfaces, a text-only `userDraw`, and why the view is a SEPARATE tool (whose duplicate-rule economy is an operator switch, off by default)
 
 ### Harness
 - [harness](#harness-1) — Callable execution loop
@@ -4923,6 +4945,231 @@ Cross-references: `src/engine/tools/browser/{index,playwright,instances,fit}.ts`
 `src/engine/tools/browser/screenshot-live.test.ts`,
 `src/engine/tools/browser/instances.smoke.test.ts`, `src/engine/harness.instances.test.ts`,
 `src/server/harnesses/browser.test.ts` / `src/server/workers/capability.test.ts`.
+
+---
+
+## Canvas toolset: retained vector surfaces, and why `userDraw` returns no image
+
+The canvas subsystem is **three tools over one retained vector scene**, behind ONE activation —
+`configuration.canvas` (`src/engine/harness.ts:7423`). `canvas` opens a surface and returns its id
+(`canvas-1`); `userDraw` applies a batch of vector ops to that id and answers with **text**;
+`userView` renders the scene and returns the **image** (`src/engine/tools/canvas/index.ts:330`,
+`:581`, `src/engine/tools/surface/index.ts:299`). The scene is the document and the image is a
+projection of it: the agent authors structured primitives, never markup, so a drawing is readable,
+editable in batches, and testable without a browser. The load-bearing decision is the split itself —
+**the observation is a separate tool** — because the only trimmer rule that can withhold a
+model-used image matches on an identical call fingerprint, and a batch of new ops is never
+identical to the last one. Everything below follows from that sentence.
+
+| Fact | Behaviour |
+|---|---|
+| Wire names / visibility | `canvas`, `userDraw`, `userView` — all three **`searchable`** (never `core`): an opt-in capability whose view call costs seconds is reached through `toolRequest` or a session's `enableAllTools` seed, not declared on every request. |
+| Registration | `src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts`, all three `{ group: 'runtime', activation: 'canvas', mode: 'sync', alwaysDeclared: false, listed: true, sessionBound: true }` at orders **259-261** — the three rows immediately after the browser family's 255-258, because one capability ordered by cost continues in the same place. Zero imports each: the state lives in `harness.runtime.canvas\|userDraw\|userView` (`src/engine/harness.ts:4862`, `:4978`) and in the per-harness registry behind it. `scripts/check-package-tools.ts:144-146` lists the three entries and `:160-162` compiles them, so a missing row is a FAILURE. |
+| One activation, three rows | `case 'canvas': return false` (`src/engine/harness.ts:2044`) — the rows are registered only by the `configuration.canvas` block, over ONE `createCanvasToolset()` closure, ONE `CanvasInstanceRegistry` and ONE `SurfaceRouter`; a host tool of the same wire name wins and the configured operation replaces the entry's description, tags, schema and visibility at registration. The unknown-activation sentence names `canvas` (`:2056`). |
+| Defaults | 8 live canvases per harness (`DEFAULT_CANVAS_MAX_INSTANCES`, floored at 1), 1024 × 768 within `[64, 4096]` per side (`CANVAS_MIN_DIMENSION` / `DEFAULT_CANVAS_MAX_WIDTH`·`_HEIGHT`), background `#ffffff`, 256 ops per call, a scene capped at 4096 ops and 1 MiB serialized, `userView` encoding target 0 (media profile only), render timeout 30 000 ms (`DEFAULT_CANVAS_RENDER_TIMEOUT_MS`, `src/engine/tools/canvas/instances.ts:90-109`, `src/engine/tools/canvas/render.ts:72`). Every bound is read floored and never trusted (`instances.ts:429-438`). |
+| Configuration | `CanvasToolConfiguration` (`src/engine/types/index.ts:4604`): `maxInstances`, `maxWidth`/`maxHeight`, `maxOpsPerCall`, `maxSceneOps`, `maxSceneBytes`, `maxBytes`, `browser` (the DEFAULT rasterizer's launch posture only), `render` (the seam that replaces it). The **configured** metadata carries the configured numbers — the geometry ceilings and the instance cap in the `canvas` description, `maxOpsPerCall` in `ops.maxItems` — so the bounds the model is offered are the bounds this harness enforces (`src/engine/tools/canvas/index.ts:215-232`). `canvas: true` means those defaults; a configured `tools.canvas`/`tools.userDraw`/`tools.userView` wins over the field. |
+| Tags | `canvas`: `canvas`, `draw`, `paint`, `sketch`, `diagram`, `surface`, `instance`, `open`, `visual`. `userDraw` adds the shape vocabulary (`stroke`, `shape`, `path`, `rect`, `circle`, `text`) so a model thinking in shapes finds the tool that draws them. `userView` alone carries `eyes` (`view`, `screen`, `preview`, `observe`, `screenshot`, `visual`) — `screenshot` answers that query for a page, and the two descriptions cross-reference for exactly that reason. |
+
+**The scene is the source of truth.** A canvas is `{ version: 1, width, height, background,
+revision, ops[] }` — an ordered op log whose array order IS z-order — and every successful batch
+appends to it and moves `revision` by exactly 1 (`instances.ts:974-991`). `start` →
+`{ id, width, height, background, revision: 0, ops: 0 }`; `list` → the live entries in insertion
+order with `revision`, `ops` and `startedAt`; `kill` → `{ id, killed: true }`; `killAll` →
+`{ killed: string[] }`; `clear` → `{ id, cleared: true, revision }` with the geometry and background
+kept (`:883-943`). A batch is **atomic**: all ops are validated, the `expects` guard is checked, and
+both scene caps are measured before one op is appended, so an invalid `ops[i]` draws nothing and the
+refusal names the index, the field and the fix (`:728`, `:948-1007`). Out-of-canvas geometry is
+**clipped, not refused** — `clipped: true` plus the batch's clipped `bounds` is how the model sees
+its own mistake and corrects it — and only absurd coordinates (outside `[-1e6, 1e6]`, `:114-115`)
+are refusals. The SVG projection (`svg.ts:740`) is a pure function: a self-contained `<svg
+xmlns=…>` with a background rect, one element per op, `escapeXml` on every text node (`:148`), no
+`<script>`, `<foreignObject>`, `<use>`, `<image>`, `style`, external `href`, `url()` or `@import`,
+and a conservative path grammar (`PATH_COMMANDS`, `:94`) plus a closed colour vocabulary
+(`CANVAS_NAMED_COLORS`, `:66`) so no markup can enter through a field the model wrote. For `text`,
+`y` is the TOP of the glyph box and the renderer emits the baseline at `y + fontSize`.
+
+**The loop, and the three rules it forces.** The intended sequence is
+`canvas start → userDraw → userView → userDraw → userView …`, and it only stays cheap because of
+three coupled rules (`docs/tasks/2026-11-30-canvas-tool.md` §2):
+
+1. **`userDraw` never returns media.** Its result is the receipt of a document mutation —
+   `{ surfaceId, applied, revision, sceneOps, bounds, clipped }` — with no `__toolMedia` key
+   (`instances.ts:995-1005`, pinned by `src/engine/tools/canvas/index.test.ts:424`, `:707`). An
+   image attached there would carry the fingerprint of a batch that is different every time, so
+   every image would survive every trim.
+2. **`userView`'s arguments are stable.** The schema has `surfaceId`, `region`, `maxBytes`,
+   `timeoutMs` and NOTHING volatile — no nonce, no timestamp, no "now" (`surface/index.ts:214-253`,
+   where the absence is commented as load-bearing). Two calls with the same arguments ARE the same
+   view, which is what makes the older one a duplicate.
+3. **No hidden second call.** Nothing auto-appends a view after a draw: an implicit call with a
+   unique fingerprint would defeat the rule the split exists to use, and the extra inference step is
+   the accepted price — one step per observation in exchange for a context that carries the newest
+   view rather than the drawing history.
+
+`userDraw`'s description therefore never says "preview", and `userView`'s says the trim is
+something the harness **may** do (`canvas/index.ts:536-544`, `surface/index.ts:205-211`).
+
+**The economy is CONDITIONAL, and the switch is the operator's.** `dropDuplicateCalls` ships
+**`false`** (`DROP_DUPLICATE_CALLS_DEFAULT`, `src/engine/plugins/context-trimmer.plugin.ts:792`;
+the declared default at `:667-675` and the server's plugin catalogue report the same `false`), with
+`duplicateTurns` `2` protecting the newest N tool turns. So the canvas loop is light **when the
+operator turns that switch on** and correct-but-heavier when it is off — and the flip to a `true`
+default belongs to `docs/tasks/2026-11-15-agentic-loop-context-posture.md`, not to this family.
+Presets do **not** own plugin settings: a shipped card carries an agent team, a toolbox and an
+`environmentTools` list, and `src/server/harnesses/presets.ts` declares no plugin block at all, so
+there is no preset field that could enable the trimmer for canvas cards. The two doors are the
+plugin-settings stores (`docs/plugins.md` "Global enablement — the operator's switch", and the two
+stores in `src/server/plugins.ts` "THE TWO SCOPES"):
+`PATCH /v1/harness/plugins/context-trimmer` moves the **template** every session CREATED AFTER the
+write copies down, and `PATCH /v1/harness/sessions/{id}/plugins/context-trimmer` moves ONE running
+conversation from its next turn, with no idle gate and no rebuild. Both take
+`{ "settings": { "dropDuplicateCalls": true } }`. The trade-off is stated once, plainly: with the
+switch off, every `userView` image a conversation asked for keeps riding the provider context —
+`userDraw` still costs text, so the loop is still the cheap half, but the history of looks is
+retained. With it on, an older identical view is withheld whole (its assistant request entry and its
+results together, nothing deleted from the canonical transcript) and the newest copy stays; a
+different `region` or `maxBytes` is a different fingerprint and is not deduplicated. The behaviour
+is pinned offline — with the setting spelled out in every fixture, because an ambient default would
+test nothing — by the `DUP-VIEW` / `DUP-VIEW-REGION` / `DUP-DRAW` / `NO MEDIA ON DRAW` family in
+`src/engine/plugin/context-trimmer.test.ts:6042-6369`, which also pins the OTHER direction: at the
+shipped defaults the same transcript loses nothing, so "the light loop is opt-in" is a test, not a
+doc claim (`:6338-6368`).
+
+**`region`, `maxBytes`, and one image pipeline.** `userView` returns
+`toolMedia({ surfaceId, revision, width, height }, attachments)` (`surface/index.ts:385-402`): the
+summary is a four-field state identity, not a caption, and the image is the observation. `region`
+crops in canvas pixels and must satisfy `x + width ≤ canvas.width` and `y + height ≤ canvas.height`;
+the refusal quotes the canvas dimensions because they are the only numbers that make the fix obvious
+(`instances.ts:825-850`), and the image comes back at the region's own size. `maxBytes` is an
+encoding TARGET through the SAME formula `screenshot` uses — `clampTarget(caller, configuration,
+profile)` — and the `fitScreenshot` ladder (PNG → 1× PNG → JPEG quality ladder) chooses the format
+and scale (`surface/index.ts:361-364`, `instances.ts:1049-1058`). A canvas **never tiles**: 4096 px
+is under the 16 384 px capture ceiling, so `fullPage: false` is not a preference but arithmetic, and
+v1 returns exactly one attachment. The attachment is built by the helper `screenshot` uses
+(`attachmentFor`, extracted to `src/engine/tools/browser/media.ts:91` so both families produce a
+byte-comparable shape) with the canvas id as the file stem, so a view of `canvas-1` is honestly named
+`canvas-1.png` instead of pretending to be a page capture. A render failure is a `HarnessError`
+sentence — `userView could not render canvas-1 (…)` — because there is no image to return, and it
+never rolls back the drawing that already committed (`instances.ts:859-866`). `tool_result` events
+carry the media descriptor, never base64.
+
+**Lifecycle: cap, ids, one queue per canvas, and what survives what.** A canvas belongs to the
+harness that minted it, and that harness's owner-death paths are the only things that close it —
+the same doctrine as the browser family, with a cheaper resource. `start` at the cap refuses
+naming `kill`/`killAll`; an unknown id gets `canvas has no live instance "canvas-3"; action "start"
+opens one, action "list" reports the live ids.`; a disposed harness refuses `start` outright, and
+refuses an id it once issued with a sentence that does not promise a `start` that would also refuse
+(`instances.ts:152-172`). Ids are monotonic for the life of the harness, so a killed `canvas-2`
+means the next surface is `canvas-3` and a stale id in the model's own transcript can never point at
+a different drawing. Every id-taking op runs on that canvas's own FIFO promise chain
+(`:491-499`): the chain stores a swallowed copy so one rejection cannot poison the tasks behind it,
+a draw after a clear sees the cleared scene, and a **render is queued too** — no draw can interleave
+while a page is open, so the image always depicts a committed revision and never a half-applied
+batch. `kill` is deliberately NOT enqueued: it drains the entry's chain, marks it dead and removes
+it, so a render in flight finishes first; `killAll` runs the kills in parallel because each waits on
+its own chain (`:1069-1089`). Then the three state boundaries, each pinned by
+`src/engine/harness.canvas.test.ts`: `reset()` **keeps** the scenes (the toolset closure is built
+once, and a conversation restart is not a closed document — `canvas clear`/`kill` is the explicit
+canvas reset); `dispose()` **clears** them, through the `harnessDisposers` entry labelled
+`canvas-instances` pushed after the browser one (`src/engine/harness.ts:7440`) — a scene is heap, so
+there is no process-wide killer to call; and the registry is **not snapshot state** —
+`HARNESS_SNAPSHOT_VERSION` stayed at 2 and gained no `canvases` field
+(`src/engine/harness.ts:18200`), a restored harness starts with an empty map
+and re-mints `canvas-1`, and the `userView` images already in the transcript are ordinary tool media
+that persist as history, not as a live surface. There is no idle timer: a canvas is closed by
+`kill`, `killAll`, `dispose()`, or the process ending.
+
+**Chromium is lazy, and only `userView` ever loads it.** `canvas`, `userDraw`, `svg.ts`,
+`instances.ts` and the router never import Playwright, `node:fs`, `node:path`, `node:url` or
+`node:dns` — and that is a gate, not a hope: `src/engine/tools/canvas/laziness.test.ts` walks the STATIC import closure of
+every non-test module under `tools/canvas/` and `tools/surface/` (roots discovered from the directory, so a file added later is
+covered automatically), treats anything nested inside a function as deferred work, pins the whole allowed inventory, and fails on
+a driver or bare-Node edge; the DEFAULT renderer builds `sceneToSvg(...)` and hands it to the existing browser
+engine as `source: { mode: 'html' }` at the viewport of the region or canvas, importing
+`../browser/playwright` through a **non-literal** specifier INSIDE the returned function
+(`render.ts:76`, `:146`, `:193` — and `render.ts` itself reaches only `./svg` plus types, so the
+chain `instances.ts:71 → render.ts → playwright` has exactly one lazy link). The registry builds
+that renderer on first `render`
+(`instances.ts:461-466`), so a canvas-only harness that never looks pays nothing, and a host with no
+`playwright` draws all day and fails only the look, with the engine's own install sentence.
+`canvas.browser` carries the launch posture for that default rasterizer — a canvas-only deployment
+sharing a running Chromium sets `canvas.browser.endpoint` — and `canvas.render` replaces the engine
+entirely, which is the seam the whole offline suite runs on (`CanvasToolConfiguration.render`,
+`src/engine/types/index.ts:4629`). **Disclosed honestly:** the canvas family has NO live-Chromium
+smoke test today (the browser family has two, `playwright.smoke.test.ts` and
+`instances.smoke.test.ts`); the recommended one-off `canvas → rect → userView` smoke of §15 of the
+spec is still not written, so everything pinned about rendering is pinned against the seam.
+
+**Wrong-surface routing: the `user*` verbs and `surfaceId`.** The `user*` family is now multi-surface
+by id: the verb names a HUMAN ACTION, the id names the SURFACE, and a table decides whether the verb
+is legal there. `createSurfaceRouter()` (`src/engine/tools/surface/router.ts`) holds one registry per
+kind — the harness registers both (`src/engine/harness.ts:7363`, `:7442`) so the one-registry-per-kind
+rule is visible at the construction sites — and `resolve(id)` answers three verdicts and nothing else:
+a malformed id names the shape (`"browser-1"`, `"canvas-1"`, `"game-1"`), a `game-N` id is refused as
+reserved and not implemented, and a kind with no registry names the configuration key. `resolve` does
+NOT check that the specific id is live: the typed registry owns that sentence, which is how the
+browser family's exact failures survived the refactor. The capability table
+(`router.ts:80-84`) is `{ browser: pointer 'selector', keyboard ✓, draw ✗, view ✓ }`,
+`{ canvas: pointer 'coordinates', keyboard ✗, draw ✓, view ✓ }`,
+`{ game: pointer 'both', keyboard ✓, draw ✗, view ✓ }`, and the refusals name the kind, the id and
+the tool that owns the job — `userDraw` on `browser-1`: *"drive it with userClick/userType, or
+capture it with screenshot"*; `userView` on `browser-1`: *"capture it with screenshot and
+browserId"*; `userClick` on `canvas-1`: *"use userDraw to place a point or a path"*; `userType` on
+`canvas-1`: *"use userDraw's `text` op"*. `userClick`/`userType` gained `surfaceId` as an ALIAS of
+`browserId` — a root `oneOf` requires exactly one of the two, the body repeats the check for a raw
+`Tool` call, a `browserId` call is byte-identical to 1.x, and the RESULT still reports `browserId`
+even when the caller wrote `surfaceId` (`src/engine/tools/browser/index.ts:1180-1240`). A tool
+factory built WITHOUT a router (a host using the standalone posture) accepts a `surfaceId` only when
+it matches `^browser-[0-9]+$` and says it was built without one. `screenshot` is unchanged: no
+`canvasId` was added, and the two cameras cross-reference each other conditionally, because the two
+activations are independent and a browser-only harness must not advertise a canvas tool.
+
+**Server opt-in: one switch, three rows, two verdicts.** `toolbox.canvas` (`boolean |
+CanvasToolConfiguration`) joins the browser posture everywhere the browser posture lives, and its
+floor is **false, never `sharedToolbox`** — one gate opens three doors and one of them renders
+(`src/server/harnesses/toolbox.ts:998-1008`), so the honest split is not a second switch but a per-ROW
+verdict in the catalogue. `createCanvasCatalogueRows` lists all three rows in BOTH opt-in states, in
+the kernel's order, under their own `Canvas` group, with `sessionBound: true` set unconditionally —
+`canvas` and `userDraw` are `available` whenever the family is enabled, and `userView` alone is
+`unconfigured` with the install hint when Playwright cannot be resolved, reusing the browser family's
+`isPlaywrightInstalled` probe rather than adding a second one (`src/server/harnesses/canvas.ts:114`,
+`:122`, `:269`, `:299`). The rows bypass `entryOf` (which snapshots no `sessionBound`), so the flag
+is the wire value: `session_bound: true` on the list read, `execution.scope: 'session_required'` on
+the detail, and **403** for a sessionless call (`src/server/api.ts`, pinned in
+`src/server/api.test.ts:3842-3880`). Boot mirrors the browser posture exactly — `optionalCanvas`
+validation, `resolveToolbox` reading `source.canvas` so it is not silently dropped, the
+`environmentTools` `some` rule over all three names, a stated list that disagrees with a stated
+posture refusing the card, and the inheritance chain materializing `canvas`
+(`src/server/harnesses/boot.ts:336-372`, `:636-702`); the restore path re-derives the posture the
+same way (`src/server/harnesses/registry.ts:1400-1411`). The shipped live cards state
+`{ browser: true, canvas: true }` (`LIVE_CARD_TOOLBOX`, `src/server/harnesses/presets.ts:206`) and
+state the three canvas names immediately after the four browser doors in each card's
+`environmentTools` list, in kernel order (`:246-263`); `chat` states `canvas: false` in BOTH its
+recorded creation posture and its factory and lists no environment row at all (`:615-665`), because
+boot inherits an UNLISTED family from the deployment floor and only a stated `false` keeps a
+tool-less card from advertising three rows its factory never registers. A lane-hosted session calls all
+three locally: they are in `LOCAL_RUNTIME_METHODS` (`src/server/workers/capability.ts:510-512`) and
+the canvas posture crosses the lane boot wire as the BOOLEAN `LaneToolboxPosture.canvas`
+(`src/server/workers/protocol.ts:150-180`) — a `CanvasToolConfiguration` is a closure-shaped launch
+posture the seam cannot serialize, so a replica rebuilds the three rows from its own defaults with
+the flag set, exactly as the browser posture does (`laneBootPosture`,
+`src/server/workers/capability.ts:484-514`).
+
+Cross-references: `src/engine/tools/canvas/{index,instances,svg,render}.ts`,
+`src/engine/tools/surface/{router,index}.ts`, `src/engine/tools/browser/{media,fit,index}.ts`,
+`src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts` and
+`{userClick,userType}.tool.ts`, `src/engine/harness.ts` (`:2044`, `:4862`, `:7423-7479`),
+`src/engine/types/index.ts` (`:4604`, `:6329`),
+`src/server/harnesses/{canvas,index,toolbox,boot,registry,presets}.ts`,
+`src/server/workers/{capability,lane-worker-loop,protocol}.ts`, the trimmer
+`src/engine/plugins/context-trimmer.plugin.ts` with `docs/plugins.md`,
+`docs/runtime-tools.md` (the activation table and the source layout),
+`docs/tasks/2026-11-30-canvas-tool.md` (the specification this section describes), and the tests
+`src/engine/tools/canvas/{svg,instances,render,index}.test.ts`,
+`src/engine/tools/surface/{router,userView}.test.ts`,
+`src/engine/tools/browser/user-alias.test.ts`, `src/engine/harness.canvas.test.ts`,
+`src/engine/plugin/context-trimmer.test.ts`, `src/server/harnesses/canvas.test.ts` and
+`src/server/workers/capability.test.ts`.
 
 ---
 

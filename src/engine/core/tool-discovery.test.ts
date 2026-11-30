@@ -78,6 +78,9 @@ describe('tools folder consolidation (R7)', () => {
             // The live-instance lifecycle (2026-11-29 browser-instance task). Sorted with
             // the rest of the folder listing (a < b < c).
             'browser.tool.ts',
+            // The canvas lifecycle (2026-11-30 canvas-tool task). Sorted with the rest of the
+            // folder listing: `browser` < `canvas` < `chapters` (`ca` sorts before `ch`).
+            'canvas.tool.ts',
             'chapters.tool.ts',
             'delegate.tool.ts',
             'fetch.tool.ts',
@@ -108,10 +111,14 @@ describe('tools folder consolidation (R7)', () => {
             'toolManage.tool.ts',
             'toolRegistry.tool.ts',
             'toolRequest.tool.ts',
-            // The two interaction tools of the 2026-11-29 live-instance family. Sorted with
-            // the rest of the folder listing (t < u, and `userClick` < `userType`).
+            // The two interaction tools of the 2026-11-29 live-instance family, plus the canvas
+            // family's two verbs (2026-11-30). Sorted with the rest of the folder listing
+            // (t < u, then ASCII upper before lower: `userClick` < `userDraw` < `userType` <
+            // `userView`).
             'userClick.tool.ts',
-            'userType.tool.ts'
+            'userDraw.tool.ts',
+            'userType.tool.ts',
+            'userView.tool.ts'
         ]);
     });
 });
@@ -169,7 +176,14 @@ describe('discoverToolMetadata (R8/R9)', () => {
             'browser',
             'userClick',
             'userType',
+            // The canvas family (2026-11-30 canvas-tool brief §5/§10.6): `order` is the primary
+            // key, so `canvas` (259) lands right after `userType` (258) and before `threadSend`
+            // (260). `userDraw` shares 260 with `threadSend` and sorts after it by the scanner's
+            // label tie-break, and `userView` closes the family at 261.
+            'canvas',
             'threadSend',
+            'userDraw',
+            'userView',
             'threadRead',
             'threadList'
         ]);
@@ -358,7 +372,13 @@ describe('discoverToolMetadata (R8/R9)', () => {
             'browser',
             'userClick',
             'userType',
+            // The canvas family (259/260/261) is a RUNTIME row, so it survives the
+            // `includePresets: false` filter exactly like the browser family does, in the same
+            // registration position: after `userType`, around `threadSend`, before `threadRead`.
+            'canvas',
             'threadSend',
+            'userDraw',
+            'userView',
             'threadRead',
             'threadList'
         ]);
@@ -543,17 +563,17 @@ describe('generated manifest parity (R9)', () => {
     });
 
     it('describes every package entry, and no folder entry', () => {
-        // 35 generated rows: the 34 that shipped before the browser tool (the 29
-        // historical rows including the `download` preset at order 235, plus the
-        // `threadRead` runtime entry at order 265, the `threadDelete` runtime entry
-        // (order 255) that releases a finished conversation (issue 0027), the
-        // `knowledge` runtime entry (order 95, src/tools/runtime/knowledge.tool.ts),
-        // and the `sleep` runtime entry (order 145, src/tools/runtime/sleep.tool.ts))
-        // plus the `screenshot` runtime entry (order 255, activation `browser`,
-        // src/engine/tools/runtime/screenshot.tool.ts), and the three live-instance rows of
-        // the 2026-11-29 browser-instance task (`browser` 256, `userClick` 257, `userType`
-        // 258, same activation, src/engine/tools/runtime/{browser,userClick,userType}.tool.ts).
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(38);
+        // 41 generated rows: the 38 that shipped before the canvas tool (the 29 historical
+        // rows including the `download` preset at order 235, plus the `threadRead` runtime
+        // entry at order 265, the `threadDelete` runtime entry (order 255) that releases a
+        // finished conversation (issue 0027), the `knowledge` runtime entry (order 95,
+        // src/engine/tools/runtime/knowledge.tool.ts), the `sleep` runtime entry (order 145),
+        // the `screenshot` runtime entry (order 255, activation `browser`), and the three
+        // live-instance rows of the 2026-11-29 browser-instance task — `browser` 256,
+        // `userClick` 257, `userType` 258), plus the three canvas rows of the 2026-11-30
+        // canvas-tool brief (`canvas` 259, `userDraw` 260, `userView` 261, activation `canvas`,
+        // src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts).
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(41);
 
         for (const descriptor of BUILTIN_TOOL_DESCRIPTORS) {
             expect(descriptor.origin).toBe('package');

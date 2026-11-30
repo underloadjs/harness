@@ -7,6 +7,7 @@
 
 import type {
     BrowserToolConfiguration,
+    CanvasToolConfiguration,
     Harness,
     HarnessCommandConfiguration,
     HarnessDiagnosticEvent,
@@ -123,6 +124,33 @@ export type HarnessToolboxDefaults = {
     // re-enables the whole family on Chromium defaults rather than guessing a launch
     // posture it cannot receive.
     browser?: boolean | BrowserToolConfiguration;
+    // THE CANVAS FAMILY OPT-IN (2026-11-30 canvas-tool spec §12.3) — the FOURTH environment
+    // row, and the second one whose default is FALSE for the same deployment-dependency
+    // reason. `true` registers `canvas`, `userDraw` and `userView` with the engine's bounds;
+    // an OBJECT is the tool configuration (geometry maxima, `maxInstances`, the scene caps,
+    // `maxBytes`, the rasterizer's launch posture or a `render` seam); `false`/absent
+    // registers nothing. ONE field, THREE tools: the kernel registers all three from it over
+    // one canvas instance registry and one `SurfaceRouter` (../../engine/harness.ts), so this
+    // is not a per-tool switch either — a harness with `canvas` ON and `userDraw` OFF would
+    // hold a surface `canvas` opened that nothing could draw on.
+    //
+    // WHY THE FLOOR IS FALSE, AND WHY IT IS ONE SWITCH FOR A FAMILY THAT IS HALF
+    // DEPENDENCY-FREE. `canvas` and `userDraw` are pure data — a validated op log, a revision
+    // counter — and need NO Chromium at all, so on their own they would be a free row like
+    // `fetch`. `userView` is the family's look door, and its default renderer is a Playwright
+    // SVG rasterizer. Splitting the switch would let a deployment register a `canvas` whose
+    // ids can never be observed, which is the split-registry bug the browser family already
+    // refuses. So: one switch, false by default, and the SERVER reports the split per ROW
+    // instead (./canvas.ts gives `canvas`/`userDraw` an `available` row and `userView` an
+    // `unconfigured` row with the install hint on a headless host) — the capability stays one
+    // decision, and the operator still sees which half actually runs.
+    //
+    // NOT EVERY OBJECT CROSSES A THREAD: `CanvasToolConfiguration` is plain data except
+    // `render`, which is a function. That is why the lane posture (../workers/protocol.ts
+    // `LaneToolboxPosture.canvas`) carries a BOOLEAN and why a restored card (./registry.ts
+    // `recordToolbox`) rebuilds a boolean: a lane replica re-enables the family on the
+    // engine's default bounds rather than guessing a configuration it cannot receive.
+    canvas?: boolean | CanvasToolConfiguration;
     // Extra EDITABLE tool sources, merged after the shared source map (or used alone
     // with `sharedToolbox: false`). Keys are tool names, values package-relative paths.
     extraToolSources?: Readonly<Record<string, string>>;
@@ -505,12 +533,22 @@ export type HarnessPreset = {
 // disabled, and the only one whose rows are one capability: ./browser.ts lists
 // `screenshot`, `browser`, `userClick` and `userType` together, under one verdict, because
 // one `browser` opt-in registers all four.
+// `Canvas` (2026-11-30 canvas-tool spec §12) is the FOURTH environment-backed group, and it
+// joins as its own value rather than folding into 'Browser' even though both need the same
+// opt-in shape: its availability story is the browser family's with ONE row split off. A
+// Browser host either runs all four doors or none; a Canvas host that has no Chromium runs
+// `canvas` and `userDraw` and reports only `userView` unconfigured (./canvas.ts), so a single
+// group verdict would be a lie on one of the two groups. It is default-off like 'Browser',
+// searchable like 'Browser', and it is the second group whose rows are ONE capability:
+// ./canvas.ts lists `canvas`, `userDraw` and `userView` together, under one opt-in, because
+// one `canvas` field registers all three over one instance registry and one surface router.
 export type ToolGroup =
     | 'Package presets'
     | 'Harness tools'
     | 'Web search'
     | 'Web fetch'
     | 'Browser'
+    | 'Canvas'
     | 'Core tools';
 
 // Whether a catalogue entry can actually run on this host.
@@ -545,7 +583,10 @@ export type ToolAvailability = {
 // inside the harness that minted it — running one on the shared server engine does not fail
 // cleanly, it opens a Chromium no session owns. R18 keeps the flag off the core file tools,
 // `search`, and `browser_screenshot`: those have real stateless implementations, which is
-// exactly what a session-less call needs. Listing the harness-owned set is what lets the UI's
+// exactly what a session-less call needs. The three CANVAS rows (`./canvas.ts`) carry the flag
+// too, and WITHOUT an exception: all three (`canvas` included) address a `canvas-N` id in one
+// harness's registry, so the family has no one-shot row the way the browser family has
+// `screenshot`. Listing the harness-owned set is what lets the UI's
 // Tools tab show it and run it against the selected session.
 export type CatalogueEntry = {
     name: string;

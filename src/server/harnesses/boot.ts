@@ -88,8 +88,17 @@ import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness'
 // "does its stated list name ANY of these four?". ./toolbox.ts and ./registry.ts read the
 // same array; restating the names here would let the boot gate and the projection disagree.
 import { BROWSER_TOOL_NAMES } from './browser';
+// THE CANVAS FAMILY'S THREE WIRE NAMES (./canvas.ts), read as ONE unit by the per-card
+// cross-check below, exactly like the four browser names above: one `canvas` opt-in registers
+// `canvas`, `userDraw` and `userView` over one instance registry and one surface router
+// (../../engine/harness.ts), so "does this card want the canvas row?" is "does its stated list
+// name ANY of these three?". ./toolbox.ts (the projection) and ./registry.ts (the restore) read
+// the same array, so the boot gate, the card declaration and the restored posture cannot
+// disagree about which half of the sentence is true.
+import { CANVAS_TOOL_NAMES } from './canvas';
 import type {
     BrowserToolConfiguration,
+    CanvasToolConfiguration,
     HarnessCommandConfiguration,
     HarnessPlugin,
     HarnessPluginMetadata,
@@ -181,6 +190,22 @@ export type HarnessBootPresetConfiguration = {
     // is a boolean), and a restored registry card does the same (./registry.ts
     // `recordToolbox`).
     browser?: boolean | BrowserToolConfiguration;
+    // THE CANVAS ROW (2026-11-30 canvas-tool spec §12.4). Same three states as `browser`, and the
+    // same FALSE fallback for a related-but-different reason: `canvas` and `userDraw` need no
+    // external resource, but `userView` — the family's look door — renders through the optional
+    // `playwright` package, and one switch opens all three doors over one canvas registry. So a
+    // boot card states `canvas: true` for defaults, an OBJECT for the tool configuration
+    // (geometry maxima, `maxInstances`, the scene caps, `maxBytes`, the rasterizer's launch
+    // posture, or the `render` seam), and `false`/omitted for off — and it never inherits
+    // `sharedToolbox`, exactly as the browser row does.
+    //
+    // The object is forwarded UNVALIDATED and by reference into the compiled factory, like
+    // `browser`'s: this seam cannot interpret a canvas configuration, and the engine checks the
+    // bounds it enforces at call time. Its one function member (`render`, the rasterizer seam) is
+    // therefore INLINE-ONLY: a lane replica re-enables the family on the engine's default bounds
+    // rather than receiving a closure (../workers/protocol.ts `LaneToolboxPosture.canvas` is a
+    // boolean), and a restored registry card does the same (./registry.ts `recordToolbox`).
+    canvas?: boolean | CanvasToolConfiguration;
     // EXTRA SOURCES / DEFINITIONS / FOLDERS. REPLACE semantics: a stated map or list (an
     // EMPTY one included) is this card's complete value and replaces the deployment's;
     // omitted inherits it. That is what makes `{}`/`[]` a usable "none for this card"
@@ -308,6 +333,45 @@ const browserStateOf = (value: boolean | BrowserToolConfiguration): string =>
 const browserEnabled = (value: boolean | BrowserToolConfiguration | undefined): boolean =>
     value !== undefined && value !== false;
 
+// THE CANVAS ROW (2026-11-30 canvas-tool spec §12.4) — the mirror image of `optionalBrowser`,
+// and it has to be READ here or it is lost: `resolveToolbox` pulls every other member out by
+// name, so an unhandled `toolbox.canvas` would validate as "unknown", vanish into the returned
+// object, and boot a deployment with the family off while its configuration says otherwise (the
+// same silent-drop class this resolver exists to prevent). A plain object is the TOOL
+// configuration, forwarded VERBATIM and by reference: this seam neither reads nor copies its
+// members, so the geometry caps and the scene bounds survive, and the `render` seam — a function,
+// and therefore an in-process-only fact — survives with them. Anything that is neither a boolean
+// nor a plain object is a typo worth a sentence rather than a harness that silently never
+// registers the three rows.
+const optionalCanvas = (
+    value: unknown,
+    where: string
+): boolean | CanvasToolConfiguration | undefined => {
+    if (value === undefined) return undefined;
+
+    if (typeof value === 'boolean') return value;
+
+    if (isPlainObject(value)) return value as CanvasToolConfiguration;
+
+    throw new Error(
+        `The harness boot configuration ${where} must be true, false, or a canvas configuration object.`
+    );
+};
+
+// The three states spelled out for the contradiction message below, for the `browserStateOf`
+// reason above: `String({})` prints `[object Object]`, which never tells an operator which
+// member to fix.
+const canvasStateOf = (value: boolean | CanvasToolConfiguration): string =>
+    typeof value === 'boolean' ? String(value) : 'a canvas configuration object';
+
+// Whether a stated `canvas` value turns the family ON: stated-and-not-false, the same predicate
+// as `browserEnabled`, and shared by the deployment resolver, the per-card resolver and the
+// signature canonicalizer so "is the family enabled" is one question with one answer. The OBJECT
+// form is an opt-in — it is a configuration, not an absence — so a boolean compare would call
+// `canvas: { maxInstances: 4 }` a contradiction and refuse a valid card.
+const canvasEnabled = (value: boolean | CanvasToolConfiguration | undefined): boolean =>
+    value !== undefined && value !== false;
+
 // Positive safe integer (or Infinity). `createToolboxHarness` forwards the value to the
 // kernel, but a boot declaration is compiled BEFORE a harness exists, so an invalid budget
 // would otherwise surface only on the first session — after the listener is already up.
@@ -404,6 +468,13 @@ const resolveToolbox = (value: unknown): HarnessToolboxDefaults => {
     // and a card that later states `sharedToolbox: true` must not inherit an invented
     // `browser: false` that outranks its own statement.
     const browser = optionalBrowser(source.browser, 'toolbox.browser');
+    // THE CANVAS ROW IS READ HERE OR IT IS LOST, exactly like `browser` above (§12.4): every
+    // other member is pulled out by name, and an unhandled `toolbox.canvas` would disappear into
+    // the returned object while the deployment ran with the family off. It is NOT materialized to
+    // a boolean the way `sharedToolbox` is — the family's own default is already false, so an
+    // absent member means "the host stated nothing", and inventing `canvas: false` here would let
+    // a boot-level false outrank a card that states the family itself.
+    const canvas = optionalCanvas(source.canvas, 'toolbox.canvas');
     const maxIterations = optionalMaxIterations(source.maxIterations, 'toolbox.maxIterations');
     const extraToolSources = optionalStringMap(source.extraToolSources, 'toolbox.extraToolSources');
     const extraTools = optionalToolMap(source.extraTools, 'toolbox.extraTools');
@@ -414,6 +485,9 @@ const resolveToolbox = (value: unknown): HarnessToolboxDefaults => {
         ...(websearch === undefined ? {} : { websearch }),
         ...(webfetch === undefined ? {} : { webfetch }),
         ...(browser === undefined ? {} : { browser }),
+        // Same stated-or-absent rule as the browser row one line above: an absent `canvas` is not
+        // materialized, so a card's own statement still outranks an unstated deployment floor.
+        ...(canvas === undefined ? {} : { canvas }),
         ...(maxIterations === undefined ? {} : { maxIterations }),
         ...(extraToolSources === undefined ? {} : { extraToolSources }),
         ...(extraTools === undefined ? {} : { extraTools }),
@@ -484,6 +558,22 @@ const resolvePresetDeclaration = (
               )
         : undefined;
     const cardBrowser = statedBrowser ?? recordedBrowser;
+    // THE CANVAS FAMILY, resolved by the same three reads (§12.4). `statedCanvas` is the boot
+    // card's own statement; `recordedCanvas` is a SHIPPED card's recorded `creation.toolbox`
+    // posture — the map ./registry.ts `rebuildToolboxOf` prefers over the deployment floor — and
+    // reading it here is what stops a deployment that boots `toolbox.canvas: true` from
+    // INHERITING the family onto a card whose factory never registers it (the tool-less `chat`
+    // card). Only a PROFILED creation counts, and the value goes through the SAME validator, so
+    // an OBJECT posture keeps its configuration instead of collapsing to a boolean.
+    const statedCanvas = optionalCanvas(source.canvas, `${where}.canvas`);
+    const recordedCanvas =
+        source.creation !== undefined && isPlainObject(source.creation) && source.creation.factory === 'profiled'
+            ? optionalCanvas(
+                  isPlainObject(source.creation.toolbox) ? source.creation.toolbox.canvas : undefined,
+                  `${where}.creation.toolbox.canvas`
+              )
+        : undefined;
+    const cardCanvas = statedCanvas ?? recordedCanvas;
     // THE REGISTRATION KNOBS FOLLOW THE SAME OMITTED/STATED RULE (empty-vs-omitted above):
     // a stated map/list replaces the deployment's (an EMPTY one clears it), an omitted one
     // inherits it. Resolving the inheritance HERE is what keeps the recorded card posture
@@ -533,6 +623,17 @@ const resolvePresetDeclaration = (
         statedEnvironment === undefined
             ? undefined
             : BROWSER_TOOL_NAMES.some((row) => statedEnvironment.includes(row));
+    // THE CANVAS FAMILY (§12.4): the same authoritative-list rule with the same `some` reading —
+    // a card that lists ANY of `canvas` / `userDraw` / `userView` is a card whose factory must
+    // have had `canvas` on, because the kernel registers all three together from that one field
+    // over one canvas registry and one surface router (../../engine/harness.ts, and ./toolbox.ts
+    // `declaredToolboxNames` projects exactly the same array). Reading only `canvas` would let a
+    // card declare `environmentTools: ['userView']` beside `canvas: false` and ship a row its
+    // factory never registers.
+    const wantsCanvasRows =
+        statedEnvironment === undefined
+            ? undefined
+            : CANVAS_TOOL_NAMES.some((row) => statedEnvironment.includes(row));
 
     // A contradictory pair is a configuration bug with two possible "winners"; refuse it
     // rather than persist a card whose declaration and factory disagree.
@@ -579,6 +680,27 @@ const resolvePresetDeclaration = (
         );
     }
 
+    // THE SAME CONTRADICTION RULE FOR THE CANVAS FAMILY (§12.4), with the same three-state
+    // comparison: `canvas: { maxInstances: 4 }` ENABLES the rows, so pairing it with an
+    // `environmentTools` that omits them is a contradiction, and `canvas: false` beside a list
+    // that NAMES one of them is the other way round. The compared value is `cardCanvas` — the
+    // top-level statement OR the card's recorded `creation.toolbox` posture — because a card that
+    // rebuilds through a recorded map must not be allowed to declare a row that map turns off.
+    // ONE POSTURE, THREE NAMES, ONE COMPARISON: `canvas` is a single switch, so the family is
+    // checked as a unit; a per-name comparison would invent three postures the kernel does not
+    // have. The sentence names `CANVAS_TOOL_NAMES` explicitly, like the browser one does.
+    if (
+        wantsCanvasRows !== undefined &&
+        cardCanvas !== undefined &&
+        canvasEnabled(cardCanvas) !== wantsCanvasRows
+    ) {
+        throw new Error(
+            `The harness boot configuration ${where} ("${name}") sets canvas to ${canvasStateOf(cardCanvas)} but its environmentTools ${
+                wantsCanvasRows ? 'lists' : 'does not list'
+            } the canvas rows (${CANVAS_TOOL_NAMES.map((row) => `"${row}"`).join(', ')}). State the row once: list all three canvas rows in environmentTools when canvas is enabled, or omit the canvas override.`
+        );
+    }
+
     // THE INHERITANCE CHAIN, resolved once and materialized. A stated row list wins, then a
     // stated per-card boolean, then the deployment's explicit boolean, then the card's OWN
     // effective shared flag — which is why `sharedToolbox: false` with no row statement
@@ -605,6 +727,19 @@ const resolvePresetDeclaration = (
         wantsBrowserRows === false
             ? false
             : cardBrowser ?? bootToolbox.browser ?? wantsBrowserRows ?? false;
+    // THE CANVAS CHAIN (§12.4): the identical shape, and the identical three reasons — a FALSE
+    // floor rather than `sharedToolbox` (a shared toolbox does not imply the optional
+    // `playwright` package one of these rows needs), an inherited OBJECT kept as the card's value
+    // so a deployment's `canvas: { maxWidth: 2048 }` reaches the compiled factory instead of
+    // collapsing to `true`, and an explicit list that names NONE of the three canvas rows
+    // forcing `false` even under a canvas-on deployment. `cardCanvas` rather than `statedCanvas`
+    // is the second link so a shipped card's recorded `creation.toolbox` outranks the floor —
+    // which is what keeps `chat` off the family on a canvas-on deployment while the seven live
+    // cards (which record `canvas: true`) keep it whatever the floor says.
+    const canvas: boolean | CanvasToolConfiguration =
+        wantsCanvasRows === false
+            ? false
+            : cardCanvas ?? bootToolbox.canvas ?? wantsCanvasRows ?? false;
 
     const toolbox: HarnessToolboxDefaults = {
         sharedToolbox,
@@ -615,6 +750,11 @@ const resolvePresetDeclaration = (
         // places that need a boolean (the lane wire and the boot signature's advanced
         // branch) ask `browserEnabled` rather than comparing to `true`.
         browser,
+        // MATERIALIZED like `browser` directly above (never `undefined`), with the same caveat:
+        // it may hold a configuration OBJECT, and the two consumers that need a boolean — the lane
+        // wire (../workers/protocol.ts `LaneToolboxPosture.canvas`) and the boot signature's
+        // advanced branch — ask `canvasEnabled` rather than comparing to `true`.
+        canvas,
         ...(maxIterations === undefined ? {} : { maxIterations }),
         // PROVIDED (EVEN EMPTY) REPLACES; OMITTED INHERITS. A spread of the boot map here
         // would make an explicit `{}` a no-op, which is the same empty-vs-omitted ambiguity.
@@ -960,7 +1100,8 @@ export const resolveHarnessBootConfiguration = (
 // therefore hashes the RESOLUTION facts, through the same helpers the compiler uses:
 //   - an omitted list and an empty list for `presets`/`plugins`/`commands` are one empty list;
 //   - `toolbox` is materialized (sharedToolbox/websearch/webfetch are explicit booleans,
-//     `browser` is stated as enabled-or-posture, so `{}`, `{sharedToolbox:false}` and
+//     `browser` and `canvas` are each stated as enabled-or-posture, so `{}`,
+//     `{sharedToolbox:false}` and
 //     `{sharedToolbox:false, websearch:false, webfetch:false}` are one posture, while
 //     `{sharedToolbox:true}` still differs);
 //   - a preset hashes its effective declaration (so `environmentTools: ['search']` and
@@ -1047,6 +1188,22 @@ const canonicalBrowserOf = (value: boolean | BrowserToolConfiguration | undefine
     return isPlainObject(posture) && Object.keys(posture).length === 0 ? true : posture;
 };
 
+// The canvas row in canonical form, by the SAME rule and for the SAME reason (B7): the two
+// spellings of "off" (`absent`, `false`) and the two spellings of "on with defaults" (`true`,
+// `{}`) each hash ONCE, while a populated configuration keeps its sorted-key form — a different
+// instance cap, geometry ceiling or scene bound genuinely is a different deployment, because it
+// changes the bounds the three tools advertise and enforce. The one function member
+// (`render`, the rasterizer seam) drops out of the JSON form exactly as `capture`/`dns.lookup`
+// do above: the cache guard compares the posture's DATA.
+const canonicalCanvasOf = (value: boolean | CanvasToolConfiguration | undefined): unknown => {
+    if (value === undefined || value === false) return false;
+    if (value === true) return true;
+
+    const posture = canonical(value);
+
+    return isPlainObject(posture) && Object.keys(posture).length === 0 ? true : posture;
+};
+
 // One canonical toolbox: the ZERO-FLOOR-normalized form. `resolveToolbox` is the same
 // function the resolver uses, so a spelling it accepts and normalizes hashes identically.
 const canonicalToolboxOf = (toolbox: HarnessToolboxDefaults): Record<string, unknown> => {
@@ -1062,6 +1219,10 @@ const canonicalToolboxOf = (toolbox: HarnessToolboxDefaults): Record<string, unk
         // `{sharedToolbox:false}` and `{sharedToolbox:false, browser:false}` are one
         // posture, while `{browser:true}` and a launch posture each differ.
         browser: canonicalBrowserOf(toolbox.browser),
+        // The canvas row participates through its OWN false floor, materialized exactly like the
+        // browser row: `{}`, `{sharedToolbox:false}` and `{sharedToolbox:false, canvas:false}` are
+        // one posture, while `{canvas:true}` and a configuration object each differ (§12.4).
+        canvas: canonicalCanvasOf(toolbox.canvas),
         // `null` is the absent tag; a number (or the `[Infinity]` tag) is a real budget.
         maxIterations: toolbox.maxIterations === undefined ? null : canonical(toolbox.maxIterations),
         extraToolSources: canonical(toolbox.extraToolSources ?? {}),
@@ -1110,6 +1271,9 @@ const canonicalPresetDeclarationOf = (
                   // as the deployment toolbox, so a card that inherited, stated or cleared
                   // the row hashes consistently with what its factory registers.
                   browser: canonicalBrowserOf(declaration.toolbox.browser),
+                  // The canvas row participates the same way, so a card that inherited, stated or
+                  // cleared the family hashes consistently with what its factory registers.
+                  canvas: canonicalCanvasOf(declaration.toolbox.canvas),
                   maxIterations:
                       declaration.toolbox.maxIterations === undefined
                           ? null

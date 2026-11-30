@@ -101,6 +101,7 @@ import type {
     Agent,
     AgentConfiguration,
     BrowserToolConfiguration,
+    CanvasToolConfiguration,
     Harness,
     HarnessCommandConfiguration,
     HarnessConfiguration,
@@ -129,6 +130,16 @@ import { PRESET_DESCRIPTORS, RUNTIME_DESCRIPTORS, isCoreRegistered } from '../..
 // read the same list, so no seam can treat "the browser row" as a single name any more than
 // the kernel does (../../engine/harness.ts registers all four from one opt-in).
 import { BROWSER_TOOL_NAMES } from './browser';
+// THE CANVAS FAMILY'S THREE WIRE NAMES (`canvas`, `userDraw`, `userView`), in the kernel's
+// registration order (descriptor 259-261, immediately after the browser family's 255-258).
+// Same rule as the import above: they live with the family's catalogue rows (./canvas.ts),
+// which is where "which names does one `canvas` opt-in produce" is defined, and THIS module is
+// where the server projects those names onto a card. ./boot.ts cross-checks and ./registry.ts
+// re-derives the posture from the SAME array, so the three doors are projected, declared and
+// restored as one unit — the kernel registers all three from one opt-in over one canvas
+// instance registry and one `SurfaceRouter` (../../engine/harness.ts), so no seam may treat
+// "the canvas row" as a single name.
+import { CANVAS_TOOL_NAMES } from './canvas';
 import {
     SHARED_APP_TOOL_FOLDER,
     SHARED_APP_TOOL_NAMES,
@@ -277,6 +288,31 @@ export const CORE_ENVIRONMENT_TOOL_NAMES = [
     ...BROWSER_TOOL_NAMES
 ] as const;
 
+// THE CANVAS FAMILY IS DELIBERATELY NOT IN THE LIST ABOVE, and the reason is the RUNTIME's own
+// registration posture, not a gap in the spec. This array is the candidate set of `coreToolNames`
+// (above), which projects the card's `coreTools` — and `coreTools` has one pinned meaning in this
+// build: ./presets.test.ts `descriptor coreTools agrees with the runtime core declarations`
+// asserts it EQUALS the harness's registered tools whose `visibility === 'core'`. The two web rows
+// qualify (`src/engine/tools/runtime/search.tool.ts:21,46` and `fetch.tool.ts:17,40`:
+// `visibility: 'core'`, `alwaysDeclared: true`). The three canvas doors do not: §5.1-§5.3 keeps
+// them `visibility: 'searchable'`, `alwaysDeclared: false` (`src/engine/tools/runtime/
+// {canvas,userDraw,userView}.tool.ts:32,105 / 38,221 / 35,109`), so the model reaches them through
+// `toolRequest` and the kernel never puts them in context on every request. Adding
+// `CANVAS_TOOL_NAMES` here would advertise three rows in `coreTools` that the runtime declares
+// searchable — breaking that pinned agreement on any canvas-enabled host, and mislabelling
+// `declared` on every session row (`../api-reads.ts:1253,1304` reads exactly this projection).
+//
+// WHAT THIS DOES NOT CLAIM: that the FOUR BROWSER DOORS are correctly listed. They are searchable
+// and `alwaysDeclared: false` too (`src/engine/tools/runtime/{screenshot,browser,userClick,
+// userType}.tool.ts`), which makes their presence here the older, latent half of the same question
+// — invisible in every test because no test hands `describeHarness` a catalogue with CALLABLE
+// browser rows (./presets.test.ts:1103-1120 passes keyless and key-configured catalogues, where
+// the pairing filter at ./descriptor.ts:85-90 drops them). Widening or shrinking that family is an
+// engine-posture decision, not this change's, and §12.3 asks nothing of this array. The coherence
+// this change IS accountable for — the live cards' declared canvas rows reach the card's
+// `environmentTools` and `descriptor.tools` (registered) while `coreTools` stays the runtime's core
+// set — is pinned in ./canvas.test.ts.
+
 // Resolve a REQUEST's rank map into the map the harness actually RUNS with: one entry
 // per roster member, in roster order, every value a letter.
 //
@@ -387,7 +423,10 @@ export const coreToolNames = (
 // factory callers leave it absent and keep the historical shared toolbox). `browser`
 // resolves by its OWN rule in the same function — stated-and-not-false, with no
 // `sharedToolbox` fallback — because a browser binary is a deployment dependency; see
-// `createToolboxHarness` and `HarnessToolboxDefaults.browser` (./types.ts).
+// `createToolboxHarness` and `HarnessToolboxDefaults.browser` (./types.ts). `canvas` (2026-11-30
+// canvas-tool spec §12.3) resolves by the SAME rule for its own reason: only `userView` needs the
+// optional `playwright` package, but the family stays one switch with a false floor, so the split
+// shows up per ROW in the catalogue (./canvas.ts) instead of per TOOL here.
 //
 // The returned `environmentTools` names the environment-backed rows the harness WILL
 // register. The descriptor layer additionally filters `search` against the runtime
@@ -414,6 +453,16 @@ export const declaredToolboxNames = (
     // reuse the `?? shared` fallback above; an OBJECT means ON with a launch posture, so
     // the predicate tests for "stated and not false" instead of `=== true`.
     const browser = toolbox?.browser !== undefined && toolbox?.browser !== false;
+    // THE CANVAS FAMILY IS OPT-IN IN THE SAME WAY (2026-11-30 canvas-tool spec §12.3), and it
+    // copies the browser row's rule for a DIFFERENT reason. `canvas` and `userDraw` need no
+    // external resource at all — they are a validated op log — so on their own they would be a
+    // free row like `fetch`. `userView`, the family's look door, is the deployment dependency
+    // (the optional `playwright` package), and a family whose ids can never be observed is the
+    // split-registry bug the browser row already refuses. So the whole family keeps the FALSE
+    // floor, never `?? shared`, and the server reports the split per ROW instead (./canvas.ts:
+    // two callable rows plus one `unconfigured` row with the install hint on a headless host).
+    // The three-state read is the browser's too: an OBJECT is ON with a configuration.
+    const canvas = toolbox?.canvas !== undefined && toolbox?.canvas !== false;
 
     // Shared names first (catalogue order), then the card's own registrations in map
     // order, deduplicated: an extra that overrides a shared name is already listed where
@@ -440,7 +489,17 @@ export const declaredToolboxNames = (
         environmentTools: [
             ...(websearch ? [WEB_SEARCH_TOOL_NAME] : []),
             ...(webfetch ? [WEB_FETCH_TOOL_NAME] : []),
-            ...(browser ? BROWSER_TOOL_NAMES : [])
+            ...(browser ? BROWSER_TOOL_NAMES : []),
+            // THE CANVAS ROWS COME AFTER THE BROWSER ROWS, in the kernel's registration order
+            // (browser 255-258, canvas 259-261 — ../../engine/tools/runtime/*.tool.ts). This is
+            // the same order ./index.ts appends the catalogue rows in and the same order
+            // ../../engine/harness.ts registers the tools in, so a card's declaration, the Tools
+            // tab and a live harness's `tools` record read identically. Spreading
+            // `CANVAS_TOOL_NAMES` rather than restating three strings is what keeps this list,
+            // the rows in ./canvas.ts, the cross-check in ./boot.ts and the restore in
+            // ./registry.ts from drifting apart: one `canvas` opt-in registers exactly these
+            // three doors over one registry, so a card can never advertise half a family.
+            ...(canvas ? CANVAS_TOOL_NAMES : [])
         ]
     };
 };
@@ -838,6 +897,21 @@ export type ToolboxHarnessConfiguration = {
     // absent registers none of them. The opt-in is one field for four tools on purpose — the
     // four doors share one live-instance registry, so they are enabled as a unit.
     browser?: boolean | BrowserToolConfiguration;
+    // THE CANVAS FAMILY (2026-11-30 canvas-tool spec §12.3) — `canvas`, `userDraw` and
+    // `userView`, and the FOURTH environment row. It copies `browser`'s shape (one field, three
+    // tools, a FALSE floor, and an OBJECT that means ON-with-configuration) with one difference
+    // worth keeping straight: only `userView` needs Chromium — `canvas` and `userDraw` are a
+    // validated op log and need nothing external — so the object here is a TOOL configuration
+    // (geometry maxima, `maxInstances`, the scene caps, `maxBytes`, the rasterizer's launch
+    // posture or the `render` seam), not a launch posture, and the SERVER reports the split per
+    // ROW (./canvas.ts) rather than splitting the switch. The family stays one gate because the
+    // three doors share one canvas instance registry and one `SurfaceRouter`
+    // (../../engine/harness.ts): a harness with `canvas` ON and `userDraw` OFF would hold a
+    // surface `canvas` opened that nothing could draw on. `render` is a function, so this value
+    // is inline-only across a thread exactly like `browser`'s `capture`/`dns.lookup` — the lane
+    // wire carries a boolean (../workers/protocol.ts `LaneToolboxPosture.canvas`) and a restored
+    // card rebuilds a boolean (./registry.ts `recordToolbox`).
+    canvas?: boolean | CanvasToolConfiguration;
     // Extra SOURCE entries, by package-relative path. Merged after the shared source
     // map and before host `extraTools`, so an extra is still compiled from its editable
     // entry instead of a prebuilt definition, while a host definition can still override
@@ -921,6 +995,17 @@ export const createToolboxHarness = (
     // the four-name list (`BROWSER_TOOL_NAMES`, imported above), which is the only place
     // the family is spelled out more than once.
     const useBrowser = configuration.browser !== undefined && configuration.browser !== false;
+    // THE CANVAS FAMILY IS DEFAULT-FALSE FOR THE SAME CLASS OF REASON, with a different
+    // dependency behind it (2026-11-30 canvas-tool spec §12.3, and the field's note above).
+    // `canvas` and `userDraw` need NOTHING but this opt-in — no binary, no credential, no
+    // network — so a shared toolbox would arguably cover them. The family does not inherit
+    // `sharedToolbox` anyway, because ONE gate opens THREE doors and one of them, `userView`,
+    // renders through the optional `playwright` package: a deployment that turns on the file
+    // tools would gain surfaces it can open and never look at. The honest split is not a second
+    // switch here but a per-row verdict in the catalogue, which is what ./canvas.ts gives the
+    // operator (`canvas`/`userDraw` callable, `userView` `unconfigured` with the install hint).
+    // Three-state read, exactly like `useBrowser`: an OBJECT is ON with a configuration.
+    const useCanvas = configuration.canvas !== undefined && configuration.canvas !== false;
     const extraToolSources = { ...(configuration.extraToolSources ?? {}) };
     const extraTools = { ...(configuration.extraTools ?? {}) };
     const toolFolders = [...(configuration.toolFolders ?? [])];
@@ -999,6 +1084,17 @@ export const createToolboxHarness = (
         // browser byte-identical to the one it built before this field existed.
         ...(useBrowser
             ? { browser: configuration.browser as boolean | BrowserToolConfiguration }
+            : {}),
+        // THE CANVAS FAMILY (2026-11-30 spec §12.3). It rides the SAME field name the kernel
+        // reads (`HarnessConfiguration.canvas`, ../../engine/harness.ts), and — like `browser`
+        // just above — the value is forwarded VERBATIM when enabled, so a configuration object
+        // (geometry caps, the scene bounds, `maxBytes`, the rasterizer's launch posture, a
+        // `render` seam) reaches the engine intact instead of collapsing to `true`. A disabled
+        // posture OMITS the key rather than writing `undefined`, which keeps a canvas-less
+        // harness's configuration object byte-identical to the one built before this field
+        // existed (the same reason the browser line above is a spread and not a plain member).
+        ...(useCanvas
+            ? { canvas: configuration.canvas as boolean | CanvasToolConfiguration }
             : {}),
         // THE PLUGIN SET (R-boot). An absent report leaves the library default
         // (`BUILTIN_PLUGINS`); a reported ARRAY is the whole set, so `builtinPlugins: []`

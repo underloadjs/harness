@@ -330,7 +330,23 @@ const unprojectedRuntimeEntries: Record<string, string> = {
     // `src/engine/tools/browser/screenshot.test.ts` (the family's sibling surface).
     browser: 'entry exports only `metadata`; no BROWSER_METADATA projection in core/metadata.ts',
     userClick: 'entry exports only `metadata`; no USER_CLICK_METADATA projection in core/metadata.ts',
-    userType: 'entry exports only `metadata`; no USER_TYPE_METADATA projection in core/metadata.ts'
+    userType: 'entry exports only `metadata`; no USER_TYPE_METADATA projection in core/metadata.ts',
+    // THE 2026-11-30 ADDITIONS (orders 259/260/261, activation `canvas`) — the canvas family.
+    // Same shape as the three rows immediately above: each
+    // `src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts` entry exports `metadata` and
+    // `registration` only, with no `*_METADATA` alias in the entry and no projection in
+    // `core/metadata.ts` (grep for `canvas` there is empty), so legs 1+2 collapse and leg 3 does
+    // not exist. The CONFIGURED copy each registered row carries lives in the factory modules —
+    // `CANVAS_METADATA`/`USER_DRAW_METADATA` in `src/engine/tools/canvas/index.ts` and
+    // `USER_VIEW_METADATA` in `src/engine/tools/surface/index.ts` — which is the tool surface
+    // rather than this ledger's projection kind. Contracts are pinned where the other
+    // unprojected rows' are: the entry literals and registration rows in
+    // `src/engine/tools/runtime/canvasEntries.test.ts` and `src/engine/core/tool-discovery.test.ts`,
+    // and the model-facing metadata in `src/engine/tools/canvas/index.test.ts` /
+    // `src/engine/tools/surface/index.test.ts`.
+    canvas: 'entry exports only `metadata`; no CANVAS_METADATA projection in core/metadata.ts',
+    userDraw: 'entry exports only `metadata`; no USER_DRAW_METADATA projection in core/metadata.ts',
+    userView: 'entry exports only `metadata`; no USER_VIEW_METADATA projection in core/metadata.ts'
 };
 
 type PresetEntry = {

@@ -297,7 +297,7 @@ export const PRESET_DESCRIPTORS: readonly ToolDescriptor[] = SNAPSHOT_DESCRIPTOR
 // kernel's registration order and a catalogue must not disagree with the runtime.
 // Capability rows are ordered by the ACTIVATION VOCABULARY — the union declared in
 // core/tool-metadata.ts: always, creation, delegation, interaction, forks, threads,
-// websearch, webfetch, browser. That reproduces the historical catalogue sequence
+// websearch, webfetch, browser, canvas. That reproduces the historical catalogue sequence
 // (delegate → actionRequest → threadFork) from DATA instead of a name list, so
 // adding a capability row needs no edit here and no test rewrite: the position
 // follows its declared activation.
@@ -310,7 +310,13 @@ const ACTIVATION_ORDER: readonly ToolActivation[] = [
     'threads',
     'websearch',
     'webfetch',
-    'browser'
+    'browser',
+    // The canvas family (2026-11-30 canvas-tool spec §10.1): `canvas` 259, `userDraw` 260,
+    // `userView` 261, immediately after the browser family's 256-258 in the same
+    // configuration-triggered position. It is LAST because it is the newest activation, and
+    // the two visual families stay adjacent — `screenshot` photographs a page, the canvas
+    // rows draw and look at a surface the agent authored.
+    'canvas'
 ];
 
 const activationRank = (descriptor: ToolDescriptor): number => {

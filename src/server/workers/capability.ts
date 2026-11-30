@@ -157,6 +157,15 @@ const laneToolboxPostureOf = (toolbox: HarnessToolboxDefaults): LaneToolboxPostu
         // so the projection asks "stated and not false" and drops the posture — a replica
         // runs Chromium defaults exactly as a durable restore does.
         browser: toolbox.browser !== undefined && toolbox.browser !== false,
+        // THE CANVAS FAMILY (2026-11-30 spec §12.7), the same projection as `browser` and for the
+        // same reason: this is `createToolboxHarness`'s `useCanvas` question — "stated and not
+        // false" (../harnesses/toolbox.ts) — and the configuration OBJECT is dropped, because
+        // `render` is a function and a replica that received a partial object would enforce
+        // different geometry caps than the canonical harness. The worker's drift check compares
+        // this value with the same predicate (./lane-worker-loop.ts `toolboxPostureShape`), and
+        // the durable restore derives it from the record (../harnesses/registry.ts
+        // `recordToolbox`), so all three agree on the one axis that changes the TOOL SET.
+        canvas: toolbox.canvas !== undefined && toolbox.canvas !== false,
         ...(toolbox.maxIterations === undefined ? {} : { maxIterations: toolbox.maxIterations }),
         // COPIED, so a later mutation of the registry's object cannot move a live
         // lane's blueprint (the snapshot rule every other blueprint field follows).
@@ -482,7 +491,25 @@ export const LOCAL_RUNTIME_METHODS = [
     'screenshot',
     'browser',
     'userClick',
-    'userType'
+    'userType',
+    // THE CANVAS FAMILY, in the kernel's registration order (../../engine/harness.ts
+    // `surfaceOperations`: canvas 259, userDraw 260, userView 261 — one opt-in, one canvas
+    // instance registry, one `SurfaceRouter`, three doors). Same class, and the two reasons are
+    // the ones above, with one difference worth stating because a reader will look for the
+    // Chromium argument and it is only half true: `canvas` and `userDraw` are pure data — a
+    // validated op log and a revision counter — so a lane runs them with NO optional dependency
+    // at all, while `userView` renders through Playwright and fails the CALL naming the install,
+    // exactly as `search` fails a lane with no credential and `screenshot` fails one with no
+    // browser. None of the three moves canonical state: a `canvas-N` scene belongs to the harness
+    // that minted it, its id and its image ride back inside the lane's own tool result, and the
+    // transcript commit carries the media like any other. Authority-routing them would be wrong
+    // twice: the rasterizer would render on the coordinator's thread, and a `canvas { action:
+    // "kill" }` issued from the lane would act on a registry the lane never opened. There is no
+    // canvas leg in the `dispose` teardown below either — a scene is heap, not a child process
+    // (../../engine/tools/canvas/instances.ts ships no process-wide killer)
+    'canvas',
+    'userDraw',
+    'userView'
 ] as const;
 
 export type LocalRuntimeMethod = (typeof LOCAL_RUNTIME_METHODS)[number];

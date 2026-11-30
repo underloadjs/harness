@@ -145,6 +145,13 @@ import { WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME } from '../../engine/harness'
 // agree with the first (./toolbox.ts `CORE_ENVIRONMENT_TOOL_NAMES` /
 // `declaredToolboxNames`), so both read one array rather than two spellings.
 import { BROWSER_TOOL_NAMES } from './browser';
+// THE CANVAS FAMILY'S THREE WIRE NAMES (./canvas.ts), read by the restore path below with the
+// same `some` rule as the browser family: one `canvas` opt-in registers all three rows over one
+// canvas instance registry, so a durable record naming ANY of them is a record whose factory had
+// the family ON. This is the third place that answer must agree (./toolbox.ts
+// `declaredToolboxNames` projects the same array and ./boot.ts cross-checks against it), so all
+// three read one array rather than three spellings.
+import { CANVAS_TOOL_NAMES } from './canvas';
 import {
     SHARED_TOOL_NAMES,
     agentsFromProfiles,
@@ -1386,7 +1393,23 @@ const recordToolbox = (
         // FULL object is a direct-factory feature — a host that passes its own
         // `HarnessPreset`, or a boot card, keeps its posture because the posture is still
         // in scope there — and widening the record schema for it is a contract change.
-        browser: BROWSER_TOOL_NAMES.some((name) => environment.has(name))
+        browser: BROWSER_TOOL_NAMES.some((name) => environment.has(name)),
+        // THE CANVAS FAMILY, re-derived the same symmetric way (§12.5) — and with the same
+        // documented loss, and one extra reason the `some` rule is not just backward-compatible
+        // but the ONLY correct reading. The durable record can state only that the rows EXIST:
+        // one `canvas` opt-in registers `canvas`, `userDraw` and `userView` together (the kernel
+        // builds all three from that one field over one canvas registry and one surface router),
+        // so a record naming ANY of them is a record whose harness registered all three, and a
+        // record naming none is a record with the family off. The configuration lives in the
+        // `canvas` OBJECT, which is not part of the record schema and never was — and its one
+        // function member (`render`) could not cross anyway. So a restored card comes back with
+        // the three rows ON and the ENGINE'S DEFAULT BOUNDS when its record declares one of them,
+        // and OFF when it does not: the rows work, the configured caps are gone, exactly as a
+        // browser record restores the doors without its launch posture. The lane replica makes
+        // the same reconstruction from the same record (../workers/lane-worker-loop.ts
+        // `assertLaneRebuildPosture` compares the two), which is why a boolean rather than the
+        // object is the honest wire form (../workers/protocol.ts `LaneToolboxPosture.canvas`).
+        canvas: CANVAS_TOOL_NAMES.some((name) => environment.has(name))
     };
 };
 

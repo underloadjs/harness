@@ -266,6 +266,93 @@ export type {
     ScreenshotToolOptions
 } from './browser';
 
+// THE CANVAS FAMILY (the 2026-11-30 canvas-tool brief §9.3). It sits beside the browser block
+// for the same reason: three opt-in tools that close over ONE per-harness registry (the ids,
+// the cap, the retained vector scenes, the per-entry queue) rather than a credential, and none
+// of them is in `presetTools` — a preset is shared by every harness, and a canvas is a
+// capability the default harness must not advertise.
+//
+// WHY `userView` COMES FROM './surface' AND NOT './canvas': the door's first act is to resolve
+// `surfaceId` through the router and its second is the capability check, so it lives with the
+// router (§6.1). `createCanvasToolset` still builds all three doors, and this barrel is the
+// single place a host reaches for the whole family.
+//
+// LAZINESS (§7.5): the value exports below evaluate ./canvas and ./surface, and NEITHER may
+// statically import Playwright or a `node:` builtin — `canvas/render.ts` loads the engine
+// through a non-literal `import()` inside the returned renderer, which is the only path to it.
+// THE GATE FOR THAT RULE IS `./canvas/laziness.test.ts`: it walks the STATIC import closure of
+// the canvas and surface modules (roots discovered from the directories) and fails on any edge
+// that pulls the Playwright driver or a bare `node:` module.
+// `scripts/check-package-types.ts` §2 is a different graph and does NOT police this: it walks the
+// REAL source graph from `src/engine/browser.ts` (this barrel is on it) and fails only if that
+// graph becomes able to reach the Node root (`src/index.ts`) or the server barrel
+// (`src/server/index.ts`) — the browser-root/server-surface seam of the published source.
+export {
+    CANVAS_ID_PATTERN,
+    CANVAS_METADATA,
+    CANVAS_TOOL_NAME,
+    createCanvasTool,
+    createCanvasToolset,
+    createUserDrawTool,
+    USER_DRAW_METADATA,
+    USER_DRAW_TOOL_NAME
+} from './canvas';
+// The registry factory comes from the module that owns it: `createCanvasToolset` builds the
+// registry, but the registry TYPE is the public seam a host registers on the router and a
+// catalogue reads, exactly as `BrowserInstanceRegistry` is for the browser family (§9.2).
+export { createCanvasInstanceRegistry } from './canvas/instances';
+// The DEFAULT rasterizer, exported so a host that wants a canvas-only deployment pointing at a
+// running Chromium can build the renderer itself and pass it as `configuration.render`.
+export { createPlaywrightCanvasRenderer } from './canvas/render';
+export {
+    createSurfaceRouter,
+    createUserViewTool,
+    SURFACE_CAPABILITIES,
+    SURFACE_ID_PATTERN,
+    SURFACE_KINDS,
+    USER_VIEW_METADATA,
+    USER_VIEW_TOOL_NAME
+} from './surface';
+export type {
+    CanvasToolOptions,
+    CanvasToolset,
+    CanvasToolsetOptions,
+    UserDrawToolOptions
+} from './canvas';
+export type { SurfaceEntry, SurfaceRouter, UserViewToolOptions } from './surface';
+// `CanvasRenderedImage` joins them: it is the `render` result — the fitted ladder plus the
+// identity of the scene snapshot it depicts (review finding F1) — and a host that implements the
+// registry seam has to be able to name it.
+export type {
+    CanvasInstanceRegistry,
+    CanvasInstanceRegistryOptions,
+    CanvasRenderedImage
+} from './canvas/instances';
+export type { PlaywrightCanvasRendererOptions } from './canvas/render';
+// The family's public vocabulary: the op union and the scene/receipt shapes the §9.2 brief
+// puts in ../types, re-exported here so a host typing a `createCanvasToolset` result never
+// reaches past the barrel. (The registry TYPES above are the one exception to the rule, because
+// `CanvasInstanceRegistry` is the seam the harness registers on the router.)
+export type {
+    CanvasAction,
+    CanvasInstanceSummary,
+    CanvasOp,
+    CanvasParameters,
+    CanvasRegion,
+    CanvasRenderer,
+    CanvasRenderRequest,
+    CanvasRenderSession,
+    CanvasScene,
+    CanvasToolConfiguration,
+    CanvasToolResult,
+    SurfaceCapabilities,
+    SurfaceKind,
+    UserDrawParameters,
+    UserDrawResult,
+    UserViewParameters,
+    UserViewResult
+} from '../types';
+
 // `download` IS in `presetTools` (no credential, no per-harness closure), but its
 // types are re-exported here like the web tools' so a direct caller can type the
 // envelope result without reaching into an internal path.

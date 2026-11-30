@@ -93,7 +93,15 @@ describe('CLI --serve options', () => {
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            // THE CANVAS ROWS join the same tail on 2026-11-30 (canvas-tool spec §12.2): three
+            // rows after the four browser doors, in the kernel's registration order
+            // (./../harnesses/canvas.ts `CANVAS_TOOL_NAMES`), always LISTED, and the one family
+            // whose rows do not share one verdict — `canvas`/`userDraw` are callable on the
+            // `canvas` opt-in alone, `userView` also needs the optional `playwright` package.
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         // Per options build (never a module-level snapshot): `./index.ts` loads `.env`

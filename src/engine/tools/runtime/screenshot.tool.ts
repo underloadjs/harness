@@ -15,8 +15,15 @@
 // sentence the model reads (`./browser/index.ts` `descriptionFor`).
 export const metadata = {
     name: 'screenshot',
+    // The cross-reference at the end is the 2026-11-30 canvas brief's §5.5 rule, and it is
+    // CONDITIONAL on purpose (review finding F3): `browser` and `canvas` are independent
+    // activations, so a browser-only harness must not advertise a `userView` it never registered —
+    // hence "when this harness has canvas tools" rather than "use `userView`". `screenshot` itself
+    // is unchanged: no `canvasId` was added, and it stays the page camera. The clause is spelled
+    // identically in the configured description (`./../browser/index.ts` `descriptionFor`), and the
+    // manifest carries this copy, so `yarn tools:manifest` has to be re-run when either moves.
     description:
-        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. `browserId` is a live browser instance the `browser` tool opened — the page it is showing, its cookies and its scroll position — and it replaces the render source. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
+        'Render a web page or HTML document and return a screenshot image. Pass exactly one of `url`, `html`, `file`, or `browserId`; the result is the image, not a text summary. `browserId` is a live browser instance the `browser` tool opened — the page it is showing, its cookies and its scroll position — and it replaces the render source. Private and loopback URLs are blocked unless the host allows them, and a public name whose address is private is refused too whenever names can be resolved here. A page taller than the capture ceiling comes back as up to 4 stacked images in reading order. For the TEXT of a page use `fetch`; for a canvas use `userView` when this harness has canvas tools. This generic revision is replaceable source: the configured browser posture is supplied at registration.',
     tags: [
         'browser',
         'screenshot',

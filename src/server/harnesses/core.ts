@@ -43,8 +43,9 @@
 // never advertise a name, description, tags, or schema the runtime does not use.
 //
 // ONE EXCEPTION, BY ACTIVATION (T9): a capability whose tool already has its own
-// catalogue row (`search`, `fetch`, `screenshot` — built by the factories in
-// ./index.ts) is filtered out below, so `GET /tools` lists it exactly once.
+// catalogue row (`search`, `fetch`, `screenshot`, and since 2026-11-30 the three canvas
+// rows — built by the factories in ./index.ts) is filtered out below, so `GET /tools`
+// lists each of them exactly once.
 //
 // Order is the descriptor `order` (the scan's registration order). The generated
 // manifest is responsible for emitting it in the kernel's registration order
@@ -100,7 +101,16 @@ export const CORE_TOOL_SESSION_HINT =
 const CATALOGUE_REPRESENTED_ACTIVATIONS: readonly ToolActivation[] = [
     'websearch',
     'webfetch',
-    'browser'
+    'browser',
+    // The canvas family (2026-11-30 canvas-tool spec §12): its three runtime entries
+    // (`src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts`) keep `listed: true` —
+    // the same posture `screenshot` has, and for the same reason: the flag is the projection's
+    // own contract, not this module's to change. So all three rows would land here AND in the
+    // catalogue tail (./canvas.ts → ./index.ts) without this filter, and `GET /tools` would
+    // list `canvas` twice — once as a session-bound stub with `tool: undefined`, once as the
+    // row that carries a real `tool` and the honest per-row `availability`. The catalogue row
+    // is the single representation.
+    'canvas'
 ];
 
 // Build the core entries from the generated runtime descriptors, in descriptor

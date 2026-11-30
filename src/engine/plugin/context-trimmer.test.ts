@@ -47,6 +47,7 @@
 import { describe, expect, it } from 'vitest';
 import { agent, harness, tool } from '../index';
 import type {
+    HarnessAttachment,
     HarnessContextEntry,
     HarnessDiagnosticEvent,
     HarnessLifecycleHandler,
@@ -5571,6 +5572,172 @@ const TURN_DUPES: readonly HarnessMessage[] = [
     result('c4', 'beta', 'beta contents')
 ];
 
+// ---------------------------------------------------------------------------
+// The CANVAS observation loop (docs/tasks/2026-11-30-canvas-tool.md §2 / §11.7, task T13)
+// ---------------------------------------------------------------------------
+//
+// The canvas plan's context economy rests on ONE fact about these fixtures: `userView` takes
+// STABLE arguments, so a draw→view loop re-runs the SAME work fingerprint every time and
+// `dropDuplicateCalls` can withhold the older picture, while `userDraw` returns TEXT ONLY, so its
+// small ack never carries an image that would survive every turn (§2, §5.2). Each fixture below is
+// that loop committed the way the runtime commits it:
+//
+//   - a `userView` result is `toolMedia(summary, images)` — the summary JSON in `content`, the PNG
+//     on `attachments` (../core/tool-media.ts); `screenshot` commits the same shape one entry up
+//     the file, at the `invalidOutcomes: ['empty']` guard around line 1110;
+//   - a `userDraw` result is the serialized `{ surfaceId, applied, revision, sceneOps, bounds,
+//     clipped }` with NO `attachments` key at all (§5.2: "No media. No image field. No attachment.");
+//   - the CALL ids differ (`v1`/`v2`/`d1`) because the runtime forbids reusing one, while the
+//     ARGUMENTS repeat — `toolCallFingerprint(name, arguments)` ignores the id, and that is the
+//     whole mechanism (../core/argument-fingerprint.ts:171).
+//
+// `dropDuplicateCalls: true` is spelled out in every case below. The shipped default is FALSE
+// (`DROP_DUPLICATE_CALLS_DEFAULT`, ../plugins/context-trimmer.plugin.ts:792), so a canvas case that
+// relied on the ambient default would assert an empty plan for the wrong reason (§11.7).
+//
+// Ages below are TOOL TURNS above the unit, the figure `duplicateTurns` windows.
+
+// A committed `toolMedia()` result: summary text PLUS the image, which the transport flushes as a
+// labelled user part after the tool block (../types/index.ts, `HarnessMessage` tool branch).
+// `result()` above stays the positional text-only builder the other ~300 fixtures in this file use:
+// a fifth positional argument would move every one of them for a field only these fixtures set.
+const mediaResult = (
+    id: string,
+    name: string,
+    content: string,
+    attachment: HarnessAttachment
+): HarnessMessage => ({
+    role: 'tool',
+    content,
+    toolCallId: id,
+    name,
+    attachments: [attachment]
+});
+
+// One canvas render — `attachmentFor`'s fields (§7.4), named after the surface it rendered. The
+// payload is the 8-byte PNG signature, so the fixture carries real bytes rather than a marker,
+// exactly like the `screenshot` attachment above.
+const canvasImage = (id: string): HarnessAttachment => ({
+    id,
+    kind: 'image',
+    marker: '[Image 1]',
+    name: 'canvas-1.png',
+    mime: 'image/png',
+    size: 8,
+    data: 'iVBORw0KGgo='
+});
+
+// The `userView` summary (§5.3): state identity — the surface, the revision the image depicts, and
+// the pixel dimensions — never a description of the picture.
+const canvasViewSummary = (revision: number, width: number, height: number): string =>
+    `{"surfaceId":"canvas-1","revision":${revision},"width":${width},"height":${height}}`;
+
+// The `userDraw` ack (§5.2), serialized. Built through `result()`, so the NO-MEDIA case below and
+// every text fixture in this file are the SAME message shape — a draw result that grew an image
+// would have to add a key `result()` never writes.
+const canvasDrawAck = (id: string, revision: number, sceneOps: number): HarnessMessage =>
+    result(
+        id,
+        'userDraw',
+        `{"surfaceId":"canvas-1","applied":1,"revision":${revision},"sceneOps":${sceneOps},` +
+            `"bounds":{"x":0,"y":0,"width":120,"height":80},"clipped":false}`
+    );
+
+// `userView`'s whole schema is stable fields (§2, decision point 3: "Do not add volatile arguments
+// to `userView`"). No timestamp, no request id, no nonce — one of those in here and every view is
+// unique and the deduplication below switches itself off.
+const CANVAS_VIEW_ARGS = '{"surfaceId":"canvas-1"}';
+
+// §5.3 spells the exception out: "a different `region` or `maxBytes` is a different view and is not
+// deduplicated." This is that different view.
+const CANVAS_VIEW_REGION_ARGS = '{"surfaceId":"canvas-1","region":{"x":0,"y":0,"width":512,"height":512}}';
+
+// Two batches one op apart, and the same batch re-asked. The third spelling is the interesting one:
+// whitespace plus a different key order INSIDE the op object. `argumentFingerprint` canonicalizes
+// recursively (../core/argument-fingerprint.ts:104-124), so it is the identical work — the model
+// re-ran a batch it had already applied.
+const CANVAS_DRAW_RECT_ARGS =
+    '{"surfaceId":"canvas-1","ops":[{"type":"rect","x":0,"y":0,"width":120,"height":80,"fill":"#ff0000"}]}';
+const CANVAS_DRAW_RECT_MOVED_ARGS =
+    '{"surfaceId":"canvas-1","ops":[{"type":"rect","x":10,"y":10,"width":120,"height":80,"fill":"#ff0000"}]}';
+const CANVAS_DRAW_RECT_AGAIN_ARGS =
+    '{ "ops" : [ { "fill" : "#ff0000", "type" : "rect", "width" : 120, "height" : 80, "x" : 0, "y" : 0 } ],' +
+    ' "surfaceId" : "canvas-1" }';
+
+// DUP-VIEW — the loop the canvas plan ships: look, paint, look again.
+//   1 assistant  v1 userView {"surfaceId":"canvas-1"}  + image   ← ago 2, a duplicate of 5's work
+//   3 assistant  d1 userDraw {…rect at 0,0…}  text only         ← ago 1, DIFFERENT work
+//   5 assistant  v2 userView {"surfaceId":"canvas-1"}  + image   ← ago 0, the NEWEST copy — keeper
+const CANVAS_VIEW_LOOP: readonly HarnessMessage[] = [
+    { role: 'user', content: 'draw the diagram' },
+    call('v1', 'userView', CANVAS_VIEW_ARGS),
+    mediaResult('v1', 'userView', canvasViewSummary(3, 1024, 768), canvasImage('view-1')),
+    call('d1', 'userDraw', CANVAS_DRAW_RECT_ARGS),
+    canvasDrawAck('d1', 4, 1),
+    call('v2', 'userView', CANVAS_VIEW_ARGS),
+    mediaResult('v2', 'userView', canvasViewSummary(4, 1024, 768), canvasImage('view-2'))
+];
+
+// The same loop with the summary dropped: `toolMedia('', images)`, the posture `screenshot` ships
+// and a summary-free `userView` would take. The image is then the ENTIRE result, so the pass has to
+// read the unit `completed` through the attachment guard in `effectiveOutcomeOf`
+// (../plugins/context-trimmer.plugin.ts:1149) — if it read the blank text as `empty`, the media
+// would be judged an invalid answer.
+const CANVAS_VIEW_LOOP_BLANK: readonly HarnessMessage[] = [
+    { role: 'user', content: 'draw the diagram' },
+    call('v1', 'userView', CANVAS_VIEW_ARGS),
+    mediaResult('v1', 'userView', '', canvasImage('view-1')),
+    call('d1', 'userDraw', CANVAS_DRAW_RECT_ARGS),
+    canvasDrawAck('d1', 4, 1),
+    call('v2', 'userView', CANVAS_VIEW_ARGS),
+    mediaResult('v2', 'userView', '', canvasImage('view-2'))
+];
+
+// DUP-VIEW-REGION — a whole-canvas view, then a region, then the SAME region again.
+//   1 assistant  v1 userView {surfaceId}                  ← ago 2: NOT a duplicate (other arguments)
+//   3 assistant  v2 userView {surfaceId, region}          ← ago 1: a duplicate of 5's work
+//   5 assistant  v3 userView {surfaceId, region}          ← ago 0: the keeper
+const CANVAS_VIEW_REGION_LOOP: readonly HarnessMessage[] = [
+    { role: 'user', content: 'zoom the diagram' },
+    call('v1', 'userView', CANVAS_VIEW_ARGS),
+    mediaResult('v1', 'userView', canvasViewSummary(4, 1024, 768), canvasImage('view-1')),
+    call('v2', 'userView', CANVAS_VIEW_REGION_ARGS),
+    mediaResult('v2', 'userView', canvasViewSummary(4, 512, 512), canvasImage('view-2')),
+    call('v3', 'userView', CANVAS_VIEW_REGION_ARGS),
+    mediaResult('v3', 'userView', canvasViewSummary(4, 512, 512), canvasImage('view-3'))
+];
+
+// DUP-DRAW — two batches with different `ops`: different WORK, so neither is a duplicate.
+const CANVAS_DRAW_LOOP: readonly HarnessMessage[] = [
+    { role: 'user', content: 'draw the diagram' },
+    call('d1', 'userDraw', CANVAS_DRAW_RECT_ARGS),
+    canvasDrawAck('d1', 1, 1),
+    call('d2', 'userDraw', CANVAS_DRAW_RECT_MOVED_ARGS),
+    canvasDrawAck('d2', 2, 2)
+];
+
+// DUP-DRAW — the SAME batch re-asked (re-spelled): a duplicate exactly like any other tool's
+// identical re-run. The ack texts differ (revision 1 then 2) because the runtime really would
+// commit a new revision; the duplicate rule reads the REQUEST, not the answer.
+const CANVAS_DRAW_REPEAT_LOOP: readonly HarnessMessage[] = [
+    { role: 'user', content: 'draw the diagram' },
+    call('d1', 'userDraw', CANVAS_DRAW_RECT_ARGS),
+    canvasDrawAck('d1', 1, 1),
+    call('d2', 'userDraw', CANVAS_DRAW_RECT_AGAIN_ARGS),
+    canvasDrawAck('d2', 2, 2)
+];
+
+// The duplicate rule ON ITS OWN, for the tables that ask WHICH unit it picks: the other two whole-
+// unit tool switches are shut, so a non-empty plan can only come from `dropDuplicateCalls`, and the
+// horizon is 0, so nothing is protected. The cases that want the shipped posture leave the switches
+// and the horizons alone.
+const DUPLICATE_ONLY = settingsWith({
+    dropDuplicateCalls: true,
+    duplicateTurns: 0,
+    trimInvalidTools: false,
+    dropSupersededToolCalls: false
+});
+
 // The leader indices of a plan, oldest first — the only figure these tables vary.
 const leadersOf = (plan: readonly { leaderIndex: number }[]): number[] =>
     plan.map((candidate) => candidate.leaderIndex);
@@ -5825,5 +5992,378 @@ describe('context-trimmer tool rules with per-rule horizons (R2/R4)', () => {
         // The declared 2 → the 1-turn-old failure is protected, the 3-turns-old one leaves.
         expect(calls).toEqual(['setIncluded:1:false', 'setIncluded:2:false']);
         expect(policyOf(diagnostics[0])).toMatchObject({ supersededTurns: 2 });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// CANVAS §11.7 / T13 — the duplicate rule against the `userView` / `userDraw` loop
+// ---------------------------------------------------------------------------
+//
+// docs/tasks/2026-11-30-canvas-tool.md §2 makes the duplicate rule the reason `userDraw` returns no
+// image, and §11.7 asks for this family: the identical `userView` pair is a duplicate pair, the
+// `userDraw` between them is not, a different `region` is not, and a `userDraw` re-asked with
+// identical args IS (the same rule as any tool). Nothing here changes the trimmer — D10 says the
+// rule already does the job and the tool contract is what makes it applicable — so these cases read
+// the SHIPPED predicate, with `dropDuplicateCalls: true` spelled out because the shipped default is
+// false (plugin line 792) and an ambient-default canvas case would silently test nothing.
+//
+// The fixtures live beside `TURN_DUPES` above; the media shape (`toolMedia`) is the browser family's
+// own, so `screenshot`'s existing pins and these share one attachment contract.
+
+// Narrows a fixture entry to the `tool` branch so the NO-MEDIA case below can read `attachments`
+// off the committed message rather than off a re-typed literal the fixture could drift away from.
+const toolResultAt = (
+    messages: readonly HarnessMessage[],
+    index: number
+): Extract<HarnessMessage, { role: 'tool' }> => messages[index] as Extract<HarnessMessage, { role: 'tool' }>;
+
+// The one candidate the `userView` pair produces, in the exact shape the plan returns (the readable
+// projection `planShape` drops the durable ids, and here the resolver's id is the point: it names
+// the NEWEST view).
+const CANVAS_VIEW_CANDIDATE = {
+    leaderIndex: 1,
+    leaderMessageId: 'msg-2',
+    members: [1, 2],
+    // STORED outcome next to JUDGED outcome. Both `completed`: the image keeps a summary-free view
+    // out of the derived `empty` (`effectiveOutcomeOf`, plugin line 1149), and `completed` is a
+    // member of no `invalidOutcomes` set — so this unit can ONLY ever leave through the duplicate
+    // rule, which is what `admittedBy` proves in every case below.
+    outcomes: ['completed'],
+    invalidOutcomes: ['completed'],
+    names: ['userView'],
+    admittedBy: ['dropDuplicateCalls'],
+    firedBy: 'dropDuplicateCalls',
+    // The resolver is the newest view (entry 5), NOT the draw in between: a `userDraw` call never
+    // answers a `userView` call under either matcher.
+    resolverIndex: 5,
+    resolverMessageId: 'msg-6'
+};
+
+describe('context-trimmer duplicate rule and the canvas userView/userDraw loop (canvas §11.7 / T13)', () => {
+    it('DUP-VIEW: with the duplicate rule on, the older media view is withheld and the draw ack and newest view stay', () => {
+        const plan = planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), DUPLICATE_ONLY);
+
+        // One candidate: the OLDER view unit. Its absence for entries 3/4 (the draw ack) and 5/6
+        // (the newest view) is the "newest is kept" half of the acceptance criterion — the loop
+        // still ends with a picture in front of the model.
+        expect(plan).toEqual([CANVAS_VIEW_CANDIDATE]);
+        expect(leadersOf(plan)).toEqual([1]);
+
+        // The SHIPPED posture for the other two switches (both on, matcher `name`, horizons 0): the
+        // SAME candidate with the SAME `admittedBy`, so the duplicate rule is not sharing this
+        // decision with the shipped rule or the invalid generalisation. A media-bearing completed
+        // unit is neither core's `candidate` (its results are healthy) nor an all-invalid unit.
+        expect(planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), settingsWith({ dropDuplicateCalls: true }))).toEqual([
+            CANVAS_VIEW_CANDIDATE
+        ]);
+
+        // Moving `supersedeMatch` to its strict value changes nothing on this axis: the duplicate
+        // rule never reads the switch — it is fingerprint-only whatever the operator picks — so the
+        // identical view pair still collapses. The REGION case below is the pin that shows the
+        // distinction matters: there, the NAMES match and the WORK does not.
+        expect(
+            planTrimmedUnits(
+                entriesFrom(CANVAS_VIEW_LOOP),
+                settingsWith({ dropDuplicateCalls: true, supersedeMatch: 'fingerprint' })
+            )
+        ).toEqual([CANVAS_VIEW_CANDIDATE]);
+    });
+
+    it('DUP-VIEW at the SHIPPED horizon 2: the pass still reaches the older view, keeps the newest one, and says which switch did it', async () => {
+        // Ages in this fixture: the older view is 2 tool turns old (view → draw → view), which is
+        // EXACTLY `DUPLICATE_TURNS_DEFAULT` (plugin line 793). So the shipped horizon is what makes
+        // the canvas loop light — no test-only horizon needed — and the boundary is a real one: 3 is
+        // the first value that protects the older view. The requirement (§11.7) is deduplication and
+        // a surviving newest view, not a keeper count, and the default is not moved to make either
+        // case easier.
+        for (const duplicateTurns of [0, 1, 2, 3]) {
+            expect(
+                leadersOf(
+                    planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), { ...DUPLICATE_ONLY, duplicateTurns })
+                )
+            ).toEqual(duplicateTurns <= 2 ? [1] : []);
+        }
+
+        // The shipped posture end to end: every horizon at its declared 2, both supersession
+        // switches at their declared true, and `dropDuplicateCalls` the only thing the operator (or
+        // a canvas-enabled preset, T13) moved.
+        const { api, touches, diagnostics } = createFakeApi({
+            dropDuplicateCalls: true,
+            atDeclaredHorizons: true
+        });
+        const calls: string[] = [];
+        const entries = entriesFrom(CANVAS_VIEW_LOOP);
+
+        await executeTrimming(api, createFakeTurn({ api, calls, entries }));
+
+        // One whole unit leaves — the request that asked for the older picture AND the result
+        // carrying it, so the pair stays clean.
+        expect(calls).toEqual(['setIncluded:1:false', 'setIncluded:2:false']);
+
+        // What the model still gets: the draw ack (3, 4) and the newest view (5, 6) keep riding.
+        // The picture the loop exists for survives the trim; only the stale copy goes.
+        expect(entries.map((entry) => entry.included)).toEqual([
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true
+        ]);
+
+        expect(touches).toEqual([...TURN_READS, 'report.diagnostic']);
+        expect(diagnostics).toHaveLength(1);
+
+        // The line names the outcome the pass JUDGED (`[completed]` — an image result, not a stub)
+        // and appends `via dropDuplicateCalls`, because the shipped rule could never have produced
+        // a `completed` unit (report §"which switch a line names").
+        expect(diagnostics[0].message).toBe(
+            'context-trimmer withheld 1 superseded tool unit(s): #1 msg-2 [completed] userView answered by msg-6 via dropDuplicateCalls'
+        );
+        expect(diagnostics[0].data).toEqual({
+            units: [
+                {
+                    index: 1,
+                    messageId: 'msg-2',
+                    members: [1, 2],
+                    requestAlreadyWithheld: false,
+                    outcomes: ['completed'],
+                    invalidOutcomes: ['completed'],
+                    names: ['userView'],
+                    supersededBy: 'msg-6',
+                    firedBy: 'dropDuplicateCalls',
+                    admittedBy: ['dropDuplicateCalls']
+                }
+            ],
+            truncated: [],
+            thoughts: [],
+            // Every horizon is the shipped 2; `dropDuplicateCalls` is the only switch moved off the
+            // install default, and `fired` names the one rule that accounts for THIS write.
+            policy: { ...DECLARED_DEFAULT_POLICY, dropDuplicateCalls: true, fired: ['dropDuplicateCalls'] }
+        });
+
+        // The window OPEN (`duplicateTurns: 0`, what `createFakeApi` seeds) writes the SAME two
+        // entries: the newest view is the keeper because nothing re-ran its work after it, not
+        // because the horizon sheltered it — which is what makes the canvas loop independent of the
+        // horizon value an operator happens to pick. Both supersession switches are shut here so
+        // `policy.fired` can name exactly one rule as the account for this write.
+        const opened = createFakeApi({
+            dropDuplicateCalls: true,
+            trimInvalidTools: false,
+            dropSupersededToolCalls: false
+        });
+        const openedCalls: string[] = [];
+        const openedEntries = entriesFrom(CANVAS_VIEW_LOOP);
+
+        await executeTrimming(opened.api, createFakeTurn({ api: opened.api, calls: openedCalls, entries: openedEntries }));
+
+        expect(openedCalls).toEqual(['setIncluded:1:false', 'setIncluded:2:false']);
+        expect(openedEntries.map((entry) => entry.included)).toEqual([
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true
+        ]);
+        expect(policyOf(opened.diagnostics[0])).toEqual({
+            ...DEFAULT_POLICY,
+            dropSupersededToolCalls: false,
+            trimInvalidTools: false,
+            dropDuplicateCalls: true,
+            fired: ['dropDuplicateCalls']
+        });
+    });
+
+    it('DUP-VIEW: the attachment, not the summary text, is what makes a blank view a healthy completed unit', () => {
+        // `toolMedia('', images)` — the posture `screenshot` ships (plugin line 1144) and the one a
+        // summary-free `userView` would take. Judged on its text alone this result is `empty`; judged
+        // as the runtime commits it, it is `completed`.
+        expect(planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP_BLANK), DUPLICATE_ONLY)).toEqual([
+            CANVAS_VIEW_CANDIDATE
+        ]);
+
+        // The pin the guard needs: an operator who opts into the dangerous `empty` set still cannot
+        // prune a view whose whole payload is the picture.
+        expect(
+            planTrimmedUnits(
+                entriesFrom(CANVAS_VIEW_LOOP_BLANK),
+                settingsWith({ dropSupersededToolCalls: false, invalidOutcomes: ['empty'] })
+            )
+        ).toEqual([]);
+
+        // CONTROL, same transcript with the attachment list dropped: the blank summary now reads
+        // `empty`, and the same settings take the whole unit through `trimInvalidTools`. So the keep
+        // above is the attachment list and nothing else.
+        const stripped: readonly HarnessMessage[] = CANVAS_VIEW_LOOP_BLANK.map(
+            (message): HarnessMessage =>
+                message.role === 'tool' && message.name === 'userView'
+                    ? { role: 'tool', content: '', toolCallId: message.toolCallId, name: message.name }
+                    : message
+        );
+
+        expect(planTrimmedUnits(entriesFrom(stripped), settingsWith({ dropSupersededToolCalls: false, invalidOutcomes: ['empty'] }))).toEqual(
+            [
+                {
+                    leaderIndex: 1,
+                    leaderMessageId: 'msg-2',
+                    members: [1, 2],
+                    // Stored `completed`, JUDGED `empty` — the two lists separate for exactly this
+                    // shape, which is why the report carries both.
+                    outcomes: ['completed'],
+                    invalidOutcomes: ['empty'],
+                    names: ['userView'],
+                    admittedBy: ['trimInvalidTools'],
+                    firedBy: 'trimInvalidTools',
+                    resolverIndex: 5,
+                    resolverMessageId: 'msg-6'
+                }
+            ]
+        );
+    });
+
+    it('DUP-VIEW-REGION: a different region is a different view, and the identical region pair still deduplicates', () => {
+        const plan = planTrimmedUnits(entriesFrom(CANVAS_VIEW_REGION_LOOP), DUPLICATE_ONLY);
+
+        // Only the region pair collapses. The whole-canvas view at 1/2 is 2 turns old — inside the
+        // open window at `duplicateTurns: 0` — and STILL stays: a `userView` with a `region` is
+        // different work, exactly as §5.3 promises its description.
+        expect(plan).toEqual([
+            {
+                leaderIndex: 3,
+                leaderMessageId: 'msg-4',
+                members: [3, 4],
+                outcomes: ['completed'],
+                invalidOutcomes: ['completed'],
+                names: ['userView'],
+                admittedBy: ['dropDuplicateCalls'],
+                firedBy: 'dropDuplicateCalls',
+                resolverIndex: 5,
+                resolverMessageId: 'msg-6'
+            }
+        ]);
+
+        // The name matcher cannot talk its way in either — both region views and the whole-canvas
+        // view share the name `userView`, and the rule reads the fingerprint whatever the switch says.
+        expect(
+            leadersOf(
+                planTrimmedUnits(
+                    entriesFrom(CANVAS_VIEW_REGION_LOOP),
+                    settingsWith({
+                        dropDuplicateCalls: true,
+                        duplicateTurns: 0,
+                        trimInvalidTools: false,
+                        dropSupersededToolCalls: false,
+                        supersedeMatch: 'name'
+                    })
+                )
+            )
+        ).toEqual([3]);
+
+        // The region pair sits ONE tool turn apart, so the declared horizon 2 protects it: the
+        // requirement is that identical views deduplicate at all, not at a particular age. Pinning
+        // the sweep is what stops a later "improvement" from claiming the region loop is light at
+        // every horizon when the fixture is simply too short for the window to reach.
+        for (const duplicateTurns of [0, 1, 2, 3]) {
+            expect(
+                leadersOf(
+                    planTrimmedUnits(entriesFrom(CANVAS_VIEW_REGION_LOOP), { ...DUPLICATE_ONLY, duplicateTurns })
+                )
+            ).toEqual(duplicateTurns <= 1 ? [3] : []);
+        }
+    });
+
+    it('DUP-DRAW: different ops are different work, and a re-asked batch with identical args is a duplicate like any tool', () => {
+        // Two batches one op apart (`x`/`y` moved 10px): the draw loop is what §2 counts on — every
+        // ack is distinct work, so nothing is ever withheld and every ack is a few hundred bytes of
+        // JSON rather than an image.
+        expect(planTrimmedUnits(entriesFrom(CANVAS_DRAW_LOOP), DUPLICATE_ONLY)).toEqual([]);
+
+        // With the shipped switch on as well (healthy units, name matcher), still NOTHING: two
+        // `answered` units of the same name are not supersession evidence for each other.
+        expect(
+            planTrimmedUnits(entriesFrom(CANVAS_DRAW_LOOP), settingsWith({ dropDuplicateCalls: true }))
+        ).toEqual([]);
+
+        // The SAME batch re-asked — whitespace moved and the keys inside the op object re-ordered —
+        // IS the same work: `argumentFingerprint` canonicalizes recursively, so the duplicate rule
+        // reaches a `userDraw` exactly like it reaches a repeated `read`. The acks differ (revision
+        // 1 then 2) because the runtime really commits a new revision; the rule reads the REQUEST.
+        expect(planTrimmedUnits(entriesFrom(CANVAS_DRAW_REPEAT_LOOP), DUPLICATE_ONLY)).toEqual([
+            {
+                leaderIndex: 1,
+                leaderMessageId: 'msg-2',
+                members: [1, 2],
+                outcomes: ['completed'],
+                invalidOutcomes: ['completed'],
+                names: ['userDraw'],
+                admittedBy: ['dropDuplicateCalls'],
+                firedBy: 'dropDuplicateCalls',
+                resolverIndex: 3,
+                resolverMessageId: 'msg-4'
+            }
+        ]);
+    });
+
+    it('NO MEDIA ON DRAW: the draw ack commits text only, and the view commits exactly one image', () => {
+        // §5.2 / D3, the rule §2 is written to protect: "No media. No image field. No attachment."
+        // On the shape the runtime commits, that is the `attachments` key ABSENT — the key is
+        // omitted when there is no media (../types/index.ts, `HarnessMessage` tool branch), so an
+        // `attachments: []` fixture would pass a check this test exists to fail.
+        const drawAck = toolResultAt(CANVAS_VIEW_LOOP, 4);
+
+        expect(Object.keys(drawAck)).toEqual(['role', 'content', 'toolCallId', 'name']);
+        expect(drawAck.attachments).toBeUndefined();
+
+        // The view is the opposite half of the same contract: one render, honestly named after the
+        // surface, next to the state identity it depicts (§5.3, §7.4).
+        const view = toolResultAt(CANVAS_VIEW_LOOP, 2);
+
+        expect(Object.keys(view)).toEqual(['role', 'content', 'toolCallId', 'name', 'attachments']);
+        expect(view.attachments).toEqual([canvasImage('view-1')]);
+        expect(view.content).toBe(canvasViewSummary(3, 1024, 768));
+
+        // WHY this belongs in THIS file: every DUP-* table above runs over these two message shapes.
+        // A future change that attaches a preview to `userDraw` would keep those plans green while
+        // quietly making the loop retain one image per batch, so the fixture shape is pinned here.
+        // The tool's own behaviour — `userDraw` returning `toolMedia(...)`, and the real runtime
+        // result carrying no attachments — is pinned by the canvas tool suite (§11.2 / §11.5).
+        expect(
+            planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), DUPLICATE_ONLY).map((candidate) => candidate.leaderIndex)
+        ).toEqual([1]);
+    });
+
+    it('leaves every view image in the request at the SHIPPED default — the light loop is opt-in (D11)', () => {
+        // The premise check §2 states out loud: `DROP_DUPLICATE_CALLS_DEFAULT = false`, and this pass
+        // does NOT flip it (that is the 2026-11-15 posture brief's decision). So a canvas loop on a
+        // fresh install keeps every picture it ever drew, and the acceptance tests above have to ask
+        // for the switch — which is why `DUPLICATE_ONLY` spells it out instead of relying on ambient
+        // settings.
+        expect(TRIMMER_DEFAULT_SETTINGS.dropDuplicateCalls).toBe(false);
+        expect(TRIMMER_DEFAULT_SETTINGS.duplicateTurns).toBe(2);
+
+        // Nothing configured: the identical media views stay in context, and so does a re-asked batch.
+        expect(planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), TRIMMER_DEFAULT_SETTINGS)).toEqual([]);
+        expect(planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), settingsWith({}))).toEqual([]);
+        expect(planTrimmedUnits(entriesFrom(CANVAS_DRAW_REPEAT_LOOP), TRIMMER_DEFAULT_SETTINGS)).toEqual([]);
+        expect(planTrimmedUnits(entriesFrom(CANVAS_VIEW_REGION_LOOP), TRIMMER_DEFAULT_SETTINGS)).toEqual([]);
+
+        // One switch is the whole difference between the two postures above: the SAME entries and the
+        // SAME declared horizons, with the duplicate rule on, withhold the older view. That is the
+        // T13 task — turn the setting on where a canvas-enabled preset owns the plugin configuration,
+        // and document it as the operator's lever where it does not.
+        expect(
+            leadersOf(planTrimmedUnits(entriesFrom(CANVAS_VIEW_LOOP), TRIMMER_DEFAULT_SETTINGS))
+        ).toEqual([]);
+        expect(
+            leadersOf(
+                planTrimmedUnits(
+                    entriesFrom(CANVAS_VIEW_LOOP),
+                    { ...TRIMMER_DEFAULT_SETTINGS, dropDuplicateCalls: true }
+                )
+            )
+        ).toEqual([1]);
     });
 });

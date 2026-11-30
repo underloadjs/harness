@@ -136,6 +136,14 @@ const SUPPORTED_POSTURE = {
     // to re-derive a fallback, and this row's fallback is false rather than `sharedToolbox`
     // (../protocol.ts `LaneToolboxPosture.browser`, ../../harnesses/toolbox.ts `useBrowser`).
     browser: false,
+    // MATERIALIZED with the same rule as `browser` — stated-and-not-false against its OWN false
+    // floor — and it says "off" here for the same reason: `SUPPORTED_TOOLBOX` omits the field, and
+    // the wire posture never leaves a consumer to re-derive a fallback
+    // (../protocol.ts `LaneToolboxPosture.canvas`, ../../harnesses/toolbox.ts `useCanvas`). The
+    // canvas family is one BOOLEAN on the wire rather than the configuration object because
+    // `CanvasToolConfiguration.render` is a function and a replica handed a partial object would
+    // enforce different caps than the canonical harness.
+    canvas: false,
     maxIterations: 7,
     extraToolSources: { bootEcho: SHARED_APP_TOOL_SOURCES.timeNow },
     toolFolders: []
@@ -473,6 +481,9 @@ describe('B6 the real blueprint and the real rebuild path', () => {
                 // row is off on BOTH sides, so the mismatch below stays the
                 // `extraToolSources` name collision and nothing else.
                 browser: false,
+                // …and the same for the canvas family (2026-11-30 spec §12.7): off on BOTH sides,
+                // so the fifth value of the shape cannot be what this case faults either.
+                canvas: false,
                 maxIterations: 7,
                 extraToolSources: { timeNow: SHARED_APP_TOOL_SOURCES.timeNow },
                 toolFolders: []
@@ -482,14 +493,15 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         const blueprint = { record: presetToRecord(card), presetRebuild: posture };
 
         // THE PINNED SENTENCE carries the comparable shape, and the shape gained a FOURTH
-        // value when the browser row joined it (./lane-worker-loop.ts
-        // `toolboxPostureShape`): `[sharedToolbox, websearch, webfetch, browser,
-        // maxIterations, extraToolSources, toolFolders]`. Both sides say `false` here —
-        // the card never asked for the browser and its record therefore declares no
-        // `screenshot` row — so this case still isolates the `extraToolSources` name
-        // collision (arm 1 flips: `false` approved, `true` rebuilt) and nothing else.
+        // value when the browser row joined it and a FIFTH when the canvas family joined it
+        // (./lane-worker-loop.ts `toolboxPostureShape`): `[sharedToolbox, websearch, webfetch,
+        // browser, canvas, maxIterations, extraToolSources, toolFolders]`. Both sides say `false`
+        // for both environment families here — the card never asked for either, and its record
+        // therefore declares no `screenshot` and no `canvas` row — so this case still isolates the
+        // `extraToolSources` name collision (arm 1 flips: `false` approved, `true` rebuilt) and
+        // nothing else.
         expect(() => laneReplicaPreset(structuredClone(blueprint))).toThrowError(
-            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [true,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [true,false,false,false,false,"7",[["timeNow","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
         );
 
         // The guard is also callable directly on the rebuilt card, which is what the
@@ -575,7 +587,8 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         // the row, which is a session frozen BEFORE the deployment turned the browser on.
         // `SUPPORTED_TOOLBOX` (browser absent) is exactly that card. The approved posture
         // and the rebuilt card differ in the FOURTH value only — same `sharedToolbox`, the
-        // same two web rows, the same budget, the same extra source — so the fault below
+        // same two web rows, the SAME canvas arm (fifth value, `false` both sides), the same
+        // budget, the same extra source — so the fault below
         // cannot be anything but the browser arm: before it existed, this rebuild was
         // accepted and the lane ran a harness with no `screenshot` tool.
         const staleRegistry = createHarnessRegistry([], { creation: SUPPORTED_TOOLBOX });
@@ -587,7 +600,7 @@ describe('B6 the real blueprint and the real rebuild path', () => {
         expect(staleRecord.environmentTools).toBeUndefined();
 
         expect(() => laneReplicaPreset({ record: staleRecord, presetRebuild: enabledPosture })).toThrowError(
-            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,true,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
         );
 
         // DRIFT THE OTHER WAY — the record declares the row while the approved posture
@@ -599,7 +612,118 @@ describe('B6 the real blueprint and the real rebuild path', () => {
                 presetRebuild: { factory: 'profiled', toolbox: SUPPORTED_POSTURE }
             })
         ).toThrowError(
-            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,true,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+        );
+    });
+
+    it('propagates and validates the canvas posture on both sides of the drift check', () => {
+        // THE CANVAS FAMILY, SAME THREE-WAY CONTRACT (§12.7), pinned because a lane that runs a
+        // different TOOL SET than the canonical session declared is the silent
+        // widening/narrowing worker mode refuses. The three parties:
+        //   - ./capability.ts `laneToolboxPostureOf` puts `canvas: true` on the wire;
+        //   - ../harnesses/toolbox.ts `declaredToolboxNames` puts the THREE canvas doors in the
+        //     durable record;
+        //   - ../harnesses/registry.ts `recordToolbox` re-derives `canvas` from that declaration on
+        //     the way back, and ./lane-worker-loop.ts `toolboxPostureShape` compares the two.
+        // Nothing else in `SUPPORTED_TOOLBOX` moves, so a pass here proves the family PROPAGATES
+        // (record → replica) rather than merely surviving the comparison.
+        const enabledRegistry = createHarnessRegistry([], {
+            creation: { ...SUPPORTED_TOOLBOX, canvas: true }
+        });
+
+        enabledRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const enabled = enabledRegistry.find('boot') as HarnessPreset;
+        const enabledPosture = laneBootPosture(enabled).presetRebuild;
+        const enabledRecord = presetToRecord(enabled);
+
+        expect(enabledPosture?.toolbox.canvas).toBe(true);
+        // THE DECLARATION IS THE WIRE PROOF: exactly the three doors, because the web pair is off
+        // and `browser` is off on this card. Three names rather than one is the point — the kernel
+        // registers all three from one opt-in over one canvas instance registry, so a record that
+        // carried half the family would rebuild a lane that opens surfaces it cannot draw on.
+        expect(enabledRecord.environmentTools).toEqual(['canvas', 'userDraw', 'userView']);
+
+        const enabledReplica = laneReplicaPreset({ record: enabledRecord, presetRebuild: enabledPosture });
+
+        expect(enabledReplica.creation?.toolbox?.canvas).toBe(true);
+        // The replica's OWN registry carries every door — the same list the inline session exposes.
+        // An id this lane's `canvas start` reports is only usable on a lane that also registered
+        // `userDraw` and `userView`.
+        const replicaTools = Object.keys(enabledReplica.create(SETTINGS, () => undefined).tools);
+
+        for (const name of ['canvas', 'userDraw', 'userView']) {
+            expect(replicaTools).toContain(name);
+        }
+
+        // A record that names ONE of the three doors still restores the whole family:
+        // `recordToolbox` asks whether ANY canvas name is declared, because one opt-in registers
+        // all three over one registry. A record that declares only `userDraw` is a record whose
+        // harness also had `canvas` (it opened the surfaces) and `userView` (the family is one
+        // switch), so restoring the three doors is the faithful rebuild — and the same `some` rule
+        // is what keeps a record written before the family existed at `false`.
+        const partialReplica = laneReplicaPreset({
+            record: { ...enabledRecord, environmentTools: ['userDraw'] },
+            presetRebuild: enabledPosture
+        });
+
+        expect(partialReplica.creation?.toolbox?.canvas).toBe(true);
+
+        // THE TWO FAMILIES ARE INDEPENDENT SWITCHES. A record that declares the four browser doors
+        // and NO canvas row — every card frozen before 2026-11-30 — must restore `browser: true`
+        // and `canvas: false` together. A restore that inferred the canvas family from "this card
+        // had environment rows" would hand a frozen session three tools it never declared; one that
+        // lost the browsers because the canvas names are absent would be the same bug backwards.
+        const browserOnlyRegistry = createHarnessRegistry([], {
+            creation: { ...SUPPORTED_TOOLBOX, browser: true }
+        });
+
+        browserOnlyRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const browserOnlyPosture = laneBootPosture(browserOnlyRegistry.find('boot') as HarnessPreset).presetRebuild;
+
+        expect(browserOnlyPosture?.toolbox.browser).toBe(true);
+        expect(browserOnlyPosture?.toolbox.canvas).toBe(false);
+
+        const browserOnlyReplica = laneReplicaPreset({
+            record: {
+                ...enabledRecord,
+                environmentTools: ['screenshot', 'browser', 'userClick', 'userType']
+            },
+            presetRebuild: browserOnlyPosture
+        });
+
+        expect(browserOnlyReplica.creation?.toolbox?.browser).toBe(true);
+        expect(browserOnlyReplica.creation?.toolbox?.canvas).toBe(false);
+
+        // DRIFT — a session frozen BEFORE the deployment turned the canvas family on. The approved
+        // posture says `canvas: true` while the frozen record declares no canvas row, so the FIFTH
+        // value of the comparable shape is the only difference (arm 1 is the browser arm, `false`
+        // on both sides here). The lane is refused instead of running a harness with three tools
+        // the canonical session never declared.
+        const staleRegistry = createHarnessRegistry([], { creation: SUPPORTED_TOOLBOX });
+
+        staleRegistry.create({ name: 'boot', agents: ['general'] });
+
+        const staleRecord = presetToRecord(staleRegistry.find('boot') as HarnessPreset);
+
+        expect(staleRecord.environmentTools).toBeUndefined();
+
+        expect(() => laneReplicaPreset({ record: staleRecord, presetRebuild: enabledPosture })).toThrowError(
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
+        );
+
+        // DRIFT THE OTHER WAY — the WIDENING direction, arm 2 of the same check (§12.7). The frozen
+        // record declares the three canvas doors while the posture this lane was approved with says
+        // the family is OFF: the replica would register three tools the canonical session never
+        // declared, so the fifth value flips to `true` on the REBUILT side only. The posture below is
+        // the approved one with `canvas: false` and nothing else touched, so the shape differs in
+        // exactly one position — and `enabledRecord` declares no browser row, so the fourth value
+        // stays `false` on both sides.
+        const offPosture = { factory: 'profiled' as const, toolbox: { ...enabledPosture.toolbox, canvas: false } };
+
+        expect(() => laneReplicaPreset({ record: enabledRecord, presetRebuild: offPosture })).toThrowError(
+            `preset-not-rebuildable: the lane replica of harness "boot" would be built with a different toolbox posture than this session ([false,false,false,false,false,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] expected, [false,false,false,false,true,"7",[["bootEcho","${SHARED_APP_TOOL_SOURCES.timeNow}"]],[]] rebuilt). The frozen record's tool declaration cannot express the boot posture, so running the turn on a lane would execute a different harness. Run this session with threadExecution "inline", or state the card's tools consistently with its toolbox in the boot configuration.`
         );
     });
 });

@@ -675,17 +675,25 @@ describe('browser catalogue rows', () => {
             browser: createBrowserCatalogueRows({ enabled: true })
         });
 
-        // The last FOUR rows are the Browser rows, in the kernel's order. Indexed access,
-        // not `.at(-1)`: the package `lib` omits es2022, so `Array.prototype.at` is not in
-        // the programme's types (and `tsconfig` excludes `**/*.test.ts`, so `yarn typecheck`
-        // would never say so).
+        // The last SEVEN rows are the two environment families, each in the kernel's order: the
+        // four Browser rows (descriptors 255-258), then the THREE canvas rows (259-261,
+        // ./canvas.ts) which the catalogue appends AFTER this family since 2026-11-30
+        // (./index.ts, spec §12.2). The browser rows are therefore no longer the tail, and this
+        // test says so explicitly rather than hiding it in a shorter slice: an injected canvas
+        // family that landed BEFORE the browser rows would fail here too. Indexed access, not
+        // `.at(-1)`: the package `lib` omits es2022, so `Array.prototype.at` is not in the
+        // programme's types (and `tsconfig` excludes `**/*.test.ts`, so `yarn typecheck` would
+        // never say so).
         const enabledEntries = [...enabled.entries];
 
-        expect(enabledEntries.slice(-4).map((entry) => entry.name)).toEqual([
+        expect(enabledEntries.slice(-7).map((entry) => entry.name)).toEqual([
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         for (const name of BROWSER_TOOL_NAMES) {
@@ -694,15 +702,20 @@ describe('browser catalogue rows', () => {
             expect(enabled.find(name)?.tool).toBe(enabled.tools[name]);
         }
 
-        // The default catalogue an unconfigured host gets: listed, not callable.
+        // The default catalogue an unconfigured host gets: listed, not callable. SEVEN again,
+        // because the canvas trio is listed in BOTH opt-in states exactly like this family
+        // (./canvas.ts, spec §12.1), so it sits behind the four disabled browser rows here too.
         const disabled = createToolCatalogue({ websearch: keylessSearch() });
         const disabledEntries = [...disabled.entries];
 
-        expect(disabledEntries.slice(-4).map((entry) => entry.name)).toEqual([
+        expect(disabledEntries.slice(-7).map((entry) => entry.name)).toEqual([
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         for (const name of BROWSER_TOOL_NAMES) {
@@ -754,16 +767,22 @@ describe('browser catalogue rows', () => {
         });
 
         // An uninstalled engine never DROPS a row — it refuses to advertise it as ready. The
-        // Browser rows are still last (the catalogue's order is the descriptor's, not the
-        // availability's), and `POST /tools/browser` on this boot is an `unconfigured`
-        // refusal rather than a call into a missing binary.
+        // Browser rows are still in their kernel position (the catalogue's order is the
+        // descriptor's, not the availability's), followed by the THREE canvas rows — which on this
+        // host are the interesting neighbour: `canvas` and `userDraw` are callable with the opt-in
+        // alone, so a host that has no Playwright still lists seven environment rows and can call
+        // six different kinds of them (./canvas.ts). `POST /tools/browser` on this boot is an
+        // `unconfigured` refusal rather than a call into a missing binary.
         const entries = [...missing.entries];
 
-        expect(entries.slice(-4).map((entry) => entry.name)).toEqual([
+        expect(entries.slice(-7).map((entry) => entry.name)).toEqual([
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         for (const name of BROWSER_TOOL_NAMES) {
@@ -818,6 +837,13 @@ describe('browser toolbox posture', () => {
         // when its own declaration names it AND the catalogue can run it (./descriptor.ts),
         // and the filter's candidate set is exactly the six names above. Pinning the filter
         // list here is what keeps `environmentTools` and `coreTools` from being edited apart.
+        // It also fixes the array's MEANING for the family that joined it on 2026-11-30: these are
+        // the environment rows a wire run declares up front, which is why the THREE canvas doors are
+        // not here (they are `searchable` / `alwaysDeclared: false` — ./toolbox.ts:291-314 records
+        // the reasoning, and ./canvas.test.ts
+        // `advertises the canvas trio as registered rows, never as a core declaration` pins the
+        // three projections on one card). Adding them is an engine-posture decision, not a free
+        // extension of this list.
         expect(CORE_ENVIRONMENT_TOOL_NAMES).toEqual([
             'search',
             'fetch',

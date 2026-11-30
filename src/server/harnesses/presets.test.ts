@@ -255,10 +255,23 @@ const card = (name: string, team: readonly string[]) => ({
     // The environment rows the live cards state on their declaration AND on their factory
     // since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`): the two web rows, then the FOUR
     // browser doors one `browser: true` registers
-    // (../../engine/harness.ts `browserOperations`). Six names, because a card that declared
-    // only `screenshot` would under-advertise a harness that also registers `browser`,
-    // `userClick` and `userType` — and ./descriptor.ts advertises rows name by name.
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType']
+    // (../../engine/harness.ts `browserOperations`), then the THREE canvas doors one
+    // `canvas: true` registers (§12.6 of docs/tasks/2026-11-30-canvas-tool.md — one canvas
+    // instance registry and one `SurfaceRouter` behind `canvas`, `userDraw`, `userView`).
+    // Nine names, because a card that declared only `screenshot`/`canvas` would under-advertise
+    // a harness that also registers `browser`, `userClick`, `userType`, `userDraw` and
+    // `userView` — and ./descriptor.ts advertises rows name by name.
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        'canvas',
+        'userDraw',
+        'userView'
+    ]
 });
 
 // The agents one caller may delegate to, derived from the RANKS the RUNNING harness publishes
@@ -662,7 +675,12 @@ describe('one toolbox, different agents', () => {
         // request. FOUR names because one opt-in registers the render (`screenshot`) AND the
         // three live-instance doors (`browser`, `userClick`, `userType`) from a single shared
         // instance registry (../../engine/harness.ts `browserOperations`), and the order below
-        // is the order that registration runs.
+        // is the order that registration runs. The THREE canvas rows join the same tail on
+        // 2026-11-30 (docs/tasks/2026-11-30-canvas-tool.md §12.6): the same shipped factories
+        // also state `canvas: true`, and one opt-in registers the lifecycle door (`canvas`)
+        // plus the two surface verbs (`userDraw`, `userView`) over one canvas instance
+        // registry and one `SurfaceRouter`, in kernel order 259-261 — immediately after the
+        // browser family's 255-258.
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -676,7 +694,10 @@ describe('one toolbox, different agents', () => {
                 'screenshot',
                 'browser',
                 'userClick',
-                'userType'
+                'userType',
+                'canvas',
+                'userDraw',
+                'userView'
             ]);
         }
 
@@ -727,11 +748,15 @@ describe('one toolbox, different agents', () => {
             'search',
             'fetch',
             // The whole browser family: the render plus the three instance doors, from the
-            // one `browser: true` these factories state.
+            // one `browser: true` these factories state — and the whole canvas family beside
+            // it, from the one `canvas: true` the same factories state (§12.6).
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         vi.stubEnv('EXA_API_KEY', '');
@@ -747,11 +772,17 @@ describe('one toolbox, different agents', () => {
             'fetch',
             // The browser rows need no credential either — their cost is a Chromium binary,
             // and the shipped live factories state the opt-in (./presets.ts
-            // `LIVE_CARD_TOOLBOX`), so a keyless host still registers all four.
+            // `LIVE_CARD_TOOLBOX`), so a keyless host still registers all four. The canvas
+            // rows follow the same rule: no credential (only `userView` needs the optional
+            // `playwright` package, and registration itself does not), and the same shipped
+            // factory object states `canvas: true` (§12.6).
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         // One agent at one rank — so there is nobody strictly below it, and the kernel registers
@@ -955,7 +986,9 @@ describe('one toolbox, different agents', () => {
         // browser rows follow the same rule (no credential, a binary instead), stated on
         // every live factory since 2026-11-29 (./presets.ts `LIVE_CARD_TOOLBOX`) — and they
         // are the whole family, because the one opt-in registers the render and the three
-        // live-instance doors together.
+        // live-instance doors together. The canvas rows join the same tail: `LIVE_CARD_TOOLBOX`
+        // states `canvas: true` beside `browser: true`, and no credential is involved
+        // (docs/tasks/2026-11-30-canvas-tool.md §12.6).
         for (const name of TEAMED) {
             expect(registeredTools(name)).toEqual([
                 ...CORE,
@@ -968,7 +1001,10 @@ describe('one toolbox, different agents', () => {
                 'screenshot',
                 'browser',
                 'userClick',
-                'userType'
+                'userType',
+                'canvas',
+                'userDraw',
+                'userView'
             ]);
         }
 

@@ -13,6 +13,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WEB_FETCH_METADATA, WEB_SEARCH_METADATA } from '../../engine/harness';
 import { createToolCatalogue, describeHarness, findPreset } from './index';
+// The canvas rows' opt-in hint, re-exported by the catalogue barrel from ./canvas.ts. It is
+// imported rather than restated because the pin below asserts the EXACT sentence an operator
+// reads on a host that never opted in — and that sentence must stay one string with the one
+// ./canvas.ts stamps on all three disabled rows (the browser family's equivalent pin is in
+// ./browser.test.ts).
+import { CANVAS_UNCONFIGURED_HINT } from './index';
 import {
     createWebSearchCatalogueEntry,
     WEBSEARCH_ENVIRONMENT,
@@ -181,7 +187,20 @@ describe('tool catalogue', () => {
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            // THE CANVAS ROWS, appended AFTER the browser rows on 2026-11-30 (canvas-tool spec
+            // §12.2) because the display order is the kernel's registration order and the canvas
+            // family is descriptor 259-261, immediately after the browser family's 255-258. THREE
+            // rows because one `canvas` opt-in registers the lifecycle door and the two surface
+            // verbs over one canvas instance registry and one `SurfaceRouter`
+            // (./canvas.ts `CANVAS_TOOL_NAMES`), and each appears exactly once because
+            // `createCoreToolEntries()` filters the whole `canvas` activation
+            // (./core.ts `CATALOGUE_REPRESENTED_ACTIVATIONS`). They stay at the END for the same
+            // reason the browser rows do: a client that executes the list without reading
+            // `availability` must not meet a possibly non-callable row in the middle of it.
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
 
         // Existing tools keep working exactly as before; only the two web rows carry
@@ -199,6 +218,27 @@ describe('tool catalogue', () => {
         for (const name of ['screenshot', 'browser', 'userClick', 'userType']) {
             expect(catalogue.find(name)?.availability?.state).toBe('unconfigured');
             expect(catalogue.tools[name]).toBeUndefined();
+        }
+        // THE CANVAS DEFAULT IS OFF TOO — but for a per-row reason the browser family does not
+        // have (./canvas.ts): with no `canvas` opt-in all three rows are `unconfigured` with the
+        // OPT-IN hint, and the probe is not even consulted, because a deployment that never asked
+        // for the family has no `userView` to be missing a renderer for. `canvas` and `userDraw`
+        // would be callable on a Chromium-less host once the flag is on; on THIS host, with the
+        // flag off, none of the three is.
+        for (const name of ['canvas', 'userDraw', 'userView']) {
+            const entry = catalogue.find(name);
+
+            expect(entry?.availability).toEqual({
+                state: 'unconfigured',
+                hint: CANVAS_UNCONFIGURED_HINT
+            });
+            expect(catalogue.tools[name]).toBeUndefined();
+            // All THREE are session-bound, unlike `screenshot`: every canvas row addresses a
+            // `canvas-N` id in one harness's registry (../api.ts's session gate, and
+            // ../api-reads.ts's `session_bound` / `execution.scope` projections).
+            expect(entry?.sessionBound).toBe(true);
+            expect(entry?.group).toBe('Canvas');
+            expect(entry?.visibility).toBe('searchable');
         }
     });
 

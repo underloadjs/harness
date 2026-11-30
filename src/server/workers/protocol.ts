@@ -163,6 +163,21 @@ export type LaneToolboxPosture = {
     // lane that opens an instance reaps it in its `dispose` frame
     // (./lane-worker-loop.ts `closeOwnedBrowsers`).
     browser: boolean;
+    // THE CANVAS FAMILY (2026-11-30 canvas-tool spec §12.7), materialized with the SAME rule as
+    // `browser` — stated-and-not-false, its own FALSE floor, and a BOOLEAN rather than the
+    // configuration. Two reasons the object cannot cross, and only one of them is shared with the
+    // browser row: `CanvasToolConfiguration.render` is a function (the rasterizer seam, exactly
+    // `BrowserToolConfiguration.capture`), and a replica handed a PARTIAL object would silently
+    // enforce different geometry caps and a different `maxBytes` target than the canonical
+    // harness. So a lane registers all three doors (`canvas`, `userDraw`, `userView`) on the
+    // engine's default bounds — one boolean is the whole family, because the three share one
+    // canvas instance registry and one `SurfaceRouter` — which is the same reconstruction a
+    // durable restore makes (./../harnesses/registry.ts `recordToolbox`) and the posture the
+    // worker's drift check compares (./lane-worker-loop.ts `toolboxPostureShape`). There is NO
+    // canvas leg in the worker's `dispose` teardown (./lane-worker-loop.ts `closeOwnedBrowsers`
+    // is the browser one): a canvas is an op log in this thread's heap, not a child process, so
+    // §8.6 ships no process-wide `closeCanvasInstances()` and a lane that dies leaks nothing.
+    canvas: boolean;
     // A finite budget, or `Infinity` when the card deliberately states it. Omitted
     // means the card states none (the factory default).
     maxIterations?: number;

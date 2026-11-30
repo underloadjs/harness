@@ -41,6 +41,11 @@ export const TOOL_ENTRY_EXTENSION = '.tool.ts';
 // Wire-name alphabet, identical to the registration gate in core/tool-source.ts.
 const WIRE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
+// The activation vocabulary. `canvas` is the 2026-11-30 canvas-tool family
+// (`tools/runtime/{canvas,userDraw,userView}.tool.ts`), registered on the same
+// configuration-triggered posture as `browser`; the order of this list is the order the
+// rejection message quotes, and ../tools/descriptors.ts keeps the matching CATALOGUE order
+// (`ACTIVATION_ORDER`), so a new activation has to be added to both.
 const ACTIVATIONS: readonly ToolActivation[] = [
     'always',
     'creation',
@@ -50,7 +55,8 @@ const ACTIVATIONS: readonly ToolActivation[] = [
     'threads',
     'websearch',
     'webfetch',
-    'browser'
+    'browser',
+    'canvas'
 ];
 
 const GROUPS: readonly ToolGroup[] = ['runtime', 'preset', 'external'];

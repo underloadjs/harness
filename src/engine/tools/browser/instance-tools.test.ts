@@ -24,6 +24,11 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BROWSER_ID_PATTERN, BROWSER_METADATA, USER_CLICK_METADATA, USER_TYPE_METADATA, createBrowserToolset } from './index';
+
+// The surface-id grammar, asserted as a LITERAL rather than imported: ../surface/router.ts owns
+// the exported constant (§6.2), and ./user-alias.test.ts is where the three copies — the router's,
+// the configured schema, and the zero-import entries — are pinned together.
+const SURFACE_ID_LITERAL = '^(browser|canvas|game)-[0-9]+$';
 import { resolveToolParameters } from '../../core';
 import type { DnsLookup } from '../webfetch/request';
 import type {
@@ -253,14 +258,23 @@ describe('the declared surface', () => {
         expect((properties.viewport as Record<string, unknown>).additionalProperties).toBe(false);
     });
 
-    it('declares the interaction schemas with both required arguments and the id pattern', () => {
+    it('declares the interaction schemas: `selector` required, the two id spellings in a root oneOf', () => {
         const click = USER_CLICK_METADATA.parameters as Record<string, unknown>;
         const type = USER_TYPE_METADATA.parameters as Record<string, unknown>;
 
-        expect(Object.keys(click.properties as Record<string, unknown>)).toEqual(['browserId', 'selector', 'button', 'doubleClick', 'timeoutMs']);
-        expect(click.required).toEqual(['browserId', 'selector']);
+        expect(Object.keys(click.properties as Record<string, unknown>)).toEqual(['browserId', 'surfaceId', 'selector', 'button', 'doubleClick', 'timeoutMs']);
+        // §5.4: the id requirement is no longer in `required` — it moved into the root `oneOf`, so
+        // "exactly one of the two spellings" is a branch rule and `selector` is the only plain
+        // requirement. The configured copy and the zero-import entry are the same schema, which
+        // ./user-alias.test.ts pins end to end.
+        expect(click.required).toEqual(['selector']);
+        expect(click.oneOf).toEqual([{ required: ['browserId'] }, { required: ['surfaceId'] }]);
         expect(click.additionalProperties).toBe(false);
         expect((click.properties as Record<string, Record<string, unknown>>).browserId.pattern).toBe(BROWSER_ID_PATTERN);
+        // The union pattern is the alias's whole grammar: kind, dash, number, for every kind the
+        // `user*` contract knows — including the reserved `game`.
+        expect((click.properties as Record<string, Record<string, unknown>>).surfaceId.pattern).toBe(SURFACE_ID_LITERAL);
+        expect((type.properties as Record<string, Record<string, unknown>>).surfaceId.pattern).toBe(SURFACE_ID_LITERAL);
         expect((click.properties as Record<string, Record<string, unknown>>).button).toEqual({
             type: 'string',
             enum: ['left', 'right', 'middle']
@@ -268,12 +282,14 @@ describe('the declared surface', () => {
 
         expect(Object.keys(type.properties as Record<string, unknown>)).toEqual([
             'browserId',
+            'surfaceId',
             'selector',
             'text',
             'pressEnter',
             'timeoutMs'
         ]);
-        expect(type.required).toEqual(['browserId', 'selector']);
+        expect(type.required).toEqual(['selector']);
+        expect(type.oneOf).toEqual([{ required: ['browserId'] }, { required: ['surfaceId'] }]);
         // `text` has no `minLength`: an empty string is legal and means "focus the field".
         expect((type.properties as Record<string, Record<string, unknown>>).text.maxLength).toBe(4_096);
         expect(Object.keys((type.properties as Record<string, Record<string, unknown>>).text)).toEqual(['type', 'maxLength', 'description']);
@@ -351,13 +367,38 @@ describe('the schema door', () => {
         });
     });
 
-    it('requires both interaction arguments', () => {
+    it('refuses an interaction call with no id through the oneOf, and one with no selector through `required`', () => {
+        // §5.4: with the id requirement moved into the root `oneOf`, "no id at all" is a branch
+        // failure (matched 0) rather than a `$.browserId is required.` — a DIFFERENT sentence from
+        // the body's, which is the point of keeping the two tables apart (section 3).
         expect(() => resolveToolParameters(USER_CLICK_METADATA.parameters as Record<string, unknown>, { selector: '#go' }, 'model')).toThrow(
-            '$.browserId is required.'
+            '$ must match exactly one of the allowed shapes (matched 0).'
         );
         expect(() => resolveToolParameters(USER_TYPE_METADATA.parameters as Record<string, unknown>, { browserId: 'browser-1' }, 'model')).toThrow(
             '$.selector is required.'
         );
+        // Both spellings match two branches, which is the ambiguous case the schema refuses before
+        // the body's own sentence ever runs.
+        expect(() =>
+            resolveToolParameters(USER_CLICK_METADATA.parameters as Record<string, unknown>, { browserId: 'browser-1', surfaceId: 'browser-1', selector: '#go' }, 'model')
+        ).toThrow('$ must match exactly one of the allowed shapes (matched 2).');
+    });
+
+    it('accepts either id spelling, and keeps `pattern` documentation for the validator', () => {
+        // `surfaceId` naming a browser instance is a legal model call, not a fallback: the schema
+        // passes it and the body resolves it (./user-alias.test.ts section 2).
+        const viaAlias = { surfaceId: 'browser-1', selector: '#go' };
+
+        expect(resolveToolParameters(USER_CLICK_METADATA.parameters as Record<string, unknown>, viaAlias, 'model')).toEqual(viaAlias);
+        expect(
+            resolveToolParameters(USER_TYPE_METADATA.parameters as Record<string, unknown>, { surfaceId: 'canvas-1', selector: '#q', text: 'hi' }, 'model')
+        ).toEqual({ surfaceId: 'canvas-1', selector: '#q', text: 'hi' });
+
+        // `pattern` is documentation for THIS validator (../core/schema-validation.ts:13-15), so a
+        // malformed id reaches the body, whose sentence is pinned in ./user-alias.test.ts.
+        expect(
+            resolveToolParameters(USER_CLICK_METADATA.parameters as Record<string, unknown>, { surfaceId: 'page-1', selector: '#go' }, 'model')
+        ).toEqual({ surfaceId: 'page-1', selector: '#go' });
     });
 });
 

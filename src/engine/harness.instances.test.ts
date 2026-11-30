@@ -240,6 +240,10 @@ describe('registration of the browser-instance family', () => {
         ]);
         expect(propertyNames(rowFor(writer, 'userClick'))).toEqual([
             'browserId',
+            // The §5.4 alias, registered in the SAME position the factory declares it: the id
+            // requirement moved from `required` to the root `oneOf` below, and `browserId` stays
+            // first so a 1.x caller reading the schema sees the spelling it always used.
+            'surfaceId',
             'selector',
             'button',
             'doubleClick',
@@ -247,6 +251,7 @@ describe('registration of the browser-instance family', () => {
         ]);
         expect(propertyNames(rowFor(writer, 'userType'))).toEqual([
             'browserId',
+            'surfaceId',
             'selector',
             'text',
             'pressEnter',
@@ -254,14 +259,24 @@ describe('registration of the browser-instance family', () => {
         ]);
 
         expect((rowFor(writer, 'browser').parameters as Record<string, unknown>).required).toEqual(['action']);
+        // Only `selector` stays in the root `required`; the id moved into `oneOf`, which is how
+        // "exactly one of the two spellings" is expressible at all (§5.4).
         expect((rowFor(writer, 'userClick').parameters as Record<string, unknown>).required).toEqual([
-            'browserId',
             'selector'
         ]);
         expect((rowFor(writer, 'userType').parameters as Record<string, unknown>).required).toEqual([
-            'browserId',
             'selector'
         ]);
+        // The pair itself, pinned as data on the REGISTERED row (not just on the factory's
+        // copy): both spellings present matches two branches and neither matches none, and this
+        // is the half the validator refuses. `./tools/browser/user-alias.test.ts` pins the same
+        // rule through a real call; this pins that the harness published it.
+        for (const name of ['userClick', 'userType'] as const) {
+            expect((rowFor(writer, name).parameters as Record<string, unknown>).oneOf).toEqual([
+                { required: ['browserId'] },
+                { required: ['surfaceId'] }
+            ]);
+        }
 
         // `browser: {}` is the Chromium posture, so the words are the catalogue's own — the same
         // rule `screenshot` pins in ./harness.browser.test.ts:146-183. The two interaction rows

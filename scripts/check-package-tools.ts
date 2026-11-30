@@ -135,19 +135,31 @@ const RUNTIME_SOURCE_ENTRIES = [
     // FAILURE, and the web-entry check below compiles and registers each one.
     'browser.tool.ts',
     'userClick.tool.ts',
-    'userType.tool.ts'
+    'userType.tool.ts',
+    // The canvas family (2026-11-30 canvas-tool brief §10.6). Same rule and the same shape:
+    // three zero-import rows whose state lives in `harness.runtime.canvas|userDraw|userView`
+    // and in the per-harness canvas registry behind it. Listing them makes a missing entry a
+    // FAILURE rather than a line in `additionalRuntime`, and the web-entry check below compiles
+    // and registers each one without ever minting a surface.
+    'canvas.tool.ts',
+    'userDraw.tool.ts',
+    'userView.tool.ts'
 ];
 // The opt-in rows this gate compiles and registers without invoking: each needs a
 // configured harness (a provider closure for `fetch`/`search`, a Chromium launch posture
-// for `screenshot` and for the three live-instance rows), so the check proves independent
-// loadability and a source record, and never makes a network call or starts a browser.
+// for `screenshot` and for the three live-instance rows, and a `canvas` opt-in for the three
+// surface rows), so the check proves independent loadability and a source record, and never
+// makes a network call, starts a browser, or renders an image.
 const WEB_SOURCE_ENTRIES = [
     'fetch.tool.ts',
     'search.tool.ts',
     'screenshot.tool.ts',
     'browser.tool.ts',
     'userClick.tool.ts',
-    'userType.tool.ts'
+    'userType.tool.ts',
+    'canvas.tool.ts',
+    'userDraw.tool.ts',
+    'userView.tool.ts'
 ];
 // App tool entries (T25): DERIVED from the server tools folders, never a hand list.
 // The layout is the contract: `src/server/tools/shared` IS the shared toolbox. There used

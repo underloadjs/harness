@@ -93,7 +93,8 @@ configuration satisfies, in `order` (scan order):
 | `threads` | the session opens its first independent thread |
 | `websearch` | `websearch` is configured AND a provider key resolved (`createWebSearchTool` returned a tool) |
 | `webfetch` | `webfetch` is configured (the factory always returns a tool: the `native` provider needs no key) |
-| `browser` | `configuration.browser` is set to anything other than `false`. ONE `createBrowserToolset()` per harness (`src/engine/harness.ts:7278`) registers FOUR rows over one instance registry — `screenshot` 255, `browser` 256, `userClick` 257, `userType` 258 — and, like the web rows, a host-registered tool of the same wire name wins and the configured operation replaces the entry's description, tags, schema and visibility at registration. Chromium is NOT probed at registration: a missing module or binary fails the first CALL with the install-command sentence, which is the honest posture for a deployment dependency |
+| `browser` | `configuration.browser` is set to anything other than `false`. ONE `createBrowserToolset()` per harness (`src/engine/harness.ts:7359`) registers FOUR rows over one instance registry — `screenshot` 255, `browser` 256, `userClick` 257, `userType` 258 — and, like the web rows, a host-registered tool of the same wire name wins and the configured operation replaces the entry's description, tags, schema and visibility at registration. Chromium is NOT probed at registration: a missing module or binary fails the first CALL with the install-command sentence, which is the honest posture for a deployment dependency |
+| `canvas` | `configuration.canvas` is `true` or a configuration object. `false`, an absent field, and anything outside the two shapes the field takes (`HarnessConfiguration.canvas` is `boolean | CanvasToolConfiguration`, `src/engine/types/index.ts:6329`) all register NOTHING: there is no third posture to document — `'auto'` is not a canvas value anywhere in the shipped surface (the server's own toolbox posture for the family is a plain boolean, `src/server/workers/protocol.ts:180`) — and the registration test is POSITIVE (`src/engine/harness.ts:7420-7425` lists the two enabled shapes), so a fourth spelling of "off" cannot silently open three rows. ONE `createCanvasToolset()` per harness (`:7437`) registers THREE rows over one canvas instance registry and one `SurfaceRouter` — `canvas` 259, `userDraw` 260, `userView` 261 — with the same host-tool-wins and configured-metadata replacement as the web and browser rows. All three declare `sessionBound: true`: a `canvas-N` id resolves only inside the harness that minted it. Chromium is NOT probed at registration, and two of the three rows never need it — `canvas` and `userDraw` move a vector scene, and only `userView` lazy-loads the optional Playwright engine at the first render (`src/engine/tools/canvas/render.ts:193`), failing the CALL with the install sentence |
 
 For both web rows a host-registered tool of the same wire name wins, and the
 provider surface (description, tags, and the per-harness `provider` enum)
@@ -122,13 +123,32 @@ capability ordered by cost (open the window, photograph it, click it, type in it
 they share belongs to ONE `createBrowserToolset()` closure: one instance registry
 (`src/engine/tools/browser/instances.ts:264`) mints every `browser-N` id, caps a harness at four
 live instances (`:76`), and is released by a per-harness disposer pushed beside the registration
-(`src/engine/harness.ts:7276`) — an instance has no idle timer, so nothing else in this package
+(`src/engine/harness.ts:7361`) — an instance has no idle timer, so nothing else in this package
 would ever close one. The rows split on `sessionBound`: `screenshot` declares `false` (a one-shot
 render with a real server-catalogue implementation, so a session-less call has something to run)
 and the three instance rows declare `true` (their ids resolve only inside the harness that minted
 them, and there is no standalone body for a session-less call). What that flag does NOT do yet is
 gate the global route — the scope is recorded in `docs/tasks/2026-11-29-browser-tool.md` §9.5 and
 in the `download` note in `knowledge.md`, which is in the same position.
+The `canvas` activation (2026-11-30 canvas-tool spec §10.1) is the same family rule applied to a
+cheaper resource, and the activation that registers THREE rows: `canvas.tool.ts`,
+`userDraw.tool.ts`, `userView.tool.ts` at orders **259-261** — immediately after the browser four,
+because the two families read as one list (open a surface, change it, look at it). All three are
+`visibility: searchable`, `mode: sync` and `sessionBound: true`; unlike `screenshot`, this family has
+no session-independent member, since every one of them addresses a `canvas-N` id in the harness that
+minted it. The state they share belongs to ONE `createCanvasToolset()` closure
+(`src/engine/harness.ts:7435`): one canvas instance registry (`src/engine/tools/canvas/instances.ts:417`)
+mints every `canvas-N` id, caps a harness at eight live scenes (`:90`), serializes every
+`clear`/`draw`/`render` onto that canvas' own queue, and is released by a per-harness disposer pushed
+AFTER the browser one and labelled `canvas-instances` (`src/engine/harness.ts:7440`) — disposers run
+in reverse registration order (`:2387`), so a canvas rasterizer sharing the browser engine is torn
+down before the browsers are. What this activation does NOT do is load Chromium to decide anything:
+`canvas` and `userDraw` never touch the engine, and the only path to Playwright is a non-literal
+`import()` inside the default renderer at the first `userView` (`src/engine/tools/canvas/render.ts:193`).
+Both families register their registry on ONE per-harness `SurfaceRouter` at their own construction
+site (`src/engine/harness.ts:7363` and `:7442`), which is what turns a `canvas-1` id handed to
+`userClick` into a capability refusal naming `userDraw` rather than an unknown-id miss; the router
+itself owns no lifecycle and disposes nothing (`src/engine/tools/surface/router.ts`).
 The `knowledge` row (`src/tools/runtime/knowledge.tool.ts`) is the runtime-group
 counterpart of the `download` sentence: `group: runtime`, `activation: always`, `order: 95`
 (after the five per-session stores at 55-90 and before `agentManage` 100 — registration order
@@ -222,10 +242,20 @@ too — `tools/websearch/` (`exa.ts`, `tavily.ts`, `linkup.ts`) and
 `tools/webfetch/` (`native.ts`, `exa.ts`, `linkup.ts`). The browser family ships the same way:
 four zero-import entries (`tools/runtime/screenshot.tool.ts`, `browser.tool.ts`,
 `userClick.tool.ts`, `userType.tool.ts`) plus `tools/browser/` (`index.ts`, `playwright.ts`,
-`instances.ts`, `fit.ts`), the launch posture, instance registry and SSRF posture all living in
+`instances.ts`, `fit.ts`, and since the canvas pass `media.ts` — the `encodeBase64`/`extensionFor`/
+`attachmentFor` helpers extracted out of `index.ts` so the canvas family attaches images through the
+same code instead of a second pipeline), the launch posture, instance registry and SSRF posture all living in
 the harness closure instead of in the entry — which is what
 `scripts/check-package-tools.ts:131-138` pins when it compiles those four rows and asserts
-`dependencies: []`. The registered entries
+`dependencies: []`. The canvas family ships the same shape: three zero-import entries
+(`tools/runtime/canvas.tool.ts`, `userDraw.tool.ts`, `userView.tool.ts` — listed at `:144-146` so a
+missing row is a FAILURE, and compiled by the same opt-in check at `:160-162`) plus
+`tools/canvas/` (`index.ts`, `instances.ts`, `svg.ts`, `render.ts`) and `tools/surface/`
+(`router.ts`, `index.ts` — `userView` lives with the router because its first act is resolving a
+surface, not rendering a canvas). The scene caps, the per-canvas queue and the rasterizer live in the
+harness closure behind `harness.runtime.canvas|userDraw|userView`, and `render.ts` is the family's
+only link to Playwright, reached through a non-literal `import()` inside the renderer, so a compiled
+revision of any of the three entries still loads no browser. The registered entries
 delegate provider/credential operations to the harness that owns them; startup
 supplies the configured metadata/runtime closure. `download` is different:
 `tools/webdownload/download.tool.ts` is a self-contained preset entry with no

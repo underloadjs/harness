@@ -20,15 +20,19 @@
 //   - a slash command or a direct tool call executed here reaches the authority through the
 //     same door (src/harness.ts ~2690 / ~2804 / ~3370 call `runtime.*`, not
 //     `handle.runtime.*`), so an operator action performed on a lane still has one writer;
-//   - `delegate`, `search`, `fetch` and the FOUR browser doors (`screenshot`, `browser`,
-//     `userClick`, `userType`) stay local (./capability.ts
+//   - `delegate`, `search`, `fetch`, the FOUR browser doors (`screenshot`, `browser`,
+//     `userClick`, `userType`) and the THREE canvas doors (`canvas`, `userDraw`, `userView`)
+//     stay local (./capability.ts
 //     LOCAL_RUNTIME_METHODS): their loop and IO are the work isolation protects - a Chromium
 //     render belongs on this thread exactly like a provider round trip - and their shared
 //     effects (a delegated transcript, an archived result) are committed as operations, never
 //     merged. The browser writes nothing of its own to the canonical document: it renders and
 //     returns media into the lane's own tool result, and a lane without the optional
 //     `playwright` dependency fails the CALL naming the install, as a lane without a `search`
-//     credential does. The three live-instance doors add a LIFECYCLE duty rather than a
+//     credential does. The canvas family is that posture with the Chromium HALF removed:
+//     `canvas` and `userDraw` are a validated op log with NO optional dependency, and only
+//     `userView` renders (2026-11-30 canvas-tool spec §12.7), so a lane runs the family twice
+//     with nothing installed and fails the third CALL naming the install. The three live-instance doors add a LIFECYCLE duty rather than a
 //     canonical one: an instance is a child process of THIS thread, its id travels back in
 //     the lane's own tool result, and nothing else can close it - so the `dispose` frame
 //     below reaps what this worker opened before `process.exit`, because `terminate()` from
@@ -1674,6 +1678,17 @@ const toolboxPostureShape = (toolbox: HarnessToolboxDefaults): string => {
         toolbox.websearch ?? shared,
         toolbox.webfetch ?? shared,
         toolbox.browser !== undefined && toolbox.browser !== false,
+        // THE CANVAS ARM (2026-11-30 spec §12.7), the fifth value and the same shape of rule:
+        // `createToolboxHarness`'s `useCanvas` predicate — stated-and-not-false, its own false
+        // floor — which is also how ./capability.ts `laneToolboxPostureOf` built the expected
+        // side and how ../harnesses/registry.ts `recordToolbox` re-derives the restored side from
+        // the record's declared names. It compares ENABLED-NESS, not the configuration:
+        // `HarnessToolboxDefaults.canvas` may hold the tool-configuration OBJECT (with the
+        // `render` function) while ./protocol.ts `LaneToolboxPosture.canvas` carries a BOOLEAN, so
+        // a capped card rebuilds on the engine's default bounds on BOTH the lane and a durable
+        // restore — and the arm still catches the axis that changes the tool SET, which is the
+        // only difference that can change a turn.
+        toolbox.canvas !== undefined && toolbox.canvas !== false,
         toolbox.maxIterations === undefined ? null : String(toolbox.maxIterations),
         Object.entries(toolbox.extraToolSources ?? {}).sort(([left], [right]) =>
             left < right ? -1 : left > right ? 1 : 0
@@ -1683,7 +1698,7 @@ const toolboxPostureShape = (toolbox: HarnessToolboxDefaults): string => {
 };
 
 // The rebuilt preset must state EXACTLY the posture the blueprint approved. It usually
-// will: `presetFromRecord` infers `sharedToolbox`/`websearch`/`webfetch`/`browser` from
+// will: `presetFromRecord` infers `sharedToolbox`/`websearch`/`webfetch`/`browser`/`canvas` from
 // the record's declared names and takes the rest from the posture passed in. The check
 // exists for the case where the record's declaration CANNOT express the card's posture
 // (a boot card that stated a `tools` list inconsistent with its factory, an extra

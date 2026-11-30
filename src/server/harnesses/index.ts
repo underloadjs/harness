@@ -21,6 +21,9 @@
 //
 // Cross-references:
 //   - ./websearch  — the always-listed, conditionally-callable search entry
+//   - ./browser    — the four browser doors, gated by the `browser` opt-in and Chromium
+//   - ./canvas     — the three canvas doors, gated by the `canvas` opt-in (and `userView`
+//                    alone by Chromium)
 //   - ./types      — CatalogueEntry / ToolAvailability / ToolGroup
 //   - ../handler.ts — GET /api/tools, POST /api/tools/:name
 //   - ../cli/index.ts      — `--tools` and `/tools`
@@ -41,6 +44,12 @@ import type { WebFetchCatalogueEntry } from './webfetch';
 // here (./browser.ts). One builder, one instance registry, four always-listed rows.
 import { createBrowserCatalogueRows } from './browser';
 import type { BrowserCatalogueRows } from './browser';
+// The canvas rows: the whole family (`canvas`, `userDraw`, `userView`), gated by the `canvas`
+// opt-in — and, for `userView` alone, by whether the optional `playwright` module resolves
+// here (./canvas.ts). One router, one toolset, one instance registry, three always-listed
+// rows, and the ONE family in this catalogue whose rows do not all share one verdict.
+import { createCanvasCatalogueRows } from './canvas';
+import type { CanvasCatalogueRows } from './canvas';
 import type { CatalogueEntry, HarnessPreset, ToolGroup } from './types';
 
 export { presets, harnessTools, PRESET_MAX_ITERATIONS };
@@ -150,6 +159,21 @@ export {
     refreshBrowserEndpointProbe
 } from './browser';
 export type { BrowserCatalogueRows, BrowserCatalogueOptions, BrowserToolName } from './browser';
+// The canvas rows (2026-11-30 canvas-tool spec §12.1). Both hints are exported because they
+// are two DIFFERENT fixes, and this family states them on DIFFERENT ROWS of the same enabled
+// posture: `CANVAS_UNCONFIGURED_HINT` is the flag, `CANVAS_VIEW_ENGINE_MISSING_HINT` is the
+// renderer, and a host with the flag on and no Chromium shows one on two rows and the other on
+// the third. `CANVAS_TOOL_NAMES` is the one list of the three wire names every consumer of "the
+// canvas row" means (./toolbox.ts projects it, ./registry.ts re-derives the posture from it,
+// ./boot.ts cross-checks a card against it), exported beside the two hints for exactly the
+// reason the browser barrel exports its equivalents.
+export {
+    CANVAS_UNCONFIGURED_HINT,
+    CANVAS_VIEW_ENGINE_MISSING_HINT,
+    CANVAS_TOOL_NAMES,
+    createCanvasCatalogueRows
+} from './canvas';
+export type { CanvasCatalogueRows, CanvasCatalogueOptions, CanvasToolName } from './canvas';
 export type {
     CatalogueEntry,
     HarnessPreset,
@@ -232,6 +256,15 @@ export type ToolCatalogueOptions = {
     // posture gets a reachability verdict, a local one is reported as unverified
     // (./browser.ts `browserAvailabilityFor`).
     browser?: BrowserCatalogueRows;
+    // THE CANVAS ROWS (2026-11-30 canvas-tool spec §12.2). Defaults to the DISABLED family,
+    // the same default as `browser` above and for the same reason: `canvas` is a server-wide
+    // opt-in, and the rows must be LISTED on a host that never asked for them. Note the
+    // difference a caller must not "fix": an enabled canvas family lists THREE rows whose
+    // availability is not uniform — `canvas` and `userDraw` are callable with no Chromium,
+    // `userView` is not (./canvas.ts). So `createCanvasCatalogueRows({ enabled: true })` is a
+    // valid production posture on a headless host, and the two rows that work really are
+    // callable through `POST /tools/{name}`.
+    canvas?: CanvasCatalogueRows;
 };
 
 // Copy a Tool into a catalogue entry. The metadata is snapshotted so a disabled
@@ -325,6 +358,32 @@ export const createToolCatalogue = (options: ToolCatalogueOptions = {}): ToolCat
     // A row's callable tool comes from the SAME builder that produced the row, so a name is
     // in the call map exactly when its row was advertised as `available` (./browser.ts).
     for (const [name, tool] of Object.entries(browser.tools)) tools[name] = tool;
+
+    // THE CANVAS ROWS (2026-11-30 canvas-tool spec §12.2): always listed, appended AFTER the
+    // browser rows because the display order is the kernel's registration order and the canvas
+    // family is descriptor order 259-261, immediately after the browser family's 255-258. That
+    // ordering is what keeps the Tools tab and a live harness's `tools` record reading the same
+    // way (§12.3 states the same order for `declaredToolboxNames`), and it keeps the property
+    // the browser block above states: a client that ignores `availability` meets a possibly
+    // non-callable row only at the END of the list. The duplicate-name check is the same one,
+    // for the same reason: two rows for one name is a catalogue bug, and `createCoreToolEntries`
+    // filters the whole `canvas` activation (./core.ts) so each of these three appears exactly
+    // once.
+    const canvas = options.canvas ?? createCanvasCatalogueRows();
+
+    for (const entry of canvas.entries) {
+        if (seen.has(entry.name)) {
+            throw new Error(`The tool catalogue has two entries named "${entry.name}".`);
+        }
+
+        seen.add(entry.name);
+        entries.push(entry);
+    }
+
+    // Same rule as the browser map: a name is callable exactly when its row advertised
+    // `available`, which for this family is PER ROW — on a headless host `canvas` and
+    // `userDraw` are in this map and `userView` is not (./canvas.ts).
+    for (const [name, tool] of Object.entries(canvas.tools)) tools[name] = tool;
 
     return {
         entries,

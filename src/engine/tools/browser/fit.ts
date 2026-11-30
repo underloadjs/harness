@@ -75,6 +75,29 @@ export const FIT_FAILURE_MESSAGE =
 export const TILE_CAP_MESSAGE = `screenshot attaches at most ${MAX_TILES} images, and this page needs more; capture a section with "fullPage" false or a narrower "viewport".`;
 
 // ---------------------------------------------------------------------------
+// The failure labels (canvas-tool brief §7.4)
+// ---------------------------------------------------------------------------
+
+// The two sentences the ladder can throw, as DATA. They exist for one reason: this
+// fitter is a SHARED policy (the browser capture, a live-instance capture, and now a
+// canvas render all run it), and each caller's reader is being told what to DO next. A
+// canvas owner told to "capture a section with fullPage false or a narrower viewport" is
+// sent to levers that tool does not have, so `userView` passes its own pair — and every
+// existing caller keeps these defaults byte-for-byte (`fit.test.ts` pins both strings,
+// and pins that an omitted `labels` produces exactly them).
+export type ScreenshotFitLabels = {
+    // No rung fit at any scale or quality.
+    fitFailure: string;
+    // The page needs more than `MAX_TILES` bands, which the media profile cannot carry.
+    tileCap: string;
+};
+
+export const DEFAULT_FIT_LABELS: ScreenshotFitLabels = {
+    fitFailure: FIT_FAILURE_MESSAGE,
+    tileCap: TILE_CAP_MESSAGE
+};
+
+// ---------------------------------------------------------------------------
 // The target (§7's formula, verbatim)
 // ---------------------------------------------------------------------------
 
@@ -183,6 +206,11 @@ export type ScreenshotFitInput = {
     height: number;
     fullPage: boolean;
     capture: ScreenshotCaptureCallback;
+    // The two failure sentences, for a caller that is not the `screenshot` tool
+    // (`CANVAS_FIT_LABELS` in tools/canvas/render.ts is the canvas pair). Omitted means
+    // `DEFAULT_FIT_LABELS`, which is the byte-identical behaviour every existing caller
+    // has today.
+    labels?: ScreenshotFitLabels;
 };
 
 // One rung's capture spec. `fullPage` is deliberately NOT here: it is a property of
@@ -258,6 +286,11 @@ const fitOne = async (
 export const fitScreenshot = async (input: ScreenshotFitInput): Promise<FittedScreenshot> => {
     const { targetBytes, width, height, fullPage, capture } = input;
 
+    // The caller's sentences, defaulting to the screenshot family's. Read once, here, so
+    // no throw site below can accidentally mix one caller's fit failure with another's
+    // tile cap.
+    const labels = input.labels ?? DEFAULT_FIT_LABELS;
+
     // The single-capture ceiling. A page taller than it cannot be captured whole, so
     // the ladder skips straight to the fixed 16,384 split — the cheap rungs are not
     // even attempted, because each one would open a capture that cannot succeed.
@@ -269,7 +302,7 @@ export const fitScreenshot = async (input: ScreenshotFitInput): Promise<FittedSc
         if (single !== undefined) return { images: [single], tiles: 1 };
     }
 
-    if (!fullPage) throw new HarnessError(FIT_FAILURE_MESSAGE);
+    if (!fullPage) throw new HarnessError(labels.fitFailure);
 
     // Tiling. Two entries, one rule: a page over the capture ceiling starts at the
     // smallest count that clears it (`tileCountFor`); a page under it escalates
@@ -279,7 +312,7 @@ export const fitScreenshot = async (input: ScreenshotFitInput): Promise<FittedSc
 
     // 5+ bands at the capture ceiling: the media profile has no fifth attachment to
     // put them in (spec §4), so this is a refusal with a remedy, not a fit.
-    if (counts[0] > MAX_TILES) throw new HarnessError(TILE_CAP_MESSAGE);
+    if (counts[0] > MAX_TILES) throw new HarnessError(labels.tileCap);
 
     for (const count of counts) {
         const tiles = planTiles(width, height, count);
@@ -300,5 +333,5 @@ export const fitScreenshot = async (input: ScreenshotFitInput): Promise<FittedSc
         if (complete) return { images, tiles: tiles.length };
     }
 
-    throw new HarnessError(FIT_FAILURE_MESSAGE);
+    throw new HarnessError(labels.fitFailure);
 };

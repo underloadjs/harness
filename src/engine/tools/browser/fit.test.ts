@@ -18,12 +18,17 @@
 //   §4 attachment ceiling        → `TILE_CAP_MESSAGE` names the 4-image limit and the
 //                                  remedy; `FIT_FAILURE_MESSAGE` names the narrower
 //                                  viewport / section capture
+//   the `labels` hook            → those two sentences are the DEFAULTS of a wording a caller
+//                                  may replace; the ladder, the caps and the call order do
+//                                  not move when it does (the canvas tool supplies its own
+//                                  sentences from ../canvas/render.ts)
 //
 // Deterministic throughout: every expected value is the literal the policy produces —
 // exact arrays of exact spec objects, exact byte lengths, exact sentences.
 
 import { describe, expect, it } from 'vitest';
 import {
+    DEFAULT_FIT_LABELS,
     FIT_FAILURE_MESSAGE,
     JPEG_QUALITY_LADDER,
     MAX_CAPTURE_HEIGHT_CSS_PIXELS,
@@ -548,5 +553,131 @@ describe('fitScreenshot — tiling (fullPage only)', () => {
 
         // Both bands went through the whole sub-ladder: 1 fit + 10 refusals.
         expect(box.specs).toHaveLength(11);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The optional `labels` hook (2026-11-30 canvas-tool brief §7.4, task T4)
+// ---------------------------------------------------------------------------
+//
+// WHY THE HOOK EXISTS: the two sentences above say `screenshot`, `"fullPage"` and a
+// narrower `"viewport"`. The canvas tool reaches the SAME fitter through its renderer seam,
+// and a model reading "capture a section with \"fullPage\" false" after a `userView` refusal
+// is being sent to a lever that tool does not have. The alternative — a second fitter for
+// the canvas — would put the §7 ladder in two places, which is how a ladder starts to drift.
+// So the fitter keeps the ladder and takes the wording; the wording stays the caller's.
+//
+// WHAT THE PINS INSIST ON: the defaults are byte-for-byte the constants this file already
+// pins (a browser caller that passes nothing reads EXACTLY the sentences it always read),
+// the hook changes only the two strings it names, and the tile cap still fires before any
+// capture is paid for.
+
+describe('fitScreenshot — the `labels` hook', () => {
+    // A wording of the caller's, deliberately short and unmistakable, so a pin that reads
+    // this sentence cannot be confused with the browser's.
+    const CUSTOM = {
+        fitFailure: 'custom fit refusal',
+        tileCap: 'custom tile refusal'
+    };
+
+    it('defaults to the screenshot sentences, byte for byte', async () => {
+        // The constants ARE the defaults: not a copy, not a template, and not a
+        // capitalization change. A browser caller that never passes `labels` must read the
+        // sentence this file has always pinned.
+        expect(DEFAULT_FIT_LABELS).toEqual({
+            fitFailure: FIT_FAILURE_MESSAGE,
+            tileCap: TILE_CAP_MESSAGE
+        });
+
+        // And the two throws actually come from the labels object rather than from a second
+        // hard-coded copy of the same text: the failure carries the default exactly.
+        const failing = recorder(() => image(1_001));
+
+        await expect(
+            fitScreenshot({ targetBytes: 1_000, width: 1_280, height: 720, fullPage: false, capture: failing.capture })
+        ).rejects.toThrow(DEFAULT_FIT_LABELS.fitFailure);
+
+        const tiling = recorder(() => image(1));
+
+        await expect(
+            fitScreenshot({ targetBytes: 1_000, width: 1_280, height: 70_000, fullPage: true, capture: tiling.capture })
+        ).rejects.toThrow(DEFAULT_FIT_LABELS.tileCap);
+    });
+
+    it('throws the caller sentence when no rung fits, having run the same ladder', async () => {
+        const box = recorder((spec) => image(1_001, spec.type));
+
+        await expect(
+            fitScreenshot({
+                targetBytes: 1_000,
+                width: 1_280,
+                height: 720,
+                fullPage: false,
+                capture: box.capture,
+                labels: CUSTOM
+            })
+        ).rejects.toThrow('custom fit refusal');
+
+        // Wording only: the whole ladder still ran, in the same order, so the hook cannot
+        // become a way to skip rungs.
+        expect(box.specs).toEqual(RUNGS);
+    });
+
+    it('throws the caller sentence when the page needs a fifth image, before paying for a capture', async () => {
+        const box = recorder(() => image(1));
+
+        await expect(
+            fitScreenshot({
+                targetBytes: 1_000,
+                width: 1_280,
+                height: 70_000,
+                fullPage: true,
+                capture: box.capture,
+                labels: CUSTOM
+            })
+        ).rejects.toThrow('custom tile refusal');
+
+        // The cap is decided from the geometry, so a re-worded refusal must still cost
+        // nothing. One capture here would mean the planner started before it refused.
+        expect(box.specs).toEqual([]);
+    });
+
+    it('changes nothing at all when a rung fits', async () => {
+        // The strongest form of "the hook is only wording": with `labels` supplied, a page
+        // that fits still comes back as the same image, from the same single rung.
+        const box = recorder(() => image(900));
+
+        const fitted = await fitScreenshot({
+            targetBytes: 1_000,
+            width: 1_280,
+            height: 720,
+            fullPage: false,
+            capture: box.capture,
+            labels: CUSTOM
+        });
+
+        expect(box.specs).toEqual([{ type: 'png', scale: 'device' }]);
+        expect(fitted).toEqual({ images: [image(900)], tiles: 1 });
+    });
+
+    it('takes both sentences or neither, so a tool cannot mix vocabularies mid-refusal', async () => {
+        // `ScreenshotFitLabels` has exactly two required keys, and that IS the contract: a
+        // caller cannot supply a fit sentence and silently inherit the browser's tile
+        // sentence, which would leave one tool answering two different dialects. Omitting
+        // `labels` is the only accepted partial input.
+        expect(Object.keys(DEFAULT_FIT_LABELS)).toEqual(['fitFailure', 'tileCap']);
+
+        const box = recorder((spec) => image(1_001, spec.type));
+
+        await expect(
+            fitScreenshot({
+                targetBytes: 1_000,
+                width: 1_280,
+                height: 720,
+                fullPage: false,
+                capture: box.capture,
+                labels: undefined
+            })
+        ).rejects.toThrow(FIT_FAILURE_MESSAGE);
     });
 });

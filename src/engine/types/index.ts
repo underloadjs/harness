@@ -1560,6 +1560,18 @@ export type HarnessToolRuntime = {
     browser: (context: ToolContext) => Promise<unknown>;
     userClick: (context: ToolContext) => Promise<unknown>;
     userType: (context: ToolContext) => Promise<unknown>;
+    // THE CANVAS FAMILY (2026-11-30 canvas-tool brief, §9.2/§10.2). Same delegation
+    // rule as the browser half: the compiled source entries name the operation, and
+    // the per-harness canvas registry (the ids, the cap, the retained scenes, the
+    // per-entry queue, the renderer seam) stays in the harness closure. They are
+    // three members because each compiled entry dispatches exactly one tool, and
+    // each is `unknown` for the same reason `screenshot` is: `userView` resolves to
+    // a `toolMedia()` envelope, and the entry has no type-level knowledge of the
+    // image. The lane worker declares all three LOCAL runtime methods (§12.7),
+    // because the registries live in the session's harness.
+    canvas: (context: ToolContext) => Promise<unknown>;
+    userDraw: (context: ToolContext) => Promise<unknown>;
+    userView: (context: ToolContext) => Promise<unknown>;
     // The unified session store (records-engine Decision A). Every record-tool
     // source entry — `records` itself plus the four wrappers `tasks`, `chapters`,
     // `profiles`, `locations` — ends with exactly this call, so the store lives in
@@ -4055,18 +4067,38 @@ export type BrowserParameters = {
     timeoutMs?: number;
 };
 
-// `userClick` arguments: the instance id, a CSS selector, and the mouse detail.
+// `userClick` arguments: the surface id, a CSS selector, and the mouse detail.
+//
+// THE EXACT-ONE PAIR (2026-11-30 canvas-tool brief §5.4). `browserId` keeps its meaning and
+// its shape, but is no longer required on its own: `surfaceId` is the family-wide spelling of
+// the same target, and EXACTLY ONE of the two must be present. TypeScript cannot express an
+// exclusive-or as a required field, so neither is required HERE — the enforcement lives in
+// the schema's root `oneOf` (`[{required:[browserId]},{required:[surfaceId]}]`, refused by
+// ../core/schema-validation.ts:151-159) and in the tool body, which repeats the check for the
+// raw `Tool` door that skips schema validation. Passing both matches two branches, passing
+// neither matches none, and each earns the sentence naming the two fields.
+//
+// The RESULT type is deliberately untouched: `UserClickResult` still reports `browserId`
+// whichever spelling the caller used, so the 1.x result contract holds and no new required
+// field appears.
 export type UserClickParameters = {
-    browserId: string;
+    // The browser instance to click in, by the id the `browser` tool reported.
+    browserId?: string;
+    // The common surface id — the alias. A canvas/game id resolves and then refuses with the
+    // capability sentence, which is the point of accepting the wider shape (§6.4).
+    surfaceId?: string;
     selector: string;
     button?: 'left' | 'right' | 'middle';
     doubleClick?: boolean;
     timeoutMs?: number;
 };
 
-// `userType` arguments: the instance id, a CSS selector, and the text to type.
+// `userType` arguments: the surface id, a CSS selector, and the text to type. Same
+// exact-one `browserId`/`surfaceId` rule as `UserClickParameters` above, same reason, and the
+// same unchanged result contract.
 export type UserTypeParameters = {
-    browserId: string;
+    browserId?: string;
+    surfaceId?: string;
     selector: string;
     text: string;
     // Submits the field the way pressing Enter in a form does.
@@ -4235,6 +4267,390 @@ export type BrowserInstanceHandle = {
 export type BrowserInstanceLauncher = (
     options: BrowserInstanceLaunchOptions
 ) => Promise<BrowserInstanceHandle>;
+
+// ---------------------------------------------------------------------------
+// Canvas — retained vector surfaces: `canvas` / `userDraw` / `userView`
+// (2026-11-30 canvas-tool brief, §5 + §9.2, T1)
+//
+// WHAT THIS FAMILY IS: a drawing surface the AGENT authors. `canvas` mints a
+// `canvas-N` id and a document state; `userDraw` appends a batch of validated
+// primitives to it; `userView` renders the current scene and returns the image.
+//
+// WHY A RETAINED SCENE AND NOT A BITMAP (brief D1): the scene below IS the state
+// — readable, editable in batches, deterministic to test, no native canvas
+// dependency. The image is a PROJECTION of it (`tools/canvas/svg.ts`), never the
+// other way round, so a draw never needs the renderer and `canvas`/`userDraw`
+// work with no Chromium at all (D8).
+//
+// WHY `userDraw` CARRIES NO IMAGE (brief §2, D3 — the load-bearing rule): the
+// context trimmer's duplicate rule can only withhold calls with identical
+// arguments. `userView` has stable arguments, so its repeated images collapse to
+// the newest one when `dropDuplicateCalls` is on; an image attached to a unique
+// `userDraw` call would never collapse and would retain the whole drawing
+// history. `UserDrawResult` therefore has no attachment and no image field.
+//
+// Cross-references:
+//   - tools/canvas/svg.ts        — the pure SVG projection + the color/path grammar
+//   - tools/canvas/instances.ts  — the per-harness registry, and the
+//                                  `CanvasInstanceRegistry` /
+//                                  `CanvasInstanceRegistryOptions` shapes (they
+//                                  depend on `FittedScreenshot` from
+//                                  tools/browser/fit.ts, which THIS file imports
+//                                  nothing from, so they stay there — exactly where
+//                                  `BrowserInstanceRegistry` lives)
+//   - tools/canvas/render.ts     — the renderer seam's default (lazy Playwright)
+//   - tools/surface/router.ts    — `SurfaceEntry` / `SurfaceRouter`, which resolve a
+//                                  `surfaceId` to one of the registries below
+//   - harness.ts                 — registration under activation `canvas` + the
+//                                  `canvas-instances` disposer
+// ---------------------------------------------------------------------------
+
+// The `canvas` tool's action vocabulary. `start` is the only one that creates
+// anything; `kill`/`killAll` are the kill switches, and `clear` empties a scene
+// without retiring the id.
+export type CanvasAction = 'start' | 'list' | 'kill' | 'killAll' | 'clear';
+
+// `canvas` arguments. The per-action rules are BODY-enforced (a schema cannot
+// express "start refuses id"): `start` takes `width`/`height`/`background` and
+// refuses `id`; `list`/`killAll` refuse everything but `action`; `kill` and
+// `clear` require `id`. Note the schema's `pattern` on `id` is NOT enforced by the
+// runtime's schema validation, so the registry re-validates the shape itself.
+export type CanvasParameters = {
+    action: CanvasAction;
+    // A canvas id this harness issued, shaped `canvas-N`.
+    id?: string;
+    // `start` only. Both default to 1024 x 768 and must be integers in
+    // [64, maxWidth/maxHeight] (defaults 4096 each).
+    width?: number;
+    height?: number;
+    // `start` only: `#rgb`, `#rrggbb` or `transparent`, normalized to lowercase
+    // `#rrggbb` (or `transparent`). Default `#ffffff`.
+    background?: string;
+};
+
+// One live canvas as `canvas list` reports it. `ops` is the retained scene length
+// and `revision` the batch counter, so an agent can tell the canvas it drew on
+// from the one a parallel thread has since moved on.
+export type CanvasInstanceSummary = {
+    id: string;
+    width: number;
+    height: number;
+    background: string;
+    revision: number;
+    ops: number;
+    startedAt: number;
+};
+
+// `canvas start`: the document state as minted — revision 0, zero ops.
+export type CanvasStartResult = {
+    id: string;
+    width: number;
+    height: number;
+    background: string;
+    revision: 0;
+    ops: 0;
+};
+
+// The `canvas` tool's result, one shape per action. Plain JSON, bounded by
+// `maxInstances`, and NEVER carrying media (§5.1: the lifecycle tool has no eyes).
+export type CanvasToolResult =
+    | CanvasStartResult
+    // `list`.
+    | { canvases: CanvasInstanceSummary[] }
+    // `kill`.
+    | { id: string; killed: true }
+    // `killAll`.
+    | { killed: string[] }
+    // `clear`.
+    | { id: string; cleared: true; revision: number };
+
+// ---------------------------------------------------------------------------
+// The op vocabulary (brief §5.2). One discriminated union, six shapes, and a
+// per-shape field set the registry enforces at runtime: JSON Schema carries a
+// single permissive op object so every refusal can name `ops[i].<field>`, the op
+// type, and the fix, rather than reporting a six-branch `oneOf` mismatch.
+// ---------------------------------------------------------------------------
+
+// The generic family list. There is NO font name: the renderer must never load a
+// font from a URL, so a `fontFamily` is one of three generic CSS families that
+// every Chromium already resolves.
+export type CanvasFontFamily = 'sans-serif' | 'serif' | 'monospace';
+
+// Where `x` sits on the glyph box. `start` is the left edge, `middle` the centre,
+// `end` the right edge — the same three spellings SVG's `text-anchor` uses.
+export type CanvasTextAnchor = 'start' | 'middle' | 'end';
+
+export type CanvasFontWeight = 'normal' | 'bold';
+
+// One point of a polygon, in the canvas' own coordinate space.
+export type CanvasPoint = { x: number; y: number };
+
+// Paint fields, per type: a `line` has no fill (it IS a stroke); a `rect`,
+// `ellipse`, `polygon` and `path` have both; a `text` has fill only. `strokeWidth`
+// is legal only when the op has a stroke — the registry refuses it on an op whose
+// `stroke` resolves to `none`, so the model is never told a stroke it did not get.
+export type CanvasLineOp = {
+    type: 'line';
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    // Default `#000000`.
+    stroke?: string;
+    // Default 1, range [0, 256].
+    strokeWidth?: number;
+    // Default 1, range [0, 1].
+    opacity?: number;
+};
+
+export type CanvasRectOp = {
+    type: 'rect';
+    // Top-left corner.
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    // Optional corner radii (the SVG `rx`/`ry` rounded-rect pair).
+    rx?: number;
+    ry?: number;
+    // Default `#000000`.
+    fill?: string;
+    // Default `none` — a filled rect has no outline until the model asks for one.
+    stroke?: string;
+    strokeWidth?: number;
+    opacity?: number;
+};
+
+export type CanvasEllipseOp = {
+    type: 'ellipse';
+    cx: number;
+    cy: number;
+    rx: number;
+    ry: number;
+    fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+    opacity?: number;
+};
+
+export type CanvasPolygonOp = {
+    type: 'polygon';
+    // 3..4096 points. The polygon is closed by the renderer; do not repeat the first point.
+    points: CanvasPoint[];
+    fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+    opacity?: number;
+};
+
+export type CanvasPathOp = {
+    type: 'path';
+    // A conservative SVG path grammar: only `MmLlHhVvCcSsQqTtAaZz`, digits, `.`,
+    // `-`, `+`, `e`, `E`, commas and whitespace. The charset check is BOTH
+    // validation and injection prevention (§5.2), so `url(...)` and
+    // `javascript:` never reach the projection.
+    d: string;
+    // Default `none` — a path with no fill is the common stroked outline.
+    fill?: string;
+    // Default `#000000`.
+    stroke?: string;
+    strokeWidth?: number;
+    opacity?: number;
+};
+
+export type CanvasTextOp = {
+    type: 'text';
+    // `y` is the TOP of the glyph box, not the baseline: the projection emits its
+    // baseline at `y + fontSize`, which is what makes "draw text at 10,20" mean
+    // the same thing to the model and to the renderer.
+    x: number;
+    y: number;
+    // 1..4096 characters. Escaped by the projection; never inserted as markup.
+    text: string;
+    // Default 16, range [1, 512].
+    fontSize?: number;
+    // Default `sans-serif`.
+    fontFamily?: CanvasFontFamily;
+    // Default `start`.
+    anchor?: CanvasTextAnchor;
+    // Default `normal`.
+    weight?: CanvasFontWeight;
+    // Default `#000000`.
+    fill?: string;
+    opacity?: number;
+};
+
+export type CanvasOp =
+    | CanvasLineOp
+    | CanvasRectOp
+    | CanvasEllipseOp
+    | CanvasPolygonOp
+    | CanvasPathOp
+    | CanvasTextOp;
+
+export type CanvasOpType = CanvasOp['type'];
+
+// The document state (§7.1). `ops` is ordered, and ARRAY ORDER IS Z-ORDER: a later
+// op paints over an earlier one, which is the only layering rule the model needs.
+// `revision` is 0 on `start` and increments by exactly 1 per successful
+// `userDraw`/`canvas clear`.
+export type CanvasScene = {
+    version: 1;
+    width: number;
+    height: number;
+    // `#rrggbb` (lowercase, normalized) or `transparent`.
+    background: string;
+    revision: number;
+    ops: CanvasOp[];
+};
+
+// A crop of a canvas. Structurally the same rectangle as `ScreenshotTile`, which
+// is what lets the renderer pass a region straight into the projection's
+// `viewBox` without a conversion.
+export type CanvasRegion = { x: number; y: number; width: number; height: number };
+
+// The bounding box `userDraw` reports, already clipped to the canvas.
+export type CanvasBounds = { x: number; y: number; width: number; height: number };
+
+// `userDraw` arguments. `surfaceId` is the shared `user*` id (brief §6): a
+// `canvas-N` reaches the canvas registry, a `browser-N` is refused with the
+// sentence naming `userClick`/`userType`/`screenshot`, and a `game-N` is reserved.
+export type UserDrawParameters = {
+    surfaceId: string;
+    // 1..maxOpsPerCall (default 256), applied in array order.
+    ops: CanvasOp[];
+    // OPTIONAL stale-write guard: when present it must equal the canvas' current
+    // revision, or the whole batch is refused and nothing is applied (D7).
+    expects?: number;
+};
+
+// `userDraw` result. NO IMAGE, NO ATTACHMENT, no image field (§2/D3, pinned by a
+// test). It is the receipt of a document mutation: what went in, which revision it
+// produced, and where on the canvas the batch landed so the model can decide
+// whether to call `userView` on the whole canvas or on a `region`.
+export type UserDrawResult = {
+    surfaceId: string;
+    applied: number;
+    revision: number;
+    // Ops on the canvas after this batch — the cap counter the model needs before
+    // it plans its next batch.
+    sceneOps: number;
+    // `null` only when the batch was empty or every op was a degenerate point.
+    bounds: CanvasBounds | null;
+    // True when any op's geometry reached beyond the canvas and the renderer
+    // clipped it. Out-of-bounds geometry is CLIPPED, not refused, so the model
+    // sees the miss and corrects it; only absurd coordinates are refused.
+    clipped: boolean;
+};
+
+// `userView` arguments — the observation door. Deliberately NO volatile field
+// (no nonce, no timestamp): identical arguments are the same view, and that is
+// what lets the trimmer withhold the older copies (§2, point 3).
+export type UserViewParameters = {
+    surfaceId: string;
+    // A crop, in canvas pixels. Must satisfy `x + width <= canvas.width` and
+    // `y + height <= canvas.height`.
+    region?: CanvasRegion;
+    // Encoding TARGET (the `fitScreenshot` ladder decides the rung), clamped to
+    // the media profile by `clampTarget`. 0 means "the profile".
+    maxBytes?: number;
+    // Bounds the render session. Default 30 000 ms, range [1000, 120000].
+    timeoutMs?: number;
+};
+
+// The small text summary `userView` ships beside its image. It carries the STATE
+// IDENTITY — which revision the image depicts, at which dimensions — and is not a
+// description of the image.
+export type UserViewResult = {
+    surfaceId: string;
+    revision: number;
+    width: number;
+    height: number;
+};
+
+// ---------------------------------------------------------------------------
+// The renderer seam (§7.3). `canvas` and `userDraw` never touch it; only
+// `userView` does, and only through this shape.
+// ---------------------------------------------------------------------------
+
+export type CanvasRenderRequest = {
+    // The COMMITTED scene, snapshotted inside the canvas' own queue, so a render
+    // can never see a half-applied batch (D7).
+    scene: CanvasScene;
+    region?: CanvasRegion;
+    timeoutMs: number;
+    signal?: AbortSignal;
+};
+
+// One open render target. `capture` answers ONE rung of the §7 size ladder — the
+// same callback shape `fitScreenshot` drives for a browser capture, which is why
+// the canvas needs no second image pipeline (§7.4). `close` is idempotent,
+// best-effort, and must not throw: the registry calls it in a `finally`.
+export type CanvasRenderSession = {
+    capture(spec: ScreenshotCaptureSpec): Promise<ScreenshotCapturedImage>;
+    close(): Promise<void>;
+};
+
+// THE RENDER SEAM, the mirror of `BrowserToolConfiguration.capture`: supply it and
+// the optional `playwright` peer is never loaded, which is how the offline suite
+// pins `userView` behaviour without a browser.
+export type CanvasRenderer = (request: CanvasRenderRequest) => Promise<CanvasRenderSession>;
+
+// Opt-in canvas capability. `true` registers `canvas`/`userDraw`/`userView` with
+// these defaults; an object overrides them; absent or false means off. The family
+// is ONE switch even though only `userView` needs a browser: a deployment that
+// advertises the drawing tools but not the look door gives the agent a surface it
+// cannot check.
+export type CanvasToolConfiguration = {
+    // Live canvases one harness may hold. Default 8, floored at 1. An id is never
+    // reused for the life of the harness, so the counter can pass the cap while the
+    // live count is below it.
+    maxInstances?: number;
+    // Geometry ceiling for `start`. Default 4096 each — under the 16,384 px
+    // capture ceiling, which is why a canvas render never tiles.
+    maxWidth?: number;
+    maxHeight?: number;
+    // Batch and scene bounds. A batch over any of them is refused whole.
+    maxOpsPerCall?: number;
+    maxSceneOps?: number;
+    maxSceneBytes?: number;
+    // Encoding target for `userView` — the middle clause of `clampTarget`.
+    // 0/absent means "no tool target beyond the media profile".
+    maxBytes?: number;
+    // Launch posture for the DEFAULT SVG rasterizer ONLY: the same launch fields
+    // the browser engine understands. A canvas-only deployment that shares a
+    // running Chromium sets `canvas.browser.endpoint` here. `render` replaces the
+    // engine entirely, and a custom renderer makes this field meaningless.
+    browser?: Pick<
+        BrowserToolConfiguration,
+        'executablePath' | 'endpoint' | 'headless' | 'maxConcurrency' | 'dns'
+    >;
+    // The seam above. `CanvasInstanceRegistryOptions.render` overrides it.
+    render?: CanvasRenderer;
+};
+
+// ---------------------------------------------------------------------------
+// The `user*` surface contract (brief §6.2). The verbs name a HUMAN ACTION and the
+// id names the SURFACE it acts on; `SurfaceKind` + `SurfaceCapabilities` are the
+// table the verbs check, and `tools/surface/router.ts` owns `SurfaceEntry` /
+// `SurfaceRouter` / `createSurfaceRouter` (they reference the registry types in the
+// tool modules, which this type owner deliberately does not import).
+// ---------------------------------------------------------------------------
+
+// The id kinds: `browser-N` and `canvas-N` are live in v1, `game-N` is RESERVED
+// and refused with a "not implemented" sentence (brief §3, non-goals).
+export type SurfaceKind = 'browser' | 'canvas' | 'game';
+
+// What a surface accepts. `pointer` is HOW a pointer reaches it — a CSS `selector`
+// in a page, `coordinates` in the surface's own space, `both`, or `none` — and the
+// three booleans are the verbs a `user*` tool may run against it. A refusal names
+// the kind, the id, the missing capability, and the tool that owns the job.
+export type SurfaceCapabilities = {
+    pointer: 'selector' | 'coordinates' | 'both' | 'none';
+    keyboard: boolean;
+    draw: boolean;
+    view: boolean;
+};
 
 // ---------------------------------------------------------------------------
 // download — core file retrieval with multimodal hand-off (R3/R4)
@@ -5894,6 +6310,23 @@ export type HarnessConfiguration = {
     // Off when absent or false. A configured tool named `screenshot` wins over this
     // field.
     browser?: boolean | BrowserToolConfiguration;
+    // Opt-in canvas family (2026-11-30 canvas-tool brief, §9.1). `true` (or a
+    // configuration object) registers `canvas`, `userDraw` and `userView`: a
+    // RETAINED vector scene the agent authors in batches. Unlike `browser` this
+    // needs no Chromium for the drawing half — `canvas` and `userDraw` are pure
+    // data — and only `userView` loads the optional `playwright` peer, lazily, at
+    // the first look (D8). Off when absent or false. A configured tool of one of
+    // these names wins over this field, exactly as `browser` behaves.
+    //
+    // The scenes are EPHEMERAL by decision D6/§8.6: `snapshot()`/`restore()` carry
+    // no canvas state, so a restored harness starts with an empty registry and an
+    // id quoted from the old transcript gets the unknown-id sentence.
+    //
+    // Two shapes, not three: like `browser` and `webfetch`, this field is `boolean | configuration`
+    // and nothing else. The server never sends a third posture for it, and the registration test
+    // in harness.ts is POSITIVE (only `true` and a configuration object open the three rows), so a
+    // stray value reads as "off" rather than becoming an undocumented fourth mode.
+    canvas?: boolean | CanvasToolConfiguration;
     // N3 fork/branch bounds and the threadFork capability. Omitted = threadFork
     // is not registered and no branch may be created. Values are validated at
     // construction against the frozen defaults in core/branch.ts.

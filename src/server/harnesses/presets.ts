@@ -168,7 +168,8 @@ const MANAGER_AGENT_NAME = 'planner';
 const ENTRY_RANK: AgentRank = 'A';
 const TEAM_RANK: AgentRank = 'B';
 
-// THE BROWSER ROW, STATED ON THE FACTORY (2026-11-29, the gateway screenshot enablement).
+// THE ENVIRONMENT FAMILIES, STATED ON THE FACTORY (2026-11-29, the gateway screenshot
+// enablement; the canvas half added by the 2026-11-30 canvas-tool spec §12.6).
 //
 // WHY A CARD CANNOT DECLARE `screenshot` AND STOP THERE. `boot.ts` uses a shipped card's
 // `create` closure VERBATIM (`compilePreset`, boot.ts:665-692 — the host's exact factory is
@@ -182,14 +183,27 @@ const TEAM_RANK: AgentRank = 'B';
 // posture disagree, and because `environmentTools` is what `declaredToolboxNames` projects
 // for every OTHER consumer.
 //
+// WHY `canvas: true` JOINS THE SAME OBJECT, AND WHY THERE IS NO SHARED POSTURE. The canvas
+// family is a SECOND opt-in, not a second spelling of the first: the kernel registers `canvas`,
+// `userDraw` and `userView` from `toolbox.canvas` (§12.6), so the shipped cards state it beside
+// `browser` and list the three names in `environmentTools` for the identical cross-check reason.
+// The two objects are deliberately NOT one: `browser`'s is a Chromium LAUNCH posture (binary /
+// CDP endpoint / SSRF allowlist), `canvas`'s is a TOOL configuration (geometry maxima, the
+// instance cap, the scene bounds, `maxBytes`, the rasterizer seam), and a deployment's Chromium
+// endpoint says nothing about its canvas bounds. A card that states `browser` as an object
+// states `canvas: true` separately.
+//
 // WHY THIS DOES NOT WEAKEN THE LIBRARY DEFAULT. `createToolboxHarness`'s fallback stays
-// FALSE (toolbox.ts:871-885 — the recorded decision; a Chromium binary is a deployment
-// dependency): a factory that states nothing — the zero-floor boot, a host-built card, an
-// advanced closure, a fixture — still registers no browser row. The seven shipped cards are
-// the PRODUCT declaring the capability, and the deployment that turns the row on for
-// everything else (registry-created harnesses, PATCH rebuilds, restored rows) states it in
-// its boot literal — `packages/underload/service/server.ts` does.
-const LIVE_CARD_TOOLBOX = { browser: true } as const;
+// FALSE for BOTH families (toolbox.ts:871-885 — the recorded decision): a factory that states
+// nothing — the zero-floor boot, a host-built card, an advanced closure, a fixture — still
+// registers no environment row. For `browser` the reason is a Chromium binary; for `canvas` it is
+// that ONE of the three doors (`userView`) renders through the optional `playwright` package, and
+// a family that could open surfaces nobody could look at is the split-registry bug the browser
+// row already refuses — the SERVER reports that split per ROW instead (./canvas.ts). The seven
+// shipped cards are the PRODUCT declaring the capabilities, and the deployment that turns the
+// rows on for everything else (registry-created harnesses, PATCH rebuilds, restored rows) states
+// it in its boot literal — `packages/underload/service/server.ts` does.
+const LIVE_CARD_TOOLBOX = { browser: true, canvas: true } as const;
 
 // ---------------------------------------------------------------------------
 // Live harnesses: same toolbox, different selected agents
@@ -212,7 +226,10 @@ const LIVE_CARD_TOOLBOX = { browser: true } as const;
 // stated as four names because that is what one `browser: true` registers
 // (../../engine/harness.ts builds `screenshot`, `browser`, `userClick` and `userType` from
 // it, sharing one instance registry), and ./descriptor.ts advertises a card's environment
-// rows name by name — a door the card omits is a door the card never advertises.
+// rows name by name — a door the card omits is a door the card never advertises. The THREE
+// canvas rows join the same list and the same factory statement on 2026-11-30 (§12.6): one
+// `canvas: true` registers `canvas`, `userDraw` and `userView` over one canvas registry, so
+// the family is declared as a unit here exactly as the browser family is.
 const general: HarnessPreset = {
     name: 'general',
     title: 'General',
@@ -226,7 +243,25 @@ const general: HarnessPreset = {
     ranks: { general: ENTRY_RANK },
     agents: ['general'],
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -259,7 +294,25 @@ const instruct: HarnessPreset = {
     ranks: instructRanks,
     agents: instructRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -291,7 +344,25 @@ const research: HarnessPreset = {
     ranks: researchRanks,
     agents: researchRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -323,7 +394,25 @@ const workspace: HarnessPreset = {
     ranks: workspaceRanks,
     agents: workspaceRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -355,7 +444,25 @@ const reviewer: HarnessPreset = {
     ranks: reviewerRanks,
     agents: reviewerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -390,7 +497,25 @@ const planner: HarnessPreset = {
     ranks: plannerRanks,
     agents: plannerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -422,7 +547,25 @@ const debuggerPreset: HarnessPreset = {
     ranks: debuggerRanks,
     agents: debuggerRoster,
     tools: SHARED_TOOL_NAMES,
-    environmentTools: ['search', 'fetch', 'screenshot', 'browser', 'userClick', 'userType'],
+    environmentTools: [
+        'search',
+        'fetch',
+        'screenshot',
+        'browser',
+        'userClick',
+        'userType',
+        // The canvas family (2026-11-30 canvas-tool spec §12.6): stated as THREE names beside the four
+        // browser doors, because that is exactly what one `canvas: true` on the factory
+        // registers (../../engine/harness.ts builds `canvas`, `userDraw` and `userView` from it
+        // over one canvas instance registry and one surface router), and ./descriptor.ts
+        // advertises a card's environment rows name by name — a door the card omits is a door
+        // the card never advertises. The order is the kernel's registration order
+        // (canvas 259, userDraw 260, userView 261), the same order ./index.ts appends the
+        // catalogue rows in and ./toolbox.ts `declaredToolboxNames` projects.
+        'canvas',
+        'userDraw',
+        'userView'
+    ],
     builtin: true,
     editable: true,
     template: 'live',
@@ -492,6 +635,8 @@ const chat: HarnessPreset = {
     // `environmentTools: ['screenshot']` for THIS card and advertise a row its factory never
     // registers (the "state the row once" cross-check, boot.ts:526-536, only fires when the card
     // states `browser` itself, so stating `browser: false` here is the one honest spelling).
+    // The CANVAS family is in exactly the same position on 2026-11-30 (§12.6) — same inheritance,
+    // same cross-check, same fix — which is why `canvas: false` appears twice below.
     builtin: true,
     editable: true,
     template: 'live',
@@ -503,15 +648,21 @@ const chat: HarnessPreset = {
     // other three do (./registry.ts `rebuildToolboxOf` prefers THIS map over the floor).
     creation: {
         factory: 'profiled',
-        toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false }
+        toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false, canvas: false }
     },
     // The trailing map is the factory's OWN toolbox argument (`createProfiledHarness`'s last
     // parameter, after the U6 band map at ../harnesses/boot.ts:682-691): it states the tool-less
     // posture the card declares, and `browser: false` rides it so a rebuilt factory and a boot
-    // that enabled the row still cannot widen this card.
+    // that enabled the row still cannot widen this card. `canvas: false` rides it for the
+    // identical reason on 2026-11-30 (§12.6): the family's fallback is already false, but boot's
+    // per-card chain inherits an unlisted family from the deployment floor, so a gateway that
+    // boots `toolbox: { canvas: true }` would otherwise hand this card three rows its factory
+    // never registers — and the "state the row once" cross-check only fires when the card states
+    // `canvas` itself.
     create: createProfiledHarness('general', ['general'], { general: ENTRY_RANK }, {}, {}, {}, {}, {}, {
         sharedToolbox: false,
-        browser: false
+        browser: false,
+        canvas: false
     })
 };
 

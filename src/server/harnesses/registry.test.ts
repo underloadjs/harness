@@ -66,6 +66,10 @@ import {
 } from './registry';
 import { describeHarness } from './descriptor';
 import { LEGACY_PRESET_DEFINITIONS, presets } from './presets';
+// The family whose restore posture the two canvas cases below pin. Imported as the ONE list the
+// server uses (./canvas.ts), so a restore assertion cannot disagree with the declaration the
+// card writes (./registry.ts `recordToolbox` reads the same array).
+import { CANVAS_TOOL_NAMES } from './canvas';
 import { FIXTURE_PRESETS, PRODUCTION_WITH_FIXTURES } from './fixture-presets.test-support';
 import { SHARED_TOOL_NAMES } from './toolbox';
 // `AGENT_PROFILE_NAMES` is deliberately NOT imported: the roster assertions below are written
@@ -2219,6 +2223,131 @@ describe('per-agent identity colors', () => {
         restoreHarnessRegistry(replay, [record]);
         expect(replay.find('saved')!.agentColors).toEqual({ research: '#4ade80', summarizer: '#f97316' });
         expect(replay.find('saved')!.create(SETTINGS, progress).agents.summarizer.color).toBe('#f97316');
+    });
+
+    // THE CANVAS POSTURE SURVIVES A RESTART AS A DECLARATION, NOT AS A POSTURE (§11.8 / §12.5).
+    // The durable record schema carries `environmentTools` and deliberately NO toolbox: the
+    // configuration lives in the `canvas` OBJECT (caps, bounds, the `render` seam), which is not
+    // part of the record and never was — and its one function member could not cross the wire
+    // anyway. So the executable rebuild has to re-derive the family from the declared row names,
+    // and the seam that does it is `recordToolbox`, reached ONLY through `presetFromRecord` — the
+    // frozen-session restore (./sessions.ts `restoreSession`) and the lane replica
+    // (./../workers/lane-replica.ts). Both directions have to hold:
+    //   - a record naming ANY of the three rows rebuilds the family ON, with the engine's default
+    //     bounds, because one opt-in registers all three over one canvas registry;
+    //   - a record naming NONE of them rebuilds it OFF even when the deployment doing the rebuild
+    //     booted `toolbox.canvas: true` — a frozen card must not come back wider than the harness
+    //     whose transcript it is replaying.
+    it('re-derives the canvas posture from a record that declares the rows', () => {
+        const registry = createHarnessRegistry(presets, { creation: { sharedToolbox: true, canvas: true } });
+        const created = registry.create({ name: 'canvas-card', agents: ['research'] });
+
+        // The card DECLARES three canvas rows beside the web pair — the same projection boot
+        // resolves, in registration order (./toolbox.ts `declaredToolboxNames`).
+        expect(created.environmentTools).toEqual(['search', 'fetch', 'canvas', 'userDraw', 'userView']);
+
+        const record = presetToRecord(created);
+
+        // THE RECORD CARRIES NO POSTURE, only the rows. Pinning the absence is what keeps the
+        // re-derivation above honest: if a `toolbox`/`creation` field ever lands in the record
+        // schema, this assertion says so and the documented loss (the configured caps) stops being
+        // a silent one.
+        expect(Object.hasOwn(record, 'toolbox')).toBe(false);
+        expect(Object.hasOwn(record, 'creation')).toBe(false);
+        expect(record.environmentTools).toEqual(['search', 'fetch', 'canvas', 'userDraw', 'userView']);
+
+        // A rebuild with NO creation defaults — the posture of a library host that booted canvas
+        // OFF — must still rebuild the family, because the record's own declaration outranks the
+        // deployment floor.
+        const restored = presetFromRecord(record);
+
+        expect(restored.environmentTools).toEqual(['search', 'fetch', 'canvas', 'userDraw', 'userView']);
+        expect(restored.creation?.toolbox?.canvas).toBe(true);
+
+        // AND THE REBUILT FACTORY REGISTERS THE THREE DOORS, in kernel order. A rebuild that
+        // re-derived the declaration but produced a tool-less harness would otherwise advertise
+        // three rows nothing can answer.
+        const rebuilt = Object.keys(restored.create(SETTINGS, progress).tools);
+
+        expect(rebuilt.filter((name) => (CANVAS_TOOL_NAMES as readonly string[]).includes(name))).toEqual([
+            'canvas',
+            'userDraw',
+            'userView'
+        ]);
+    });
+
+    it('turns the canvas family on from the one row a partial record names', () => {
+        // §12.5 states the rule as `some`, and this is the case that proves it: a row naming ONE
+        // door — `userView`, the view-only posture a record can carry after a hand-edited or
+        // older-build declaration — still rebuilds the WHOLE family, because the kernel registers
+        // all three over one canvas instance registry. A per-name re-derivation would rebuild one
+        // door and leave `canvas`/`userDraw` unregistered behind a declaration that promises them.
+        const restored = presetFromRecord({
+            ...presetToRecord(createHarnessRegistry().create({ name: 'one-row', agents: ['research'] })),
+            environmentTools: ['search', 'fetch', 'userView']
+        });
+
+        expect(restored.creation?.toolbox?.canvas).toBe(true);
+        // The DECLARATION itself is the record's, never re-derived: the rebuilt card advertises the
+        // row the record stated, not the three the posture now registers.
+        expect(restored.environmentTools).toEqual(['search', 'fetch', 'userView']);
+
+        const rebuilt = Object.keys(restored.create(SETTINGS, progress).tools);
+
+        expect(rebuilt.filter((name) => (CANVAS_TOOL_NAMES as readonly string[]).includes(name))).toEqual([
+            'canvas',
+            'userDraw',
+            'userView'
+        ]);
+    });
+
+    it('keeps a record with no canvas row off the family on a canvas-on deployment', () => {
+        // THE OTHER DIRECTION, and the one a `?? floor` regression would pass. A card created while
+        // the deployment had the family OFF declares no canvas row; the deployment that later
+        // REBUILDS it has the family ON. Re-deriving from the record keeps the card exactly as wide
+        // as it was — the same rule that keeps `search` off a card that never declared it.
+        const quiet = createHarnessRegistry();
+        const record = presetToRecord(quiet.create({ name: 'quiet-card', agents: ['research'] }));
+
+        expect(record.environmentTools).toEqual(['search', 'fetch']);
+
+        const restored = presetFromRecord(record, undefined, { sharedToolbox: true, canvas: true });
+
+        expect(restored.environmentTools).toEqual(['search', 'fetch']);
+        expect(restored.creation?.toolbox?.canvas).toBe(false);
+
+        const rebuilt = Object.keys(restored.create(SETTINGS, progress).tools);
+
+        for (const name of CANVAS_TOOL_NAMES) {
+            expect(rebuilt).not.toContain(name);
+        }
+    });
+
+    it('replays a user card tool declaration from the deployment posture, not the record', () => {
+        // THE SEAM THAT DOES NOT RE-DERIVE, pinned so the two paths above are documented rather than
+        // surprising. `restoreHarnessRegistry` puts an unknown (non-builtin) row back through
+        // `registry.create`, and a registration carries roster/routing/authority ONLY — never tool
+        // names — because a created card's declaration comes from the SAME creation posture as its
+        // factory (./registry.ts:2024-2040). So a user card follows the deployment it is restored
+        // onto in BOTH directions: canvas ON below turns the family on for a row that never declared
+        // it, and a canvas-OFF deployment (the default registry) turns it off for a row that did.
+        // Only the EXECUTABLE rebuild — `presetFromRecord`, i.e. a frozen session or a lane replica
+        // — is bound to the record.
+        const quiet = createHarnessRegistry();
+        const record = { ...presetToRecord(quiet.create({ name: 'user-card', agents: ['research'] })) };
+
+        expect(record.environmentTools).toEqual(['search', 'fetch']);
+
+        const on = createHarnessRegistry(presets, { creation: { sharedToolbox: true, canvas: true } });
+        restoreHarnessRegistry(on, [record]);
+
+        expect(on.find('user-card')!.environmentTools).toEqual(['search', 'fetch', 'canvas', 'userDraw', 'userView']);
+
+        const declared = { ...record, environmentTools: ['search', 'fetch', 'canvas', 'userDraw', 'userView'] };
+        const off = createHarnessRegistry();
+        restoreHarnessRegistry(off, [declared]);
+
+        expect(off.find('user-card')!.environmentTools).toEqual(['search', 'fetch']);
     });
 
     it('counts a saved color as a customisation of a built-in', () => {

@@ -47,6 +47,7 @@ import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
     BROWSER_UNCONFIGURED_HINT,
+    CANVAS_UNCONFIGURED_HINT,
     createHarnessRegistry,
     createToolCatalogue,
     createWebSearchCatalogueEntry,
@@ -242,7 +243,18 @@ const TOOL_NAMES = [
     'screenshot',
     'browser',
     'userClick',
-    'userType'
+    'userType',
+    // THE CANVAS ROWS join that tail on 2026-11-30 (canvas-tool spec §12.2): THREE rows,
+    // appended after the four browser doors in the kernel's registration order
+    // (./harnesses/canvas.ts `CANVAS_TOOL_NAMES` — 259, 260, 261), always listed in both
+    // opt-in states, and the ONE family whose rows do not share one verdict: `canvas` and
+    // `userDraw` are callable on the opt-in alone, `userView` additionally needs the optional
+    // `playwright` package (./harnesses/canvas.ts). They are the only canvas rows over this
+    // surface: the core block filters the whole `canvas` activation (./harnesses/core.ts
+    // `CATALOGUE_REPRESENTED_ACTIVATIONS`), exactly as it does for `browser` above.
+    'canvas',
+    'userDraw',
+    'userView'
 ];
 
 // The shared toolbox every real card registers, and the two rows the environment decides. On a
@@ -3817,6 +3829,55 @@ describe('manual tool execution', () => {
             // sentence is the session route rather than the opt-in hint. Pinning the whole body
             // keeps the two refusals from collapsing into one message.
             expect(result).toEqual({
+                status: 403,
+                body: {
+                    error: {
+                        message: `Tool "${name}" runs inside a session; call it through /v1/harness/sessions/{session_id}/tools/${name}/executions.`
+                    }
+                }
+            });
+        }
+    });
+
+    it('gates the canvas doors exactly like the browser ones, and labels them as a group (canvas T14)', async () => {
+        // The server half of docs/tasks/2026-11-30-canvas-tool.md §12.3. A canvas surface is a
+        // per-CONVERSATION scene: `canvas-N` resolves only inside the harness that minted it
+        // (../engine/tools/canvas/instances.ts, one registry per harness), so a session-less call
+        // would otherwise open a Chromium on the shared server engine that no session's dispose
+        // could find — the identical failure the browser block above documents. The gate is the
+        // catalogue row's `sessionBound` flag (./harnesses/canvas.ts), so what is pinned here is
+        // the WHOLE projection: the list row, the detail read, and the refusal at the route.
+        const runtime = createRuntime();
+        const page = await call(runtime, 'GET', HARNESS_ROUTES.tools(), {}, { limit: '100' });
+        const rows = new Map<string, Record<string, any>>(
+            (page.body.items as Record<string, any>[]).map((row) => [row.name as string, row])
+        );
+
+        for (const name of ['canvas', 'userDraw', 'userView']) {
+            const row = rows.get(name);
+
+            expect(row).toBeDefined();
+            // Their OWN group — not 'Browser'. A UI groups by this field, and the canvas trio is a
+            // separate posture (../harnesses/boot.ts resolves it separately).
+            expect(row!.group).toBe('Canvas');
+            expect(row!.visibility).toBe('searchable');
+            expect(row!.enabled).toBe(true);
+            // This host configures neither the probe nor a render seam, so all three answer
+            // `unconfigured` with the flag text — including `userView`, whose engine-check verdict
+            // only applies once the probe is present (./harnesses/canvas.ts).
+            expect(row!.availability).toEqual({ state: 'unconfigured', hint: CANVAS_UNCONFIGURED_HINT });
+            expect(row!.session_bound).toBe(true);
+
+            const detail = await call(runtime, 'GET', HARNESS_ROUTES.toolsByToolId(name));
+
+            expect(detail.status).toBe(200);
+            expect(detail.body.tool.name).toBe(name);
+            expect(detail.body.tool.execution).toEqual({ scope: 'session_required', manual: false });
+
+            // THE REFUSAL PRECEDES THE AVAILABILITY ANSWER, with the documented body shape
+            // (`{ parameters: { action: 'start' } }`): who is calling is refused before what this
+            // host can run is asked, so the sentence names the session route, not the hint.
+            expect(await call(runtime, 'POST', HARNESS_ROUTES.toolsByToolIdExecutions(name), { parameters: { action: 'start' } })).toEqual({
                 status: 403,
                 body: {
                     error: {

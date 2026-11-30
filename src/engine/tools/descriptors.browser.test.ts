@@ -58,14 +58,16 @@ describe('browser catalogue fallback (T24)', () => {
         // Field for field: no live row may sneak in, and no generated row may be
         // rewritten by the projection.
         expect(TOOL_DESCRIPTORS).toEqual([...BUILTIN_TOOL_DESCRIPTORS]);
-        // 38 rows: the browser bundle carries the same generated inventory as the
+        // 41 rows: the browser bundle carries the same generated inventory as the
         // Node build, including the new `download` preset, the `threadRead` runtime
         // entry, the `threadDelete` release door (issue 0027), the `knowledge`
         // runtime entry (order 95), the `sleep` pause (order 145), the
-        // `screenshot` browser render (order 255, activation `browser`), and the
+        // `screenshot` browser render (order 255, activation `browser`), the
         // live-instance family of the 2026-11-29 browser-instance task
-        // (`browser` 256, `userClick` 257, `userType` 258, same activation).
-        expect(TOOL_DESCRIPTORS).toHaveLength(38);
+        // (`browser` 256, `userClick` 257, `userType` 258, same activation), and the canvas
+        // family of the 2026-11-30 brief (`canvas` 259, `userDraw` 260, `userView` 261,
+        // activation `canvas`).
+        expect(TOOL_DESCRIPTORS).toHaveLength(41);
     });
 
     it('derives the preset and runtime groups from the generated data', () => {
@@ -110,16 +112,22 @@ describe('browser catalogue fallback (T24)', () => {
         'delegate',
         'actionRequest',
         'threadFork',
-        // The browser render is listable (`listed: true`) with the NEW `browser`
-        // activation, which is the LAST entry of `ACTIVATION_ORDER`
-        // (descriptors.ts:305-315), so it sorts after every other capability row.
-        // The 2026-11-29 live-instance family joined the SAME activation and sorts after
+        // The browser render is listable (`listed: true`) with the `browser`
+        // activation, the second-to-LAST entry of `ACTIVATION_ORDER`
+        // (descriptors.ts:304-320), so it sorts after every capability row except the canvas
+        // family. The 2026-11-29 live-instance family joined the SAME activation and sorts after
         // `screenshot` by its own `order` values (256/257/258): open the instance, click in
         // it, type in it.
         'screenshot',
         'browser',
         'userClick',
         'userType',
+        // The canvas family (2026-11-30 brief §10.1) is listable and its activation is the LAST
+        // entry of `ACTIVATION_ORDER`, so the three rows close the list in `order` sequence:
+        // mint the surface, draw on it, look at it.
+        'canvas',
+        'userDraw',
+        'userView',
         ]);
     });
 

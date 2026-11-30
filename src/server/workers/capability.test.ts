@@ -250,10 +250,31 @@ describe('assessWorkerToolSurface', () => {
             expect(assessWorkerToolSurface({ name, source: 'x' }).placement).toBe('lane-local');
         }
 
+        // THE CANVAS FAMILY (2026-11-30 canvas-tool spec §12.7) is the SAME class again, with one
+        // difference a reader will look for: the Chromium argument only covers `userView`.
+        // `canvas` and `userDraw` are a validated op log — no dependency, no process, no network —
+        // so a lane runs them with nothing installed, and `userView` renders through the optional
+        // `playwright` package and fails the CALL naming the install, exactly as `search` fails a
+        // lane with no credential. None of the three writes canonical state: a `canvas-N` scene is
+        // a resource of the harness that minted it, and its id and image ride back inside the
+        // lane's own tool result. Pinned as an explicit three-name list, for the same reason the
+        // four doors above are: an unclassified fifth row under this activation would fail the
+        // hello for EVERY lane worker, and a silently-routed one would strand the scene in a
+        // registry the lane cannot reach.
+        for (const name of ['canvas', 'userDraw', 'userView']) {
+            expect(assessWorkerToolSurface({ name, source: 'x' }).placement).toBe('lane-local');
+        }
+
         // The browser family is NOT one of the shared-state tools: none of its four names is
         // in `SHARED_STATE_TOOL_NAMES`, so a lane body that calls one is never rewritten into
         // an authority proxy.
         for (const name of ['screenshot', 'browser', 'userClick', 'userType']) {
+            expect(isSharedStateTool(name)).toBe(false);
+        }
+
+        // Nor is the canvas family: a lane body that draws is not rewritten into a proxy, and the
+        // scene it opens is not a canonical-document write the coordinator could replay.
+        for (const name of ['canvas', 'userDraw', 'userView']) {
             expect(isSharedStateTool(name)).toBe(false);
         }
     });
@@ -312,7 +333,16 @@ describe('assessWorkerToolSurface', () => {
             'screenshot',
             'browser',
             'userClick',
-            'userType'
+            'userType',
+            // THE CANVAS FAMILY, in the kernel's registration order (canvas 259, userDraw 260,
+            // userView 261 — the three rows immediately after the browser doors), for the reasons
+            // in ./capability.ts: the keys are on every `harness.runtime` once the family is
+            // registered, and none of the three moves canonical state. Same exact-list rule as the
+            // four doors above — an unclassified key fails ./lane-worker-loop.ts's hello guard for
+            // every lane worker in the build, canvas card or not.
+            'canvas',
+            'userDraw',
+            'userView'
         ]);
         expect(isAuthorityRuntimeMethod('threadSend')).toBe(true);
         expect(isAuthorityRuntimeMethod('delegate')).toBe(false);
@@ -323,6 +353,14 @@ describe('assessWorkerToolSurface', () => {
         expect(isAuthorityRuntimeMethod('browser')).toBe(false);
         expect(isAuthorityRuntimeMethod('userClick')).toBe(false);
         expect(isAuthorityRuntimeMethod('userType')).toBe(false);
+        // THE CANVAS DOORS, same reason in the same words: a `canvas-N` scene lives in the lane's
+        // own canvas registry, so routing `canvas`/`userDraw`/`userView` would open the surface on
+        // the coordinator's harness and leave the lane holding an id it could never clear — and
+        // would put the rasterizer on the coordinator's CPU, which is the isolation worker mode
+        // exists to prevent.
+        expect(isAuthorityRuntimeMethod('canvas')).toBe(false);
+        expect(isAuthorityRuntimeMethod('userDraw')).toBe(false);
+        expect(isAuthorityRuntimeMethod('userView')).toBe(false);
         expect(isAuthorityRuntimeMethod('whatever')).toBe(false);
     });
 

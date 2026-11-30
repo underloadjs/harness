@@ -33,7 +33,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agent, harness } from '../../engine/harness';
 import type { Harness, HarnessMessage, HarnessStreamEvent } from '../../engine/harness';
-import { createHarnessRegistry } from '../harnesses';
+import { CANVAS_TOOL_NAMES, createHarnessRegistry, createToolboxHarness } from '../harnesses';
 // The built-in task collection SPEC, which a persisted collection block carries beside its
 // entries (Decision M) — so the expectation below names it instead of spelling it out.
 import { TASKS_COLLECTION } from '../../engine/core';
@@ -1858,6 +1858,125 @@ describe('worker mode: the record route is the only door (T1/T7)', () => {
             'harness.runtime.mintRecordLocally is neither routed to the authority nor declared local, so this build cannot guarantee that shared state has one writer.'
         );
     });
+
+    it('classifies a canvas-enabled replica entirely lane-local, so the lane installs it (canvas T14)', () => {
+        // A TOOLBOX harness is what the server actually puts in a lane (../harnesses/toolbox.ts),
+        // and `canvas: true` on the factory is the only posture that turns the trio on
+        // (docs/tasks/2026-11-30-canvas-tool.md §12.3). Pinning it through the server factory —
+        // rather than through an engine-level `harness({ canvas: true })` — keeps this assertion
+        // about the server's posture plumbing, which is what this package owns.
+        const replica = createToolboxHarness(
+            {
+                agents: { writer: agent({ model: 'test/model', provider: { baseURL: 'http://provider.test/v1' } }) },
+                entry: 'writer',
+                ranks: { writer: 'A' },
+                // ONE statement, THREE doors: the family has no per-tool switch, and this posture
+                // is the one a canvas-on deployment compiles onto every profiled card.
+                canvas: true
+            },
+            { baseURL: 'http://provider.test/v1', apiKey: '', model: 'demo' },
+            async () => undefined
+        );
+
+        // The trio is really on this replica: without this, the classification below would be
+        // vacuous — an absent member is trivially "classified".
+        expect(Object.keys(replica.runtime)).toEqual(expect.arrayContaining(['canvas', 'userDraw', 'userView']));
+
+        // And the install gate accepts the build. This is the lane's actual guarantee: a canvas
+        // scene is per-conversation heap INSIDE the lane (no canonical record, no child process),
+        // so the trio must be declared local rather than routed — and had it been left
+        // unclassified, this call would have thrown exactly like the unregistered member above.
+        expect(() => installAuthorityRuntime(replica)).not.toThrow();
+
+        // Nothing about canvas travels the authority door: the record route stays the only
+        // shared-state door, so a canvas write can never be mistaken for a canonical one
+        // (Decision A / §12.4). Asserted against the real map — it holds the record, tool and
+        // thread doors, and none of them is a canvas one.
+        expect(Object.keys(AUTHORITY_RUNTIME_METHODS).filter((name) => (CANVAS_TOOL_NAMES as readonly string[]).includes(name))).toEqual([]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// CANVAS T16 — THE FAMILY RUNS INSIDE THE LANE, END TO END (2026-11-30 spec §12.7).
+//
+// The classification pin above proves the BUILD accepts the three runtime members. This suite
+// proves the PROMISE: a real `node:worker_threads` lane executes `canvas start` and `userDraw`
+// against its OWN canvas registry, with no authority round-trip, and the scene stays in that
+// lane's heap. Every expectation is the engine's own contract value, quoted from
+// ../../engine/tools/canvas/instances.ts (the `CANVAS_DEFAULT_*` constants and the receipt
+// `./../../../src/engine/tools/canvas/index.test.ts` pins for the same batch) rather than
+// observed here, so a lane that silently proxied the call to the coordinator would fail against
+// the same numbers.
+//
+// WHY NO CHROMIUM AND NO PROVIDER. `canvas` and `userDraw` are a validated op log (§7.5): no
+// browser, no credential, no network. Nothing in this suite sends a turn, so the scripted
+// provider of ./provider-stub.test-support is not even consulted — a manual tool call is served
+// by the lane directly (../sessions.ts, the worker branch).
+// ---------------------------------------------------------------------------
+describe('worker mode: the canvas family is lane-local end to end (canvas T16)', () => {
+    it('starts, draws on, and retains a scene in one lane, and shows nothing in another', async () => {
+        const store = storeOf();
+
+        // A shipped LIVE preset, so the lane rebuilds the posture from the DURABLE record: the
+        // replica's `canvas: true` comes from `recordToolbox` re-deriving the family out of the
+        // card's declared `environmentTools` (../harnesses/registry.ts) — the same reconstruction
+        // the drift check compares against (./lane-worker-loop.ts `assertLaneRebuildPosture`).
+        const session = await store.create('research');
+
+        // THE LIFECYCLE DOOR, answered by the lane. The value is the default scene the engine
+        // mints: `canvas-1`, 1024 x 768, `#ffffff`, revision 0, zero ops.
+        expect(await store.callTool(session.id, 'canvas', { action: 'start' })).toEqual({
+            id: 'canvas-1',
+            width: 1024,
+            height: 768,
+            background: '#ffffff',
+            revision: 0,
+            ops: 0
+        });
+
+        // THE DRAW, addressed by the id the SAME lane minted. This is the assertion the frame
+        // routing decides: an id `canvas` reported lives in that lane's canvas registry, so a
+        // frame proxied to the coordinator (or refused by the classifier) would answer with the
+        // registry's unknown-id sentence instead — and the receipt below is exactly the one the
+        // engine's own tool test pins for this batch.
+        expect(
+            await store.callTool(session.id, 'userDraw', {
+                surfaceId: 'canvas-1',
+                ops: [{ type: 'rect', x: 10, y: 20, width: 100, height: 50, fill: '#ff0000' }]
+            })
+        ).toEqual({
+            surfaceId: 'canvas-1',
+            applied: 1,
+            revision: 1,
+            sceneOps: 1,
+            bounds: { x: 10, y: 20, width: 100, height: 50 },
+            clipped: false
+        });
+
+        // THE SCENE IS RETAINED BETWEEN CALLS IN THE SAME LANE: `clear` reports the revision it
+        // emptied, and revision 2 is only reachable if the batch above was still there. This is
+        // what makes a draw-then-look loop work in worker mode, and it is a fact about THIS
+        // lane's heap — the record store has no collection for it.
+        expect(await store.callTool(session.id, 'canvas', { action: 'clear', id: 'canvas-1' })).toEqual({
+            id: 'canvas-1',
+            cleared: true,
+            revision: 2
+        });
+
+        // THE SCENE NEVER CROSSES LANES. A sibling session gets its own replica, and its canvas
+        // registry holds nothing: no shared canvas registry, no canonical block, no phantom
+        // `canvas-1` handed back (the failure mode the record route closes for shared state,
+        // Decision A, applied to a surface that is deliberately NOT shared state).
+        const sibling = await store.create('research');
+
+        expect(await store.callTool(sibling.id, 'canvas', { action: 'list' })).toEqual({ canvases: [] });
+
+        // THE ID IS NOT THE FACT; THE REGISTRY IS. `canvas-1` in the first lane and `canvas-1` in
+        // the second are different surfaces, and the empty roster above is what says so without
+        // depending on how a failed tool call is re-thrown across the lane frame (the refusal
+        // sentence itself is pinned at the tool seam,
+        // ../../../src/engine/tools/canvas/index.test.ts).
+    }, 180_000);
 });
 
 // ---------------------------------------------------------------------------

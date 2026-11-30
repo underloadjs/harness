@@ -414,14 +414,23 @@ import {
 import type { AgentBranchMetadata } from './core';
 import type { DiscoveredTool } from './core';
 import type { ThreadAddressCandidate } from './core';
-// Only the two provider FACTORIES are imported here. The preset table and the web
-// wire names are no longer needed for registration: every baseline row comes from
-// descriptor discovery, so this module holds no inventory of tool names.
+// Only the two provider FACTORIES and the two opt-in toolset builders are imported here. The
+// preset table and the web wire names are no longer needed for registration: every baseline row
+// comes from descriptor discovery, so this module holds no inventory of tool names.
 // `createScreenshotTool` is deliberately NOT imported: the browser family below builds all
 // four tools through `createBrowserToolset` so they share one instance registry, and the
 // single-tool factory still reaches the package surface through the re-export at the bottom
 // of this file (a host may want a `screenshot` with no live instances at all).
-import { createWebSearchTool, createWebFetchTool, createBrowserToolset } from './tools';
+// `createCanvasToolset` joins it for the same reason: the canvas family builds its three doors
+// over ONE canvas registry (§10.4), and `createSurfaceRouter` is the per-harness router both
+// toolsets address ids through (§6.5) — so this module holds the router, never an id list.
+import {
+    createWebSearchTool,
+    createWebFetchTool,
+    createBrowserToolset,
+    createCanvasToolset,
+    createSurfaceRouter
+} from './tools';
 // The plugin framework (R2/R3/R4). `BUILTIN_PLUGINS` is the GENERATED auto-discovery
 // result (src/plugins/**/*.plugin.ts); the bus and the default settings provider are
 // built once per harness so no plugin state is ever shared between two writers.
@@ -2032,7 +2041,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             case 'websearch':
             case 'webfetch':
             case 'browser':
-                // Registered on their own trigger, not at startup.
+            case 'canvas':
+                // Registered on their own trigger, not at startup. `browser` rows wait for
+                // `configuration.browser` and `canvas` rows for `configuration.canvas` (the two
+                // blocks far below), because each family registers over ONE registry built from
+                // that opt-in — an id `canvas` mints is an id `userDraw` and `userView` act on.
                 return false;
             default:
                 // An unknown activation is a descriptor bug, not something to guess
@@ -2040,7 +2053,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 throw new HarnessError(
                     `Tool "${descriptor.name}" declares activation ${JSON.stringify(
                         String(descriptor.activation)
-                    )}, which this harness does not understand. Use always, creation, delegation, interaction, forks, threads, websearch, webfetch, or browser.`
+                    )}, which this harness does not understand. Use always, creation, delegation, interaction, forks, threads, websearch, webfetch, browser, or canvas.`
                 );
         }
     });
@@ -4269,6 +4282,19 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // hardcoded name constant.
     const delegateDescriptorName = descriptorOf('delegate')?.name;
 
+    // THE PER-HARNESS SURFACE ROUTER (2026-11-30 canvas-tool brief §6.5, §10.3). ONE object,
+    // created BEFORE the registration loop and before both opt-in toolsets, holding the id →
+    // registry map every `surfaceId` is resolved through: `userDraw`/`userView` here, and the
+    // `surfaceId` alias on `userClick`/`userType` in ./tools/browser.
+    //
+    // WHY THE HARNESS OWNS IT AND THE TOOLSETS DO NOT: each family REGISTERS its registry on it
+    // explicitly at its own construction site below (`surfaces.register('browser'|'canvas', …)`),
+    // so the router's one-registry-per-kind rule is visible in one place instead of being a
+    // side effect of two factories. The router owns no lifecycle and no `dispose` — the two
+    // registries dispose themselves through `harnessDisposers` — and the runtime closures read it
+    // at CALL time, so only this construction order matters, not the order of the two blocks.
+    const surfaces = createSurfaceRouter();
+
     // Register every active descriptor in scan order and bind its flags to the
     // published DEFINITION object.
     //
@@ -4828,6 +4854,17 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         userType?: Tool;
     } = {};
 
+    // THE SURFACE FAMILY (2026-11-30 canvas-tool brief §10.2). A separate slot object from
+    // `webOperations` because it is a separate OPT-IN (`configuration.canvas`, not
+    // `configuration.browser`) — the two families share the router below, never the switch. The
+    // three rows share one slot because they share one canvas registry: an id `canvas` mints is
+    // an id `userDraw` mutates and `userView` renders (§5.1/§10.4).
+    const surfaceOperations: {
+        canvas?: Tool;
+        userDraw?: Tool;
+        userView?: Tool;
+    } = {};
+
     // Live operations used by the standalone core source entries. These are not a
     // capability substitute: core tools also receive the full `context.harness`.
     const runtime: HarnessToolRuntime = {
@@ -4923,6 +4960,49 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             if (operation === undefined) {
                 throw new HarnessError(
                     'userType is not configured for this harness (no `browser` opt-in).'
+                );
+            }
+
+            return operation.execute(context);
+        },
+        // THE CANVAS FAMILY (2026-11-30 canvas-tool brief §10.2). Same dispatch, three more
+        // keys, same reason: the compiled entry names the operation, and the canvas registry —
+        // the ids, the cap, the retained scenes, the per-entry queue, the renderer seam — lives
+        // in the closure built from `configuration.canvas`.
+        //
+        // The three sentences are deliberately parallel to the browser family's, and for the
+        // same lane-worker reason: `../server/workers/capability.ts` declares
+        // `canvas`/`userDraw`/`userView` LOCAL runtime methods (§12.7), so a lane replica
+        // forwards the frame to THIS harness, and a host that forwards the method without the
+        // `canvas` opt-in gets this refusal rather than a hang on a surface nobody minted.
+        canvas: (context) => {
+            const operation = surfaceOperations.canvas;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'canvas is not configured for this harness (no `canvas` opt-in).'
+                );
+            }
+
+            return operation.execute(context);
+        },
+        userDraw: (context) => {
+            const operation = surfaceOperations.userDraw;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'userDraw is not configured for this harness (no `canvas` opt-in).'
+                );
+            }
+
+            return operation.execute(context);
+        },
+        userView: (context) => {
+            const operation = surfaceOperations.userView;
+
+            if (operation === undefined) {
+                throw new HarnessError(
+                    'userView is not configured for this harness (no `canvas` opt-in).'
                 );
             }
 
@@ -7271,9 +7351,16 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // id space. `dispose` is the answer to R5's "harness `dispose()` kills its
         // instances": it goes into `harnessDisposers` — a resource-ownership fact, not a
         // plugin hook a handler could unsubscribe before the browsers were gone.
-        const browserToolset = createBrowserToolset(browserConfiguration);
+        //
+        // The router goes in as an OPTION and the registry goes ON IT on the next line
+        // (§6.5/§10.3): the toolset never registers itself, so the one-registry-per-kind rule
+        // is visible at this construction site, and a `surfaceId` that names a canvas becomes a
+        // readable capability refusal from `userClick`/`userType` rather than an unknown-id miss.
+        const browserToolset = createBrowserToolset(browserConfiguration, { surfaces });
 
         harnessDisposers.push({ label: 'browser-instances', dispose: browserToolset.dispose });
+
+        surfaces.register('browser', browserToolset.instances);
 
         const browserOperations: Record<string, Tool> = {
             screenshot: browserToolset.screenshot,
@@ -7306,6 +7393,85 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             // entry's generic literal: the launch posture belongs to ONE harness, so it
             // cannot live in editable source — but the registered IMPLEMENTATION is still
             // the compiled entry.
+            registerDescriptor(descriptor, () => operation, {
+                description: operation.description,
+                tags: operation.tags,
+                parameters: operation.parameters,
+                visibility: operation.visibility
+            });
+        }
+    }
+
+    // THE CANVAS FAMILY (2026-11-30 canvas-tool brief §10.4). One opt-in — `configuration.canvas`
+    // — backs THREE tools: `canvas` (the lifecycle and the document state), `userDraw` (a batch of
+    // drawing ops), and `userView` (the look door, and the only one of the three that needs
+    // Chromium). They register together because they share ONE canvas registry: the id `canvas`
+    // mints is the id `userDraw` mutates and `userView` renders, and the `maxInstances` cap is
+    // only honest if it counts every door that can open one (§5.1/§8).
+    //
+    // WHY THIS BLOCK SITS AFTER THE BROWSER BLOCK: the default rasterizer may share the browser
+    // engine, and `harnessDisposers` runs in REVERSE registration order (§8.6) — registering
+    // canvas last means the canvas renderer is torn down BEFORE the browsers it may ride on.
+    //
+    // Rows are bound BY NAME, exactly as the four browser rows above are: three descriptors carry
+    // this activation and the scan order is file order in ./tools/runtime, so a positional
+    // shortcut would hand `canvas`'s descriptor to `userDraw`.
+    //
+    // The test is POSITIVE on purpose (§10.3): `undefined` and `false` register nothing, and
+    // listing the two enabled shapes (`true`, a configuration object) means a fourth spelling of
+    // "off" — a stray value a host forwarded — cannot silently open three rows. `canvas` has
+    // exactly those two shapes in the type (`HarnessConfiguration.canvas` is
+    // `boolean | CanvasToolConfiguration`), so no third posture needs a case here.
+    if (configuration.canvas === true || (typeof configuration.canvas === 'object' && configuration.canvas !== null)) {
+        // `true` means the §5.1 defaults (cap 8, 64–4096 px, 256 ops per call). `as never`
+        // rather than a `CanvasToolConfiguration` annotation keeps this file off that type:
+        // the configuration surface is the tools' contract, and harness.ts reads it blind.
+        const canvasConfiguration =
+            configuration.canvas === true ? {} : (configuration.canvas as never);
+
+        // ONE registry for the three doors, and — as with the browser family — the HARNESS does
+        // the registering (§6.5). `createCanvasToolset` builds `userView` from the same
+        // configuration so the host's `maxBytes` is the one `clampTarget` sees, and a host's
+        // `configuration.render` (the offline/test seam) reaches the registry through the
+        // configuration itself; `options.render` would be the toolset-level override.
+        const canvasToolset = createCanvasToolset(canvasConfiguration, { surfaces });
+
+        // §8.6's teardown: `harness.dispose()` clears the scenes, and `reset()` does not (the
+        // toolset closure is built once, exactly like the browser toolset's). A canvas is data,
+        // so dropping the scenes IS the teardown — there is no process-wide door to call.
+        harnessDisposers.push({ label: 'canvas-instances', dispose: canvasToolset.dispose });
+
+        surfaces.register('canvas', canvasToolset.instances);
+
+        const canvasOperations: Record<string, Tool> = {
+            canvas: canvasToolset.canvas,
+            userDraw: canvasToolset.userDraw,
+            userView: canvasToolset.userView
+        };
+
+        for (const [name, operation] of Object.entries(canvasOperations)) {
+            const descriptor = descriptorsFor('canvas').find((row) => row.name === name);
+
+            // No scanned source row for this name: the tool exists but nothing compiled can
+            // dispatch to it, which is the same failure the browser loop guards above.
+            if (descriptor === undefined) continue;
+
+            // A configured tool of the same wire name wins — the host-override rule the two
+            // provider rows and the four browser rows already apply. The runtime slot stays
+            // empty in that case, so `harness.runtime.canvas` reports the honest "not
+            // configured" sentence rather than reaching a tool the host replaced.
+            if (tools[name] !== undefined) continue;
+
+            // The closure the compiled source entry dispatches through, keyed by the name the
+            // entry calls (`harness.runtime.<name>`). An explicit chain rather than a map, so a
+            // fourth row under this activation cannot silently land in another tool's slot.
+            if (name === 'canvas') surfaceOperations.canvas = operation;
+            else if (name === 'userDraw') surfaceOperations.userDraw = operation;
+            else surfaceOperations.userView = operation;
+
+            // The configured surface (cap, geometry, `maxBytes`, the duplicate-view rule) replaces
+            // the entry's generic literal — while the registered IMPLEMENTATION stays the compiled
+            // entry, which is what keeps a lane replica able to run the row.
             registerDescriptor(descriptor, () => operation, {
                 description: operation.description,
                 tags: operation.tags,
@@ -20246,6 +20412,41 @@ export {
     USER_TYPE_METADATA,
     USER_TYPE_TOOL_NAME,
     closeBrowserInstances,
+    // THE CANVAS FAMILY (2026-11-30 canvas-tool brief §9.3). The same shape as the browser
+    // half — per tool: the factory, the static metadata for the server catalogue's
+    // `unconfigured` row, and the wire name — because `src/server/harnesses/canvas.ts` builds
+    // listed rows with NO harness and no engine (it needs `CANVAS_METADATA`/`USER_DRAW_METADATA`
+    // /`USER_VIEW_METADATA` and the three names, and `createCanvasToolset` + a
+    // `createSurfaceRouter()` of its own for the enabled state).
+    //
+    // `createCanvasInstanceRegistry` travels as the public seam (the browser registry is exported
+    // the same way): a host that owns the lifecycle can build the registry itself and hand it to
+    // `createCanvasTool`/`createUserDrawTool`. `createPlaywrightCanvasRenderer` is the DEFAULT
+    // rasterizer, exported so a canvas-only deployment can point it at a running Chromium via
+    // `canvas.browser.endpoint` instead of replacing the renderer wholesale. Both id patterns are
+    // exported because a catalogue or a host that validates an id must not hardcode the string.
+    CANVAS_ID_PATTERN,
+    CANVAS_METADATA,
+    CANVAS_TOOL_NAME,
+    createCanvasInstanceRegistry,
+    createCanvasTool,
+    createCanvasToolset,
+    createPlaywrightCanvasRenderer,
+    createUserDrawTool,
+    USER_DRAW_METADATA,
+    USER_DRAW_TOOL_NAME,
+    // `userView` lives in ./tools/surface because its first act is the surface contract
+    // (§6.1), but it is exported beside its two siblings so a host gets the family from one door.
+    createUserViewTool,
+    USER_VIEW_METADATA,
+    USER_VIEW_TOOL_NAME,
+    // The router and its vocabulary: `createSurfaceRouter` is what `src/server/harnesses/
+    // canvas.ts` and a host embedding one registry of each kind call, and the capability table +
+    // kind list + id pattern are the data a catalogue validates a `surfaceId` against.
+    createSurfaceRouter,
+    SURFACE_CAPABILITIES,
+    SURFACE_ID_PATTERN,
+    SURFACE_KINDS,
     presetTools
 } from './tools';
 export type {
@@ -20274,7 +20475,27 @@ export type {
     FileGrepResult,
     GitDiffParameters,
     GitDiffResult,
-    CommandRunResult
+    CommandRunResult,
+    // THE CANVAS FAMILY'S OPTION AND ROUTER TYPES (§9.2/§9.3). The RESULT and configuration types
+    // (`CanvasParameters`, `UserDrawResult`, `UserViewResult`, `CanvasToolConfiguration`,
+    // `SurfaceKind`, `SurfaceCapabilities`, the op union …) arrive through the
+    // `export type * from './types'` line below — ../types owns them. These are the ones that
+    // live with their factories: the toolset shapes, the per-tool options, the registry seam, and
+    // `SurfaceEntry`/`SurfaceRouter`, which §6.2 keeps OUT of ../types so that file never imports
+    // a registry module.
+    CanvasInstanceRegistry,
+    CanvasInstanceRegistryOptions,
+    // The render result the registry answers (`FittedScreenshot` plus the `revision`/geometry of
+    // the snapshot it depicts) — public because the registry seam is (F1).
+    CanvasRenderedImage,
+    CanvasToolOptions,
+    CanvasToolset,
+    CanvasToolsetOptions,
+    PlaywrightCanvasRendererOptions,
+    SurfaceEntry,
+    SurfaceRouter,
+    UserDrawToolOptions,
+    UserViewToolOptions
 } from './tools';
 export { HarnessError } from './util';
 

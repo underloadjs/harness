@@ -73,6 +73,8 @@ export type ToolOrigin = 'package' | 'folder';
 //   websearch    — registered only when a search provider key resolved
 //   webfetch     — registered only when `webfetch` is configured
 //   browser      — registered only when `browser` is configured (the `screenshot` tool)
+//   canvas       — registered only when `canvas` is configured (the `canvas`/`userDraw`/
+//                  `userView` family, 2026-11-30 canvas-tool spec §10.1)
 export type ToolActivation =
     | 'always'
     | 'creation'
@@ -82,7 +84,8 @@ export type ToolActivation =
     | 'threads'
     | 'websearch'
     | 'webfetch'
-    | 'browser';
+    | 'browser'
+    | 'canvas';
 
 // The runtime-only controls the harness dispatches to a special handler instead
 // of an ordinary tool invocation. A replacement definition drops the marker.

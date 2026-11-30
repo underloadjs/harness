@@ -260,6 +260,12 @@ describe('tool turn policy (R2)', () => {
             // live roster, or the kill receipt that the NEXT turn acts on, so the round
             // cannot continue without it.
             'browser:sync',
+            // THE CANVAS FAMILY STATES 'sync' (src/engine/tools/runtime/canvas.tool.ts
+            // `registration.mode`), like its browser siblings: `canvas` returns the id and the
+            // roster the next turn addresses, `userDraw` returns the receipt and the revision the
+            // next turn quotes, and `userView` returns the image — an async answer would let the
+            // turn continue without the surface it just acted on.
+            'canvas:sync',
             'delegate:async',
             // R3/R4: `download` declares 'sync' because the file IS the input to
             // the next turn (same reasoning as read/search/fetch).
@@ -290,7 +296,15 @@ describe('tool turn policy (R2)', () => {
             // either can cause — is what the next turn reads, so a round that continued
             // without it would act blind.
             'userClick:sync',
-            'userType:sync'
+            // `userDraw` STATES 'sync' (src/engine/tools/runtime/userDraw.tool.ts
+            // `registration.mode`): the receipt names the revision the NEXT turn quotes, so a round
+            // that continued without it would be drawing blind about a surface it has not seen.
+            'userDraw:sync',
+            'userType:sync',
+            // `userView` STATES 'sync' (src/engine/tools/runtime/userView.tool.ts
+            // `registration.mode`): the pixels are the input to the next turn, exactly like
+            // `screenshot` above.
+            'userView:sync'
         ]);
 
         // The two controls state OPPOSITE policies, and each dispatch honours its own:

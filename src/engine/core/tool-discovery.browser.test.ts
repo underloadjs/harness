@@ -43,13 +43,14 @@ describe('browser discovery fallback', () => {
         expect(descriptors.map((descriptor) => descriptor.name)).toEqual(
             BUILTIN_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name)
         );
-        // 38 package rows: the 28 harness-owned runtime entries (21 before issue 0027
+        // 41 package rows: the 31 harness-owned runtime entries (21 before issue 0027
         // added the `threadDelete` door, 22 before the `knowledge` entry at order 95, 23
         // before the `sleep` entry at order 145, 24 before the `screenshot` entry at
-        // order 255, 25 before the live-instance family at orders 256/257/258)
+        // order 255, 25 before the live-instance family at orders 256/257/258, and 28 before
+        // the canvas family at orders 259/260/261)
         // plus the 10 presets (the 9 historical ones
         // plus the R3/R4 `download` entry, order 235).
-        expect(descriptors).toHaveLength(38);
+        expect(descriptors).toHaveLength(41);
     });
 
     it('returns detached copies, not the manifest rows themselves', () => {
@@ -64,8 +65,9 @@ describe('browser discovery fallback', () => {
         // 21 runtime rows + the `threadDelete` release door (issue 0027) + the
         // `knowledge` entry (order 95) + the `sleep` pause (order 145) + the
         // `screenshot` browser render (order 255) + the live-instance family
-        // (`browser` 256, `userClick` 257, `userType` 258 — the 2026-11-29 task) = 28.
-        expect(discoverToolMetadata({ includePresets: false })).toHaveLength(28);
+        // (`browser` 256, `userClick` 257, `userType` 258 — the 2026-11-29 task) + the canvas
+        // family (`canvas` 259, `userDraw` 260, `userView` 261 — the 2026-11-30 brief) = 31.
+        expect(discoverToolMetadata({ includePresets: false })).toHaveLength(31);
     });
 
     it('rejects a folder request with a clear unsupported error', () => {

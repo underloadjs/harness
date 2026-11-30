@@ -141,7 +141,13 @@ const ALL_PACKAGE_NAMES = [
     'browser',
     'userClick',
     'userType',
+    // The canvas family (2026-11-30 canvas-tool brief §5/§10.6): `canvas` 259 sorts right
+    // after `userType` 258, `userDraw` 260 shares its `order` with `threadSend` and loses the
+    // label tie-break to it, and `userView` 261 closes the family before `threadRead` 265.
+    'canvas',
     'threadSend',
+    'userDraw',
+    'userView',
     'threadRead',
     'threadList'
 ];
@@ -173,16 +179,17 @@ describe('live Node descriptor catalogue (T24)', () => {
         expect(BUILTIN_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name)).not.toContain(
             'syntax'
         );
-        // The generated manifest ships 38 package rows (the historical entries, plus
+        // The generated manifest ships 41 package rows (the historical entries, plus
         // the `threadDelete` runtime entry at order 255, the `knowledge`
         // runtime entry at order 95, the `sleep` runtime entry at order 145, the
-        // `screenshot` browser render at order 255, and the live-instance family of the
+        // `screenshot` browser render at order 255, the live-instance family of the
         // 2026-11-29 browser-instance task — `browser` 256, `userClick` 257, `userType`
-        // 258); the
-        // filter above removes `syntax`, so 37 is the stale table this simulation really
+        // 258 — and the canvas family of the 2026-11-30 brief — `canvas` 259, `userDraw` 260,
+        // `userView` 261); the
+        // filter above removes `syntax`, so 40 is the stale table this simulation really
         // contains. Kept exact on purpose: a row count that silently moves is how a
         // new `.tool.ts` stops being covered by this file.
-        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(37);
+        expect(BUILTIN_TOOL_DESCRIPTORS).toHaveLength(40);
 
         // The live scan still reports the whole package tree, in scan order. The
         // generated table is one row shorter: it lost `syntax` to the filter above.
@@ -333,15 +340,21 @@ describe('live Node descriptor catalogue (T24)', () => {
         'delegate',
         'actionRequest',
         'threadFork',
-        // The browser render is listable (`listed: true`) with the NEW `browser`
-        // activation, the LAST entry of `ACTIVATION_ORDER` (descriptors.ts:305-315),
-        // so it sorts after every other capability row. The 2026-11-29 live-instance
-        // family joined that same activation and sorts after `screenshot` by its own
-        // `order` values (256/257/258): open the instance, click in it, type in it.
+        // The browser render is listable (`listed: true`) with the `browser`
+        // activation, the second-to-LAST entry of `ACTIVATION_ORDER` (descriptors.ts:304-320),
+        // so it sorts after every capability row except the canvas family. The 2026-11-29
+        // live-instance family joined that same activation and sorts after `screenshot` by its
+        // own `order` values (256/257/258): open the instance, click in it, type in it.
         'screenshot',
         'browser',
         'userClick',
         'userType',
+        // The canvas family (2026-11-30 brief §10.1) is listable too and its activation is the
+        // LAST entry of `ACTIVATION_ORDER`, so the three rows close the list in `order`
+        // sequence: mint the surface, draw on it, look at it.
+        'canvas',
+        'userDraw',
+        'userView',
         ]);
         // A package catalogue can never contain a host-folder row.
         expect(EXTERNAL_DESCRIPTORS).toEqual([]);

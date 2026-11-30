@@ -42,6 +42,7 @@ import type { HarnessBootConfiguration, HarnessBootPresetConfiguration } from '.
 // 2026-11-29 a card that lists ANY of them wants the whole family, and one `browser` posture
 // turns all four on or off.
 import { BROWSER_TOOL_NAMES } from './browser';
+import { CANVAS_TOOL_NAMES } from './canvas';
 import { createCoreToolEntries, createToolCatalogue, describeHarness } from './index';
 import { presets } from './presets';
 import { createHarnessRegistry } from './registry';
@@ -583,7 +584,12 @@ describe('R-boot 2b — an explicit empty override is empty, not inherited', () 
                 sharedToolbox: false,
                 websearch: false,
                 webfetch: true,
-                browser: { allowedHosts: ['localhost'] }
+                browser: { allowedHosts: ['localhost'] },
+                // THE CANVAS FAMILY IS OFF HERE, and the reason is the stated list, not the
+                // deployment floor: `environmentTools` names no canvas row, which is an
+                // authoritative "this card has none" (§12.4) — the same rule that clears the
+                // web pair with `[]`. The posture stays materialized, never `undefined`.
+                canvas: false
             }
         });
         expect(agreed.environmentTools).toEqual([WEB_FETCH_TOOL_NAME, 'screenshot']);
@@ -593,6 +599,177 @@ describe('R-boot 2b — an explicit empty override is empty, not inherited', () 
         for (const name of BROWSER_TOOL_NAMES) {
             expect(agreedTools).toContain(name);
         }
+    });
+
+    // THE CANVAS FAMILY'S CROSS-CHECK (2026-11-30 canvas-tool spec §12.4). The browser block
+    // above is the template, and the shape is deliberately identical because the rule is the
+    // same rule: ONE posture switch, several names behind it, and a stated `environmentTools`
+    // list that is authoritative in both directions. Three things are pinned here that a
+    // per-name check could not see:
+    //   1. a list naming ANY of the three doors is a statement about the whole family, so the
+    //      `some` reading (not `includes('canvas')`) is what refuses the contradiction;
+    //   2. the family has a FALSE floor, so `sharedToolbox: true` alone never registers it;
+    //   3. the OBJECT posture is an opt-in whose configuration must survive to the factory.
+    it('reads the WHOLE canvas family in the environmentTools cross-check', () => {
+        const FALSE_SENTENCE =
+            'The harness boot configuration presets[0] ("env-card") sets canvas to false but its environmentTools lists the canvas rows ("canvas", "userDraw", "userView"). State the row once: list all three canvas rows in environmentTools when canvas is enabled, or omit the canvas override.';
+
+        // A canvas door named beside `canvas: false` — the row that is NOT `canvas` is the arm
+        // a single-name check would miss, exactly like the `browser` case above.
+        expect(() =>
+            resolveHarnessBootConfiguration(
+                environmentCard({ environmentTools: [WEB_FETCH_TOOL_NAME, 'userDraw'], canvas: false })
+            )
+        ).toThrow(FALSE_SENTENCE);
+
+        expect(() =>
+            resolveHarnessBootConfiguration(environmentCard({ environmentTools: ['userView'], canvas: false }))
+        ).toThrow(FALSE_SENTENCE);
+
+        // THE OTHER DIRECTION: a stated list naming none of the three doors clears the family
+        // even against a deployment posture that turned it on — the `[]`-clears-the-web-pair
+        // rule, applied to the canvas floor.
+        const cleared = resolveHarnessBootConfiguration({
+            presets: [
+                {
+                    name: 'env-card',
+                    agents: ['general'],
+                    entry: 'general',
+                    ranks: { general: 'A' },
+                    sharedToolbox: false,
+                    environmentTools: [WEB_FETCH_TOOL_NAME]
+                }
+            ],
+            toolbox: { sharedToolbox: false, webfetch: true, canvas: true }
+        }).presets[0];
+
+        expect(cleared.environmentTools).toEqual([WEB_FETCH_TOOL_NAME]);
+        // MATERIALIZED OFF, not absent: a consumer never re-applies a fallback to a posture field.
+        expect(cleared.creation).toEqual({
+            factory: 'profiled',
+            toolbox: { sharedToolbox: false, websearch: false, webfetch: true, browser: false, canvas: false }
+        });
+
+        const clearedTools = Object.keys(cleared.create(SETTINGS, progress).tools);
+
+        for (const name of CANVAS_TOOL_NAMES) {
+            expect(clearedTools).not.toContain(name);
+        }
+
+        // THE AGREEING PAIR, with the three-state comparison the family needs: an OBJECT is an
+        // opt-in, so it pairs consistently with a list that names a canvas row (a boolean compare
+        // would refuse this card outright). The configuration must reach the recorded posture
+        // VERBATIM — the geometry ceilings and the instance cap are what the three tools
+        // advertise and enforce, so collapsing them to `true` would boot a different deployment
+        // than the one the host declared.
+        const agreed = resolveHarnessBootConfiguration(
+            environmentCard({ environmentTools: [WEB_FETCH_TOOL_NAME, 'canvas'], canvas: { maxInstances: 4 } })
+        ).presets[0];
+
+        expect(agreed.creation).toEqual({
+            factory: 'profiled',
+            toolbox: {
+                sharedToolbox: false,
+                websearch: false,
+                webfetch: true,
+                // The browser family is off: the stated list names none of ITS four doors either.
+                browser: false,
+                canvas: { maxInstances: 4 }
+            }
+        });
+        expect(agreed.environmentTools).toEqual([WEB_FETCH_TOOL_NAME, 'canvas']);
+
+        // THE OTHER CONTRADICTION SENTENCE, spelled for the object form: `String({})` would print
+        // `[object Object]` and never tell an operator which member to fix, so the state is named
+        // by kind (`./boot.ts canvasStateOf`), exactly as the browser message does.
+        expect(() =>
+            resolveHarnessBootConfiguration(
+                environmentCard({ environmentTools: [WEB_FETCH_TOOL_NAME], canvas: { maxInstances: 4 } })
+            )
+        ).toThrow(
+            'The harness boot configuration presets[0] ("env-card") sets canvas to a canvas configuration object but its environmentTools does not list the canvas rows ("canvas", "userDraw", "userView"). State the row once: list all three canvas rows in environmentTools when canvas is enabled, or omit the canvas override.'
+        );
+    });
+
+    it('never buys the canvas family from a shared toolbox, and inherits it from the deployment floor', () => {
+        // THE FALSE FLOOR (§12.3): `browser` and `canvas` are the only two posture fields whose
+        // last resort is not `sharedToolbox`, because neither is free — a Chromium binary and the
+        // optional `playwright` package respectively. A card that states NOTHING about rows
+        // therefore derives a declaration without the canvas trio.
+        const sharedOnly = resolveHarnessBootConfiguration({
+            presets: [{ name: 'shared-card', agents: ['general'], sharedToolbox: true }],
+            toolbox: { sharedToolbox: true }
+        }).presets[0];
+
+        expect(sharedOnly.creation?.toolbox?.canvas).toBe(false);
+        expect(sharedOnly.environmentTools).toEqual([WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME]);
+
+        const sharedTools = Object.keys(sharedOnly.create(SETTINGS, progress).tools);
+
+        for (const name of CANVAS_TOOL_NAMES) {
+            expect(sharedTools).not.toContain(name);
+        }
+
+        // THE FLOOR DOES REACH A CARD THAT STATES NOTHING: an omitted `environmentTools` inherits,
+        // so a deployment that boots `toolbox: { canvas: true }` gets a card whose declaration
+        // names all three doors — derived from the resolved posture, never hand-written per card.
+        const inherited = resolveHarnessBootConfiguration({
+            presets: [{ name: 'shared-card', agents: ['general'], sharedToolbox: true }],
+            toolbox: { sharedToolbox: true, canvas: true }
+        }).presets[0];
+
+        expect(inherited.creation?.toolbox?.canvas).toBe(true);
+        expect(inherited.environmentTools).toEqual([
+            WEB_SEARCH_TOOL_NAME,
+            WEB_FETCH_TOOL_NAME,
+            ...CANVAS_TOOL_NAMES
+        ]);
+
+        const inheritedTools = Object.keys(inherited.create(SETTINGS, progress).tools);
+
+        expect(inheritedTools).toEqual(expect.arrayContaining([...CANVAS_TOOL_NAMES]));
+    });
+
+    it('keeps a recorded per-card canvas posture above the deployment floor', () => {
+        // A SHIPPED card's own `creation.toolbox` outranks the floor (§12.4): the tool-less `chat`
+        // card records `canvas: false`, and its `create` closure registers no canvas door, so a
+        // gateway that boots the family on must not advertise three rows this card cannot run.
+        const boot = resolveHarnessBootConfiguration({
+            presets,
+            toolbox: { sharedToolbox: true, canvas: true }
+        });
+
+        const chat = boot.presets.find((preset) => preset.name === 'chat')!;
+
+        expect(chat.creation?.toolbox?.canvas).toBe(false);
+        expect(chat.environmentTools).toBeUndefined();
+        expect(chat.creation).toEqual({
+            factory: 'profiled',
+            toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false, canvas: false }
+        });
+
+        const chatTools = Object.keys(chat.create(SETTINGS, progress).tools);
+
+        for (const name of CANVAS_TOOL_NAMES) {
+            expect(chatTools).not.toContain(name);
+        }
+
+        // A card that records `canvas: true` (the seven live cards) keeps the family whatever the
+        // floor says — the same two-sided guarantee, read from the other end.
+        const general = boot.presets.find((preset) => preset.name === 'general')!;
+
+        expect(general.creation?.toolbox?.canvas).toBe(true);
+        expect(general.environmentTools).toEqual(expect.arrayContaining([...CANVAS_TOOL_NAMES]));
+    });
+
+    it('refuses a canvas statement that is neither a boolean nor a configuration object', () => {
+        // The validator runs at BOOT, before a listener exists, so an unusable value is a boot
+        // error here rather than a first-session surprise inside the kernel.
+        expect(() =>
+            resolveHarnessBootConfiguration(
+                environmentCard({ canvas: 'true' as unknown as boolean })
+            )
+        ).toThrow('The harness boot configuration presets[0].canvas must be true, false, or a canvas configuration object.');
     });
 
     it('tools: [] stays an empty declaration while omission derives from the shared posture', () => {
@@ -921,7 +1098,7 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         // `HarnessToolboxDefaults.browser`, ./toolbox.ts `useBrowser`).
         expect(chat.creation).toEqual({
             factory: 'profiled',
-            toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false }
+            toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false, canvas: false }
         });
 
         const chatTools = Object.keys(chat.create(SETTINGS, progress).tools);
@@ -950,11 +1127,16 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         expect(general.environmentTools).toEqual([
             WEB_SEARCH_TOOL_NAME,
             WEB_FETCH_TOOL_NAME,
-            ...BROWSER_TOOL_NAMES
+            ...BROWSER_TOOL_NAMES,
+            // The canvas family joins the shipped declaration on the same footing (§12.6): the
+            // live factories state `canvas: true` beside `browser: true`, so the compiled
+            // posture carries it and the declaration names all THREE doors — one canvas instance
+            // registry and one `SurfaceRouter` behind `canvas`, `userDraw` and `userView`.
+            ...CANVAS_TOOL_NAMES
         ]);
         expect(general.creation).toEqual({
             factory: 'profiled',
-            toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: true }
+            toolbox: { sharedToolbox: true, websearch: true, webfetch: true, browser: true, canvas: true }
         });
 
         const generalTools = Object.keys(general.create(SETTINGS, progress).tools);
@@ -962,6 +1144,13 @@ describe('R-boot 5 — B1: per-card posture and advanced declarations', () => {
         expect(generalTools).toContain('read');
         // DECLARATION = REGISTRATION, door by door.
         for (const name of BROWSER_TOOL_NAMES) {
+            expect(generalTools).toContain(name);
+        }
+        // ...and the same promise for the canvas trio: a card that DECLARES three canvas rows is
+        // a harness that REGISTERS three. The floor here states only `sharedToolbox: true`, so
+        // the rows come from the card's own statement — a shared toolbox alone would not have
+        // bought them (the family's fallback is false, like `browser`'s).
+        for (const name of CANVAS_TOOL_NAMES) {
             expect(generalTools).toContain(name);
         }
     });
@@ -1452,6 +1641,12 @@ describe('R-boot 9 — B7: equivalent configurations share one signature', () =>
                     webfetch: false
                 }
             },
+            // THE TWO ENVIRONMENT FAMILIES' FALSE FLOORS spelled out explicitly: restating
+            // `browser: false`/`canvas: false` — the values the resolver materializes anyway —
+            // is the SAME runtime, so the runtime cache must not call it a conflict (B7). The
+            // canvas line is the 2026-11-30 §12.4 case: an empty object and `true` each fold to
+            // ONE form too, which the distinctness block below pins from the other side.
+            { toolbox: { sharedToolbox: false, websearch: false, webfetch: false, browser: false, canvas: false } },
             { presets: [], plugins: [], commands: [], toolbox: { sharedToolbox: false } }
         ];
 
@@ -1468,6 +1663,30 @@ describe('R-boot 9 — B7: equivalent configurations share one signature', () =>
 
         expect(harnessBootSignature({ toolbox: { sharedToolbox: true } })).not.toBe(zero);
         expect(harnessBootSignature({ toolbox: { websearch: true } })).not.toBe(zero);
+        // THE CANVAS FAMILY PARTICIPATES IN ITS OWN SIGNATURE (§12.4): the opt-in is a real
+        // deployment difference — it changes which three tools the harness registers and which
+        // bounds they advertise — so a canvas-on floor must not reuse a canvas-off runtime.
+        expect(harnessBootSignature({ toolbox: { canvas: true } })).not.toBe(zero);
+        // A populated configuration is a different deployment from the flag alone (a different
+        // instance cap or geometry ceiling is a different set of advertised bounds), while
+        // "on with defaults" spelled as an EMPTY object is the same runtime as `true` (B7).
+        expect(harnessBootSignature({ toolbox: { canvas: { maxInstances: 4 } } })).not.toBe(
+            harnessBootSignature({ toolbox: { canvas: true } })
+        );
+        expect(harnessBootSignature({ toolbox: { canvas: {} } })).toBe(
+            harnessBootSignature({ toolbox: { canvas: true } })
+        );
+        // A CARD's canvas posture participates too, so two hosts that disagree about one card
+        // are not handed each other's runtime.
+        expect(
+            harnessBootSignature({
+                presets: [{ name: 'a', agents: ['general'], sharedToolbox: false, canvas: true }]
+            })
+        ).not.toBe(
+            harnessBootSignature({
+                presets: [{ name: 'a', agents: ['general'], sharedToolbox: false }]
+            })
+        );
         expect(harnessBootSignature({ toolbox: { extraTools: { probeTool } } })).not.toBe(zero);
         expect(
             harnessBootSignature({ presets: [{ name: 'a', agents: ['general'] }] })

@@ -60,14 +60,15 @@ describe('live catalogue scan failures (T24)', () => {
         const { TOOL_DESCRIPTORS, PRESET_DESCRIPTORS } = await freshDescriptors('missing-root');
 
         expect(TOOL_DESCRIPTORS).toEqual([...BUILTIN_TOOL_DESCRIPTORS]);
-        // 38 package rows: the 31 historical entries plus the `threadDelete` runtime
+        // 41 package rows: the 31 historical entries plus the `threadDelete` runtime
         // entry (order 255, issue 0027), the `knowledge` runtime entry (order 95), the
         // `sleep` pause (order 145), the `screenshot` browser render (order 255,
-        // activation `browser`, 2026-11-28 spec), and the live-instance family of the
+        // activation `browser`, 2026-11-28 spec), the live-instance family of the
         // 2026-11-29 browser-instance task (`browser` 256, `userClick` 257, `userType`
-        // 258, same activation) — the manifest the fallback reads now
-        // carries 38 descriptors (`yarn tools:manifest:check`).
-        expect(TOOL_DESCRIPTORS).toHaveLength(38);
+        // 258, same activation), and the canvas family of the 2026-11-30 brief (`canvas`
+        // 259, `userDraw` 260, `userView` 261, activation `canvas`) — the manifest the
+        // fallback reads now carries 41 descriptors (`yarn tools:manifest:check`).
+        expect(TOOL_DESCRIPTORS).toHaveLength(41);
         expect(PRESET_DESCRIPTORS.map((descriptor) => descriptor.name)).toEqual([
             'syntax',
             'read',
