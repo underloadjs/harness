@@ -381,7 +381,15 @@ describe('toolList', () => {
         // CUT from 9 rows to 8 (`profiles` is now the last row that fits), so this figure is the 8-row
         // page and the next growth on a row in THIS page moves the cut again.
         // two separate bounds they are (see the matching note in those entries).
-        expect(wireBytes(forced)).toBe(21613);
+        // T5 (2026-12-01, records defects R1-R7): +39 — the `records` entry description now
+        // states that a `required` field WITH a default may be omitted on an add (R3/D3). One
+        // row (`records` is in this 8-row page), so the cut did not move.
+        // T11 (2026-12-01, D2 wording review): +266 — BOTH `records` (+140) and `tasks`
+        // (+126) entry descriptions now define `oldestAvailableRev` as the RESUME FLOOR
+        // (oldest retained event, or the collection's `storeRev` when the window is EMPTY).
+        // Both rows are in this 8-row page, so the cut still does not move; measured with
+        // `Temp/t11/probe-entry-delta.ts` (140 + 126) in the payload currency.
+        expect(wireBytes(forced)).toBe(21918);
         expect(wireBytes(forced)).toBeLessThanOrEqual(TOOL_LIST_PAGE_BUDGET_BYTES);
 
         // The other direction of the same honesty: a page that is short because of
@@ -481,7 +489,15 @@ describe('toolList', () => {
         // F1 (2026-11-30): the record-tool entry/schema edits moved this registry (see the
         // measured note in the refusal block below); the premise here is unchanged — the bare
         // array is over the delivery cap.
-        expect(wireBytes(registry)).toBe(69861);
+        // T5 (2026-12-01, records defects R1-R7): +39 — the same `records` entry description
+        // sentence (a default satisfies `required`). The registry document carries no schemas,
+        // so the `count`/`getOnly`/`drop` wording does not reach this figure.
+        // T11 (2026-12-01, D2 wording review): +266 — the `records` (+140) and `tasks` (+126)
+        // entry descriptions now define `oldestAvailableRev` as the RESUME FLOOR. Descriptions
+        // are all this document carries, so the two `since` PARAMETER legs recorded below do
+        // not reach it; the UTF-8 figure moves by the identical 266 (no `"` or `\` in either
+        // added clause), keeping the 960-byte currency gap.
+        expect(wireBytes(registry)).toBe(70166);
 
         const bare = boundToolResult(JSON.stringify(registry));
 
@@ -526,14 +542,21 @@ describe('toolList', () => {
             // records engine's own tools (`records`, `tasks`, `profiles`). No new escaped character
             // survives into this payload, so the 960-byte gap is STILL untouched (69,861 payload /
             // 68,901 UTF-8, measured on the shipped registry). The message below quotes this figure.
-            originalBytes: 68901,
+            // T5 (2026-12-01, records defects R1-R7): +39 in BOTH figures — the `records` entry
+            // description sentence about `required` + `default` (R3/D3), which carries no quote and
+            // no backslash, so the 960-byte gap is untouched (69,900 payload / 68,940 UTF-8).
+            // T11 (2026-12-01, D2 wording review): +266 in BOTH figures — the `records` (+140) and
+            // `tasks` (+126) entry descriptions now define `oldestAvailableRev` as the RESUME FLOOR;
+            // neither added clause carries a `"` or a `\`, so the 960-byte gap is still untouched
+            // (70,166 payload / 69,206 UTF-8, measured on the shipped registry).
+            originalBytes: 69206,
             budgetBytes: MODEL_TOOL_RESULT_BUDGET_BYTES,
             // The message text belongs to ./core/result-budget.ts (`refusalMessage`), which is not
             // this change's file, so only the figures it quotes are pinned here — and
             // they are worth pinning, because the advice it names ("smaller limit,
             // fewer ids, narrower fields") is the advice this schema used to REFUSE and
             // now implements.
-            message: expect.stringContaining('68901 bytes against a 32768-byte budget')
+            message: expect.stringContaining('69206 bytes against a 32768-byte budget')
         });
         expect(bare.rejected!.message).toContain('discarded, not truncated');
 
@@ -567,7 +590,12 @@ describe('toolList', () => {
         // F9 (2026-11-25): +1,266 (3 of these rows x 422) — `tasks`/`profiles`/`chapters`
         // carry the corrected budget sentence. F1 (2026-11-30): the R1/R2/R3 description
         // edits moved the cut to rows 0-7 (`nextOffset: 8`) and the 8-row page is this size.
-        expect(wireBytes(page)).toBe(21612);
+        // T5 (2026-12-01, records defects R1-R7): +39 — the `records` row's description
+        // sentence about `required` + `default`; the cut did not move.
+        // T11 (2026-12-01, D2 wording review): +266 — the `records` (+140) and `tasks` (+126)
+        // entry descriptions now define `oldestAvailableRev` as the RESUME FLOOR; both rows are
+        // in this page, which is why the default page moves by the same sum as the registry.
+        expect(wireBytes(page)).toBe(21917);
         expect(wireBytes(page)).toBeLessThan(MODEL_TOOL_RESULT_BUDGET_BYTES);
 
         const delivered = boundToolResult(JSON.stringify(page));
@@ -692,8 +720,27 @@ describe('toolManage list paging', () => {
         // T10 (2026-12-01, F1/F2 correction): +254 — the same `field` property now states
         // the EXECUTABLE `fetch` envelope and the `form: "json"` concatenate-then-parse
         // rule. One details row again; 148,829 -> 149,083, re-probed against the manifest.
+        // T5 (2026-12-01, records defects R1-R7): +1,803 — the `records` row's schema leg
+        // again (a details row is the only kind that carries parameters): the `count` option
+        // became a typed `oneOf` (R4), `required`/`default` now state that a default satisfies
+        // requiredness (R3/D3), `getOnly` states its text/strings restriction plus the `ids`
+        // read boundary (R7/D7), and `drop` states its exclusive-operation rule (D6). Its entry
+        // DESCRIPTION also moved (+39, the same sentence priced in the registry above); the
+        // other 1,764 bytes are the parameter legs. 149,083 -> 150,886, re-probed against the
+        // regenerated ./core/tool-manifest.ts.
+        // T11 (2026-12-01, D2 wording review): +1,158 — the same claim resynced in BOTH
+        // tools, in every place this document carries it:
+        //   - the `since` PARAMETER description (RESUME FLOOR: oldest retained event, or the
+        //     collection's `storeRev` when the window is EMPTY; "a legal `since`", not "you
+        //     are current", because `since` is exclusive at the floor): `records` +446 and
+        //     `tasks` +446;
+        //   - the tool ENTRY description, which repeats the claim: `records` +140 and
+        //     `tasks` +126.
+        // Six legs ride this document because only a details row carries parameters and every
+        // row carries its description. 150,886 -> 152,044, re-probed against the regenerated
+        // manifest (`Temp/t11/probe-delta.ts`, `probe-entry-delta.ts`, `probe-since-tweak.ts`).
         // The refusal below is what this pin protects: a bigger document is still refused.
-        expect(wireBytes(unpaged)).toBe(149083);
+        expect(wireBytes(unpaged)).toBe(152044);
         expect(boundToolResult(JSON.stringify(unpaged)).rejected?.reason).toBe('oversized-json');
 
         // THE FIX: the default page is 5 rows, well inside both budgets, and the gate

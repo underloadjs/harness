@@ -402,11 +402,25 @@ export type HarnessPreset = {
     // does not.
     environmentTools?: readonly string[];
     // Per-agent model overrides (R9): agent id → model id. A member that is absent
-    // falls back to `RunnerSettings.model`, so a harness can swap the model of one
-    // agent (the summarizer on a small model, the entry agent on a large one) without
-    // touching the others. Only ids are overridable — never a provider, base URL,
-    // or credential. Empty/absent means "the session model for every member".
+    // falls back to `defaultModel` (below) and then `RunnerSettings.model`, so a harness
+    // can swap the model of one agent (the summarizer on a small model, the entry agent
+    // on a large one) without touching the others. Only ids are overridable — never a
+    // provider, base URL, or credential. Empty/absent means "the inherited model for
+    // every member".
     agentModels?: Readonly<Record<string, string>>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6): one model id every member that has no
+    // explicit `agentModels` entry inherits. It exists so an operator who runs the whole
+    // team on one model does not have to fill every agent dropdown: `agentModels` stays
+    // the per-agent OVERRIDE map, and inheritance is represented by an ABSENT key (there
+    // is no literal "inherit" model id anywhere in the stack).
+    //
+    // Resolution order when an agent is constructed: `agentModels[name]` → this value →
+    // `RunnerSettings.model`. The value is captured by the preset factory closure exactly
+    // like the override maps, and it is written to the durable preset record, so a
+    // session freezes the default it was created with: a later registry PATCH changes
+    // FUTURE sessions only. Absent means "no harness default", which keeps the previous
+    // `agentModels[name] ?? settings.model` behaviour byte-identical.
+    defaultModel?: string;
     // Per-agent INSTRUCTION overrides (T3 editable configuration): agent id →
     // instruction text. Same replace/key-membership rules as `agentModels`, and the
     // same capture rule: the factory closure holds the map, so a later PATCH cannot

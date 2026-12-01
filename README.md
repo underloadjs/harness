@@ -1078,19 +1078,27 @@ tasks({ "tasks": [{ "id": "1", "completed": true }],
   through, and nothing was lost, so read on from the last `rev` you got; `changesTruncated` —
   **the retention floor moved past `since`**, so part of the gap is gone for good and no further
   read can show it; `oldestAvailableRev` — that floor, the oldest revision this collection's
-  window can still show; and `droppedEvents` — the floor's SIZE,
-  `max(0, oldestAvailableRev - since - 1)`, the events strictly below it that are gone, which is
-  how a poller says "100 behind, resume at 101" without knowing the 200-event window out of band.
+  window can still show (for an EMPTY window: `storeRev`, the revision you resume from); and
+  `droppedEvents` — the floor's SIZE, the events strictly below a non-empty window's oldest
+  retained revision (`max(0, oldestAvailableRev - since - 1)`) or every event in
+  `(since, storeRev]` for an empty one, which is how a poller says "100 behind, resume at 101"
+  without knowing the 200-event window out of band.
   The two booleans are not one signal and neither is the number: `changesHasMore: true` with
   `changesTruncated: false` and `droppedEvents: 0` is a reader that simply has more to read. The
-  floor is read off the retained events, never derived from `storeRev`: a collection that has
-  never written reports `1` (the revision its first event will carry), and a window trimmed to
-  nothing reports `storeRev + 1`, so that reader is current only at `since === storeRev`. Through
-  this tool both low-water keys ride ONLY beside a `changes` array — a plain `tasks` read has no
-  feed to bound, so it carries neither (the un-wrapped `records` surface answers a plain read of
-  one collection WITH `oldestAvailableRev`, and still never `droppedEvents`). The window is per
-  collection, so a task reader is never woken by chapter edits. A `since` ahead of the store is an
-  error, not an empty answer.
+  floor is read off the retained events when there are any — a non-empty window reports its own
+  oldest retained revision — and an EMPTY one reports `storeRev`, the value a caller hands back
+  as `since` to get an ordinary empty feed (it is never `storeRev - RECORD_MAX_CHANGES`: a no-op
+  patch records nothing, so the window is not arithmetic on the revision). (R2/D2: the empty branch used to
+  report `storeRev + 1`, a revision the store never had, so a never-written collection answered
+  `1` beside `storeRev: 0` and resuming from it was refused as ahead of the store. A fresh
+  collection now answers `0`; a trimmed-to-nothing or re-`define`d one answers its `storeRev`.)
+  `droppedEvents` sizes the loss with the shape of the window, not one formula: events strictly
+  below the oldest retained one for a non-empty window, every event in `(since, storeRev]` for an
+  empty one. Through this tool both low-water keys ride ONLY beside a `changes` array — a plain
+  `tasks` read has no feed to bound, so it carries neither (the un-wrapped `records` surface
+  answers a plain read of one collection WITH `oldestAvailableRev`, and still never
+  `droppedEvents`). The window is per collection, so a task reader is never woken by chapter
+  edits. A `since` ahead of the store is an error, not an empty answer.
 - Every result is a defensive copy, never a live reference.
 - The list is **per harness**, shared by every agent in it, kept across
   turns, and cleared by `reset()` (ids restart at `"1"`, `storeRev` restarts at 0, the
@@ -1123,8 +1131,10 @@ a silent overwrite into an explicit, recoverable error:
   editor and when it wrote, and (when the log covers the gap) the fields that changed —
   and it CARRIES THE CURRENT RECORD, so the retry needs no extra read:
   `tasks "1" changed since revision 1 (now 2, last edited by "coder" at 2026-11-08T09:30:53.657Z); changed fields: completed; retry with "expects" [{ id: "1", rev: 2 }] or pass "mergeDisjoint": true. current: {"id":"1","rev":2,"text":"…","completed":true}`
-  (the entry rides along whole up to an 8 KiB budget; past it the large fields are
-  withheld and the message says so). A token whose record the store no longer has IS
+  (the `current:` payload is the projection a page uses — `getOnly` fields such as a
+  chapter body are withheld at any size and named in the message and in `details`;
+  the 8 KiB payload budget only FLAGS an already-projected entry that is over it, it
+  does not trim one, so a record of plain fields still rides the refusal whole). A token whose record the store no longer has IS
   the race you hit, whichever half of the call named it — a `tasks` patch, a `remove`,
   or the token alone — and it answers
   `tasks "1" was removed since revision 1 — re-read the list and add or retry.` while
@@ -1238,7 +1248,17 @@ answers with the spec it ACCEPTED — `definition`, with the engine defaults the
 omitted (`maxRecords`, `responseBudgetBytes`) filled in, so the caps you are about to hit
 are discoverable before you trip them — and `drop` answers with `dropped: true` beside the
 name, because an empty page plus the name is byte-identical to what a READ of an empty
-collection answers.
+collection answers. Both verbs are answered ON THEIR OWN: `drop: true` refuses any of
+`entries`, `remove`, `ids`, `since`, `offset`, `limit`, `afterId`, `where` or `describe`
+beside it (the same exclusive-operation rule `describe` has always had), so a drop can
+never look conditional or read controls it never consulted. In a `define` field spec,
+`required: true` is satisfied by omitting the field when it also declares `default` (the
+default is what the add stores; an explicit value still wins), `getOnly` is valid only on
+`text`/`strings` and is withheld from pages, mutation echoes AND conflict refusals —
+`ids` is what returns it, for one id and several alike — and `count` takes the literal
+`true` on an enum (one output key per declared value) or `{ key, complement? }` on a
+boolean, naming `counts` keys as non-empty STRINGS (the schema types it as exactly that
+`oneOf`, so `{ key: true }` is refused before the call).
 
 | Tool | Required on `add` | Optional | `counts` |
 |---|---|---|---|
@@ -1247,7 +1267,9 @@ collection answers.
 | `locations` | `name`, `description` | `notes` | `{ total }` |
 
 Chapter-specific rules: `list` and every mutation result carry **summaries**
-without the body — only `get` returns `content`; `update` rejects a blank
+without the body — `get` returns `content`, and so does a `records` read that NAMES ids
+(`ids: ["1"]` → `entry`, `ids: ["1","2"]` → `entries`), which is the escalation path when a
+body is withheld from a page or from a write refusal; `update` rejects a blank
 `title`/`summary` but may clear `content` to `""`; `order` sorts the returned
 list (ordered chapters ascending first, unordered ones after in insertion order)
 and the live store is never re-sorted. There is no move action: update `order`.
@@ -3554,7 +3576,10 @@ allowed while a run streams: the in-flight request keeps the model it started
 with (the assistant message it commits names that model), and the **next request**
 of that agent uses the new one — including a queued task, whose request starts
 after the patch. Nothing is aborted, rebuilt, or replayed, and the
-frozen `harnessDefinition.agentModels` remains the creation-time record. Team
+frozen `harnessDefinition.agentModels` / `harnessDefinition.defaultModel` remain the
+creation-time record. The roster's `inherited_model` is that frozen baseline (an explicit
+creation-time override first, then the harness `defaultModel`, then the session settings);
+`PATCH …/agents/:agentId { model: null }` writes that baseline back to the brain. Team
 editing (`agents`/`entry`/`ranks`) still applies to the next session you start — including
 the delegation surface, which is a function of the ranks a session was CREATED with. A session is in
 memory ONLY where no database root is configured: with one (the service's
@@ -3608,11 +3633,11 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/health` | Liveness probe |
 | `GET /v1/harness/config` | Global provider defaults and the deployment runtime facts (never per-session) |
 | `PATCH /v1/harness/config` | Change the global provider defaults — `{ settings: { base_url?, model?, api_key? } }`; an explicit `null` puts the shipped default back |
-| `GET /v1/harness/harnesses` | Harness definitions, paged (`q` matches name/title/description). Every entry is an editable application copy |
-| `POST /v1/harness/harnesses` | Create a harness from trusted agent ids — body `{ name, title?, description?, agents, entry?, ranks?, agent_models?, agent_instructions?, agent_prefixes?, agent_colors? }` → `201 { harness }`. `agents` is the ONLY roster field and is REQUIRED beside `name`; it keeps DECLARATION order (the display/cycle order), which is presentation only. `entry` is optional, must be a member, defaults to the first name, and grants no authority. `ranks` may cover fewer members than the roster and is RESOLVED into the map the harness runs with (an omitted map = entry `'A'`, every other member `'B'`; a stated map is filled one rank below the lowest letter it names). A duplicate name, a roster over 16 members, an `entry` outside the roster, a `ranks` key outside the roster, and a bad rank letter are each a `400` naming the members. `primary`/`subagents` are not accepted at all |
-| `PATCH /v1/harness/harnesses/:name` | Change a harness definition. The EXECUTABLE fields are `agents`/`entry`/`ranks`/`agent_models`/`agent_instructions`/`agent_prefixes`/`agent_colors` — stating any of them rebuilds the harness's factory, so the change reaches the NEXT session, never a running one; `agent_prefixes` REPLACES the whole preset-history map exactly like `agent_instructions` (`{}` clears every band, a member's `[]` is a valid band that seeds no history, and an omitted map leaves every band as it was); an omitted `entry` survives whenever the patch left it a member, and an omitted `ranks` keeps the current ranks restricted to the surviving members (a member the patch added takes the filled value, so a newcomer never lands at `'A'` by accident) |
+| `GET /v1/harness/harnesses` | Harness definitions, paged (`q` matches name/title/description). Every entry is an editable application copy; a card carries the scalar `default_model` when the definition sets one |
+| `POST /v1/harness/harnesses` | Create a harness from trusted agent ids — body `{ name, title?, description?, agents, entry?, ranks?, agent_models?, default_model?, agent_instructions?, agent_prefixes?, agent_colors? }` → `201 { harness }`. `agents` is the ONLY roster field and is REQUIRED beside `name`; it keeps DECLARATION order (the display/cycle order), which is presentation only. `entry` is optional, must be a member, defaults to the first name, and grants no authority. `ranks` may cover fewer members than the roster and is RESOLVED into the map the harness runs with (an omitted map = entry `'A'`, every other member `'B'`; a stated map is filled one rank below the lowest letter it names). `default_model` is the optional harness-wide inherited baseline: a non-blank id sets it, `null`/blank means no default on create, and an unset value stores NO field. A duplicate name, a roster over 16 members, an `entry` outside the roster, a `ranks` key outside the roster, and a bad rank letter are each a `400` naming the members. `primary`/`subagents` are not accepted at all |
+| `PATCH /v1/harness/harnesses/:name` | Change a harness definition. The EXECUTABLE fields are `agents`/`entry`/`ranks`/`agent_models`/`default_model`/`agent_instructions`/`agent_prefixes`/`agent_colors` — stating any of them rebuilds the harness's factory, so the change reaches the NEXT session, never a running one. `default_model` is scalar: omitted = unchanged, `null`/blank = clear, non-blank = set. `agent_prefixes` REPLACES the whole preset-history map exactly like `agent_instructions` (`{}` clears every band, a member's `[]` is a valid band that seeds no history, and an omitted map leaves every band as it was); an omitted `entry` survives whenever the patch left it a member, and an omitted `ranks` keeps the current ranks restricted to the surviving members (a member the patch added takes the filled value, so a newcomer never lands at `'A'` by accident) |
 | `DELETE /v1/harness/harnesses/:name` | Remove one — `{ deleted: true, harness_name, tombstoned, restored_by_restart: false }`; a deleted built-in stays deleted across a restart. `404` unknown/repeat/alias-only delete. `409` while ANY live or restored session belongs to this canonical harness, or while one of its session removals is still in flight: nothing is removed, no session is cascaded, and each owned session must be deleted individually (there is deliberately no bulk delete). After the registry write succeeds the route removes the knowledge articles attributed to this harness and flushes before the `200`; other harnesses', unowned/legacy and Storyline articles survive. A cleanup/flush failure after that commit is a `500` naming the partial outcome (the harness is already gone; a repeat DELETE is `404` and does not retry cleanup) |
-| `GET /v1/harness/harnesses/:name` | Read ONE definition — the identified read carries what a card omits (`core_tools`, the per-agent `agent_models` / `agent_colors` / `agent_prefixes` maps — the two text/colour maps only when non-empty, while `agent_prefixes` is stated on EVERY answer, `{}` when nothing is seeded — plus `instruction_summary`: one row per member with provenance and length, never the text). The always-stated `agent_prefixes` is the CAPABILITY flag: a harness PATCH REPLACES that map and a present `{}` clears every band, so a client may only send what it has read, and a backend from before the feature omits the property (its PATCH would refuse the field) — absent means "no preset-history editor", `{}` means "the editor exists and nothing is seeded". A member absent from `agent_prefixes` seeds no history; a member keyed with `[]` is echoed back, because an explicit "no preset history" is a stated choice, not an omission. `404` for an unknown name |
+| `GET /v1/harness/harnesses/:name` | Read ONE definition — the identified read carries what a card omits (`core_tools`, the per-agent `agent_models` / `agent_colors` / `agent_prefixes` maps — the two text/colour maps only when non-empty, while `agent_prefixes` is stated on EVERY answer, `{}` when nothing is seeded — plus the optional `default_model` scalar when the definition sets one, and `instruction_summary`: one row per member with provenance and length, never the text). The always-stated `agent_prefixes` is the CAPABILITY flag: a harness PATCH REPLACES that map and a present `{}` clears every band, so a client may only send what it has read, and a backend from before the feature omits the property (its PATCH would refuse the field) — absent means "no preset-history editor", `{}` means "the editor exists and nothing is seeded". A member absent from `agent_prefixes` seeds no history; a member keyed with `[]` is echoed back, because an explicit "no preset history" is a stated choice, not an omission. `404` for an unknown name |
 | `GET /v1/harness/harnesses/:name/instructions` | Which members carry an instruction override (not paged: membership is bounded by the definition) |
 | `GET /v1/harness/harnesses/:name/instructions/:agentId` | One member's effective instruction text |
 | `GET /v1/harness/agents` | The trusted agent profiles, paged |
@@ -3631,7 +3656,7 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/sessions/:id` | One session's metadata plus its live model map and counters — still no turns, threads, transcripts or display trees. It DOES carry `inactive_thread_ids` (additive, absent when the session never deleted one): the ids of the conversations this route's roster HIDES because a `DELETE …/threads/:threadId` retired them. The roster omission is the listing rule, not evidence — after a reload a client cannot tell "deleted" from "never existed" — so the deletion fact travels as its own field, and the roster keeps meaning "the conversations this session can still run" |
 | `PATCH /v1/harness/sessions/:id` | Retarget models in a live session: body `{ agent_models: { agent: model } }` (and/or `title`, where `null` clears it) → `{ session }`. Merges into the live map, validates every key/value, applies all-or-nothing, and is allowed while the session is running (the next request uses the new model; the current one keeps its own). See [Server and UI](#server-and-ui) |
 | `DELETE /v1/harness/sessions/:id` | Dispose a session — `{ deleted: true, session_id, aborted_turns, dropped_queued_tasks }` |
-| `GET /v1/harness/sessions/:id/definition` | The harness definition this session froze, plus `frozen_at`, `source_revision` / `current_revision` / `current`, and `discovered_tools` — the enabled set, omitted while it is empty and therefore already populated on a session the server created (`enableAllTools`). The frozen copy's per-agent `agent_colors` (R2) and `agent_prefixes` (U6) maps ride it too, each read off `record.definition` and each OMITTED while the captured copy configures nothing — so a session frozen before either feature keeps its exact previous row. That is deliberately the opposite of the identified harness read's always-stated `agent_prefixes`: a session client negotiates preset history from `GET /v1/harness/sessions/:id/agents/:agentId/prefix` (a build without it answers `404`), so the property buys nothing here, while a member keyed `[]` makes the map non-empty and is echoed back |
+| `GET /v1/harness/sessions/:id/definition` | The harness definition this session froze, plus `frozen_at`, `source_revision` / `current_revision` / `current`, and `discovered_tools` — the enabled set, omitted while it is empty and therefore already populated on a session the server created (`enableAllTools`). The frozen copy's per-agent `agent_colors` (R2), `agent_prefixes` (U6) and harness-wide `default_model` (T6) ride it too, each read off `record.definition` and each OMITTED while the captured copy configures nothing — so a session frozen before either feature keeps its exact previous row. That is deliberately the opposite of the identified harness read's always-stated `agent_prefixes`: a session client negotiates preset history from `GET /v1/harness/sessions/:id/agents/:agentId/prefix` (a build without it answers `404`), so the property buys nothing here, while a member keyed `[]` makes the map non-empty and is echoed back |
 | `GET /v1/harness/sessions/:id/usage` | The session's token accounting (server-summed from the recorded `usage` events) |
 | `GET /v1/harness/sessions/:id/commands` | The slash commands this session can run (discovery only — execution is a task submit) |
 | `GET /v1/harness/sessions/:id/records` | The session record store, whole or as a `?since=` delta; read-only, so polling it moves no revision. A delta is a CLOSED object — `{ session_id, revision, store_rev, collections_rev, changes, reset }` — and `reset: true` says your `since` is no longer answerable: the store rewound under that watermark (a session `reset()` takes `store_rev` to 0), or the retained window trimmed past it, or a restore/restart cleared the feed. It is a `200`, not an error, and `changes` still carries what IS retained; the recovery is the snapshot read of this same path, and only that. The per-collection window keys (`oldestAvailableRev` / `droppedEvents`) are not published on either form of this route |
@@ -3644,7 +3669,7 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/sessions/:id/agents` | This session's agent roster (bindings joined with what the session actually runs). Each row states the member's `rank`: the definition's `ranks` map is the ONLY authority — the read never derives a letter from the name, the roster order, or "is this the entry agent" — and a member the map does not name reports the LOWEST rank, because authority exists only where the definition grants it (`rankOfMember`, `src/server/api-reads.ts:1477-1488`). Any number of members may share a rank, `'A'` included. The row also carries `deletable`, the same predicate the `DELETE` behind it refuses on |
 | `POST /v1/harness/sessions/:id/agents` | Bind a trusted profile, or define a session-owned agent, into this session only. The answer is ONE `SessionAgentBinding`, and it names the member's `rank` — a letter the caller may state, and one the runtime fills when it does not: an omitted rank takes ONE RANK BELOW the lowest rank configured anywhere (the store's own fallback for a handle that reports no `ranks` at all is `'Z'`, the bottom of the scale — never an inherited middle rank), so a bound newcomer cannot land above the harness's delegator by accident. A bind may also state its own preset history: `prefix` absent or `null` seeds whatever this session's frozen definition states, and an ARRAY — `[]` included, which means "this member seeds no history" — is this conversation's own band, validated by the same edge validator a definition write uses (≤64 turns, ≤32000 characters each, `system`/`user`/`assistant` only, content verbatim) |
 | `GET /v1/harness/sessions/:id/agents/:agentId` | One binding |
-| `PATCH /v1/harness/sessions/:id/agents/:agentId` | Override one session agent's model or instruction, change its rank, or restate its preset history (`prefix`) while the session allows the write (a started conversation keeps the ranks its template defines and answers `409`; a prefix write is idle-gated the same way, so live or queued work answers `409`). `prefix` follows the three-state rule the same field does on `POST`: omitted = leave every band alone, an ARRAY = replace THIS conversation's band for this member (a malformed band is a `400` naming the turn index before the rank or instruction half of the same patch has moved anything), and `null` = restore the band this session's frozen harness definition seeds — which is a written band, not a deletion, so the member keeps seeding history after a restart |
+| `PATCH /v1/harness/sessions/:id/agents/:agentId` | Override one session agent's model or instruction, change its rank, or restate its preset history (`prefix`) while the session allows the write (a started conversation keeps the ranks its template defines and answers `409`; a prefix write is idle-gated the same way, so live or queued work answers `409`). A `{ model: "…" }` writes the session override; `{ model: null }` RESTORES the frozen inherited baseline (`inherited_model`: explicit creation-time `agent_models` entry → frozen harness `default_model` → session settings). `prefix` follows the three-state rule the same field does on `POST`: omitted = leave every band alone, an ARRAY = replace THIS conversation's band for this member (a malformed band is a `400` naming the turn index before the rank or instruction half of the same patch has moved anything), and `null` = restore the band this session's frozen harness definition seeds — which is a written band, not a deletion, so the member keeps seeding history after a restart |
 | `DELETE /v1/harness/sessions/:id/agents/:agentId` | Remove one binding. The ENTRY agent is the one member that is never detachable (`harness.name` and `handle.agent` point at it), and a binding can never REPLACE `definition.entry` — promoting a member is a harness-definition edit, not a session-scoped binding. That entry guard is the SERVER's, and the library handle is looser on purpose: `harness.removeAgent(entry)` is legal (`src/harness.ts:16687-16691`) and `harness.name`/`handle.agent` then resolve to the first still-registered agent, because this route — not the library — is the one that guards a durable roster. An agent that still owns a conversation is refused with a `409` naming those thread ids (delete the threads first), and live or queued work is a `409` |
 | `GET /v1/harness/sessions/:id/agents/:agentId/instruction` | One session agent's effective instruction, naming the layer it came from |
 | `PATCH /v1/harness/sessions/:id/agents/:agentId/instruction` | Replace or clear it (`{ instruction: "…" \| null }`) and return that same document |
@@ -3761,7 +3786,7 @@ including the shipped templates (`general`, `instruct`, `research`, `workspace`,
 metadata-only `PATCH` (`title`/`description`) preserves the template's captured
 factory, so a harness that does not use the live profiled factory keeps whatever it
 was built with. An executable `PATCH`
-(`agents`/`entry`/`ranks`/`agent_models`/`agent_instructions`/`agent_prefixes`/`agent_colors`) rebuilds the
+(`agents`/`entry`/`ranks`/`agent_models`/`default_model`/`agent_instructions`/`agent_prefixes`/`agent_colors`) rebuilds the
 harness as a live profiled harness from the shared toolbox. `agent_colors` is display-only
 yet still counts as executable: the map is captured by the factory closure and reaches every
 `Agent` built from it, so a stated color must rebuild the factory rather than be stored as a
@@ -3789,7 +3814,7 @@ are members and whose values are single rank letters, reserved aliases
 title/description — and reject unknown fields, so a client cannot supply a bare
 `instruction`, a provider, or a tool list. THE OLD VOCABULARY IS NOT TRANSLATED: because the
 field set is closed (`name`/`title`/`description`/`agents`/`entry`/`ranks`/`agent_models`/
-`agent_instructions`/`agent_prefixes`/`agent_colors`), a body still sending `primary` or `subagents` is a `400`
+`default_model`/`agent_instructions`/`agent_prefixes`/`agent_colors`), a body still sending `primary` or `subagents` is a `400`
 naming the ACCEPTED set — that is the intended migration signal, because accepting the old pair
 would invent authority for a roster the client never ranked. A lowercase letter is refused the
 same way, with the exact shape spelled out:
@@ -3799,8 +3824,8 @@ same way, with the exact shape spelled out:
 saved in `index.json`, but a shipped default may improve between builds (T3 widened
 the real presets' teams and retitled `research`/`workspace`). The conservative rule:
 a built-in row whose executable fields (entry, the RESOLVED ranks map, agents, tools,
-environmentTools, template, and empty `agentModels`/`agentInstructions`/`agentColors`/`customAgents`
-maps) still match the previously
+environmentTools, template, an unset `defaultModel`, and empty
+`agentModels`/`agentInstructions`/`agentColors`/`customAgents` maps) still match the previously
 shipped definition recorded in `LEGACY_PRESET_DEFINITIONS`
 (`src/server/harnesses/presets.ts`) is treated as an unmodified default and is
 refreshed to the current template. The rank map is compared CANONICALISED (`sortedRanks`,
@@ -3815,9 +3840,10 @@ The legacy table itself is written in the current `entry`/`ranks` vocabulary, so
 Frozen sessions are never rewritten: each session restores from its own recorded
 preset and descriptor, so an old conversation keeps the team it started with.
 
-`agent_models` is the one model-shaped field: a map of **selected agent id → model
-id**, e.g. `{ "summarizer": "small/fast" }`. A member it omits uses the session's
-`settings.model`, so a dropdown can show "default". Values are trimmed, non-empty,
+`agent_models` is the per-agent model map: a map of **selected agent id → model
+id**, e.g. `{ "summarizer": "small/fast" }`. A member it omits inherits the harness-wide
+`default_model` and then the session's `settings.model`, so a dropdown can show
+"default". Values are trimmed, non-empty,
 at most 200 characters, and free of control characters; keys must belong to the
 resulting FINAL ROSTER set or the request is a `400` naming the members.
 Only ids are overridable — never a provider, base URL, or key. On `PATCH` the map
@@ -3826,6 +3852,17 @@ without restating the map drops the overrides of agents that are no longer selec
 The factory closure captures the map, so a harness edit never rewrites an existing
 session: those models change only through `PATCH /v1/harness/sessions/:id` (which merges
 and never touches the frozen definition).
+
+`default_model` is the harness-wide inherited baseline: one optional model id on create
+and patch, trimmed and validated with the same bounds/control rules as `agent_models`.
+On `PATCH` it is scalar — omitted keeps the current value, `null`/blank clears it, a
+non-blank id sets it — while create treats `null`/blank as unset. An unset default stores
+no field (never `''`), so pre-T6 records and sessions restore unchanged. Resolution is
+`agent_models[agent]` → `default_model` → `RunnerSettings.model`; an absent per-agent key
+is the only "inherit" spelling. The value is captured by the factory and frozen into the
+session's preset and descriptor, so a later harness edit reaches FUTURE sessions only; a
+session-bound agent with no model of its own inherits the frozen default, the roster
+reports it as `inherited_model`, and `{ model: null }` restores that baseline.
 
 `agent_instructions` is the one text-shaped field: a map of **selected agent id →
 instruction OVERRIDE**, e.g. `{ "summarizer": "Condense to one line." }`. It is

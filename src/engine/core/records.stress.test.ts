@@ -4,10 +4,30 @@
 // does. Run with:
 //   yarn vitest run packages/underload/harness/src/core/records.stress.test.ts
 import { describe, expect, it } from 'vitest';
-import { createRecordEngine } from './records';
+import { createRecordEngine, RECORD_ERROR_CODES } from './records';
 import type { RecordsResult } from '../types';
 
 type Eng = ReturnType<typeof createRecordEngine>;
+
+// The coded-rejection contract this file needs for the D6 probes: the code is `error.code`
+// and the message's first token (Decision O), the same pair records.test.ts pins.
+const expectCode = async (
+    call: Promise<unknown>,
+    code: string
+): Promise<{ message: string; details?: unknown }> => {
+    try {
+        await call;
+    } catch (error) {
+        const failure = error as { code?: string; message: string; details?: unknown };
+
+        expect(failure.code).toBe(code);
+        expect(failure.message.startsWith(`${code}: `)).toBe(true);
+
+        return { message: failure.message, ...(failure.details === undefined ? {} : { details: failure.details }) };
+    }
+
+    throw new Error(`expected a ${code} rejection, and the call succeeded`);
+};
 
 const run = async (
     engine: Eng,
@@ -119,22 +139,36 @@ describe('stress: define / dispatch short-circuits', () => {
         expect(tasks.counts.total).toBe(0);
     });
 
-    it('D17: `drop` beside read controls silently ignores them (the class Review F5 fixed for describe)', async () => {
+    it('D17: `drop` beside read controls is REFUSED (the class Review F5 fixed for describe)', async () => {
         const engine = createRecordEngine();
 
         await define(engine, { name: 'temp', fields: [{ key: 'q', type: 'text' }] });
 
-        // `since: 999` on a collection at storeRev 0 is an invalid-input on any other call.
-        const dropped = await run(engine, 'records', {
-            collection: 'temp',
-            drop: true,
-            since: 999,
-            offset: 5,
-            limit: 1
-        });
+        // R6 (D6) REVERSED this pin. It used to assert that the read controls were silently
+        // ignored: `since: 999` on a collection at storeRev 0 is an `invalid-input` on any
+        // other call, and `limit: 1` was dropped too, so a drop looked like it had consulted
+        // controls it never read. The pair is now the exclusive-operation refusal, and the
+        // collection survives it.
+        const refused = await expectCode(
+            run(engine, 'records', {
+                collection: 'temp',
+                drop: true,
+                since: 999,
+                offset: 5,
+                limit: 1
+            }),
+            RECORD_ERROR_CODES.invalidInput
+        );
 
-        expect(dropped.collection).toBe('temp');
-        expect(dropped.page.limit).toBe(20); // the caller's limit: 1 was ignored too
+        expect(refused.message).toBe(
+            'invalid-input: records "drop" removes a collection on its own; send it without "entries", "remove", "ids", "since", "offset", "limit", "afterId", "where" or "describe".'
+        );
+
+        // The refusal dropped nothing: `temp` is still registered and empty, and a bare drop
+        // on it still succeeds.
+        expect((await run(engine, 'records', {})).collections).toContain('temp');
+        expect((await run(engine, 'records', { collection: 'temp' })).counts).toEqual({ total: 0 });
+        expect((await run(engine, 'records', { collection: 'temp', drop: true })).dropped).toBe(true);
     });
 });
 

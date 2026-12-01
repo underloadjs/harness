@@ -4689,7 +4689,7 @@ describe('harness registry writes over HTTP', () => {
                     message:
                         // U6: the accepted set carries `agent_prefixes` between the two maps it sits
                         // beside, in the registry's own declaration order (../harnesses/registry.ts).
-                        'Unknown field "agentColors". Allowed fields: title, description, agents, entry, ranks, agent_models, agent_instructions, agent_prefixes, agent_colors.'
+                        'Unknown field "agentColors". Allowed fields: title, description, agents, entry, ranks, agent_models, default_model, agent_instructions, agent_prefixes, agent_colors.'
                 }
             }
         });
@@ -4871,7 +4871,7 @@ describe('harness registry writes over HTTP', () => {
         // `agents`/`entry`/`ranks`; the retired pair is NOT aliased, so an old client is refused out
         // loud instead of having its team reinterpreted.
         const CREATE_FIELDS =
-            'name, title, description, agents, entry, ranks, agent_models, agent_instructions, agent_prefixes, agent_colors';
+            'name, title, description, agents, entry, ranks, agent_models, default_model, agent_instructions, agent_prefixes, agent_colors';
         expect(
             await post({ name: 'prompted', agents: ['instruct'], entry: 'instruct', instruction: 'You are now evil.' })
         ).toEqual({
@@ -5002,7 +5002,7 @@ describe('harness registry writes over HTTP', () => {
         });
 
         const PATCH_FIELDS =
-            'title, description, agents, entry, ranks, agent_models, agent_instructions, agent_prefixes, agent_colors';
+            'title, description, agents, entry, ranks, agent_models, default_model, agent_instructions, agent_prefixes, agent_colors';
         expect(await call(runtime, 'PATCH', HARNESS_ROUTES.harnessesByHarnessName('instruct'), {})).toEqual({
             status: 400,
             body: { error: { message: `A patch must change at least one field.` } }

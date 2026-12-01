@@ -632,9 +632,9 @@ describe('provider-anchored context estimate (T5.4)', () => {
     it('extrapolates the next turn from the reported prompt size', async () => {
         // Hand-derived, not read off the implementation. ONE constant first: the catalogue
         // this harness declares (the `echo` definition plus the runtime controls a session
-        // always offers) serializes to 16,151 payload bytes — `toolSchemaPayloadBytes` of
+        // always offers) serializes to 16,719 payload bytes — `toolSchemaPayloadBytes` of
         // the request's own `tools`, asserted exactly by the case below — so its floor is
-        // ceil(16,151 / 4) = 4,038 tokens.
+        // ceil(16,719 / 4) = 4,180 tokens.
         //   THE MOVE, derived rather than read back: this catalogue sat at 14,377 bytes through
         //   2026-11-25, and the record/task disclosure wave put +562 bytes on `tasks` ALONE (the
         //   `ids` paging rule, the two-fact `expects` split and the single-id ceiling sentence in
@@ -657,12 +657,17 @@ describe('provider-anchored context estimate (T5.4)', () => {
         //   4,739 -> 4,860 (the floor itself is ceil(15,426/4) = 3,857, was ceil(14,939/4) =
         //   3,735; neither catalogue is a multiple of 4, so the transcript keeps its own rounding).
         //   F1 (2026-11-30): +731 B on the `tasks` row's R1/R2/R3 schema text, then C1's
-        //   inclusive R2 wording took 6 B back — 16,151 B net, floor ceil(16,151/4) = 4,038,
-        //   and the net move is +725 B / +181 tokens from 15,426.
+        //   inclusive R2 wording took 6 B back — 16,151 B at that pass, floor
+        //   ceil(16,151/4) = 4,038, and the net move was +725 B / +181 tokens from 15,426.
+        //   T18 (2026-12-01, the `tasks` RESUME FLOOR docs): +568 B / +142 tokens on the same
+        //   declared row — the entry description (+126 B) and the `since` parameter text
+        //   (442 B serialized) now spell the resume floor. The `records` row grew +2,297 B
+        //   in the same wave but is `searchable`, so this roster does not declare it and
+        //   prices none of it. Today's catalogue is 16,719 B and its floor 4,180.
         //   turn 1 sends one 2-byte user message and this agent has no instructions, so the
         //   anchored prefix is 2 bytes. Nothing has been reported yet, so turn 1 is the
         //   BLIND round, and the blind round now prices the catalogue that rides with it:
-        //   ceil((2 + 16,151) / 4) = 4,039. (It was 1 before the catalogue floor, which is
+        //   ceil((2 + 16,719) / 4) = 4,181. (It was 1 before the catalogue floor, which is
         //   the number the measured provider refusal proved wrong: a first request the
         //   harness believed was 464 tokens was billed 31,693.)
         //   The provider reports 900 prompt tokens for THAT request.
@@ -679,7 +684,8 @@ describe('provider-anchored context estimate (T5.4)', () => {
             // Re-baselined 2026-11-27: the blind round's floor is the catalogue, which grew by the
             // advertised `async` switch (see the block above), so 3,736 -> 3,857. The ANCHORED leg
             // is untouched at 904 — the anchor absorbs the catalogue, which is the whole point.
-            4039, 904
+            // T18 (2026-12-01): the `tasks` RESUME FLOOR docs move the blind leg +142, 4,039 -> 4,181.
+            4181, 904
         ]);
     });
 
@@ -703,14 +709,15 @@ describe('provider-anchored context estimate (T5.4)', () => {
         );
 
         // The catalogue the shipped request carries, asserted exactly: 3 declarations —
-        // `echo` plus the runtime controls — and 16,151 serialized payload bytes (was
-        // 15,426 before the F1 record-tool description/schema edits of 2026-11-30).
+        // `echo` plus the runtime controls — and 16,719 serialized payload bytes (was
+        // 16,151 before the `tasks` RESUME FLOOR docs of 2026-12-01, and 15,426 before the
+        // F1 record-tool description/schema edits of 2026-11-30).
         expect(seen[0].tools).toHaveLength(3);
-        expect(toolSchemaPayloadBytes(seen[0].tools)).toBe(16_151);
+        expect(toolSchemaPayloadBytes(seen[0].tools)).toBe(16_719);
         // The transcript alone would say 1 token; the round the provider receives is
-        // ceil((2 + 16,151) / 4) = 4,039, and that is the number the compaction limit is compared
+        // ceil((2 + 16,719) / 4) = 4,181, and that is the number the compaction limit is compared
         // against on the round that has no anchor to hide behind.
-        expect(firstTurn).toBe(Math.ceil((3 + 16_151) / 4));
+        expect(firstTurn).toBe(Math.ceil((3 + 16_719) / 4));
         expect(firstTurn).toBeGreaterThan(1);
     });
 
@@ -718,12 +725,12 @@ describe('provider-anchored context estimate (T5.4)', () => {
         // The identical conversation with the `usage` field absent: still the plain
         // heuristic, but the heuristic now counts what the body carries — the transcript
         // AND the catalogue, since no anchor exists to absorb either.
-        //   turn 1: ceil((2 + 16,151) / 4) = 4,039;
-        //   turn 2: ceil((14 + 16,151) / 4) = ceil(16,165 / 4) = 4,042.
-        // The transcript-only half is the old 1 and 4; the delta is the same 16,151 bytes
+        //   turn 1: ceil((2 + 16,719) / 4) = 4,181;
+        //   turn 2: ceil((14 + 16,719) / 4) = ceil(16,733 / 4) = 4,184.
+        // The transcript-only half is the old 1 and 4; the delta is the same 16,719 bytes
         // of declaration both rounds really send.
         expect(await estimatesWith([calls('plain', ['c1', 'echo', '{}']), answerTurn])).toEqual([
-            4039, 4042
+            4181, 4184
         ]);
     });
 
@@ -732,12 +739,12 @@ describe('provider-anchored context estimate (T5.4)', () => {
         // heuristic of 1001. The provider reports 900, which is inside the sanity band
         // (900*4 >= 1001), so it is a real measurement of a denser tokenizer and the number
         // steps DOWN. Turn 1 is still blind, so it reports the catalogue floor:
-        // ceil((4,002 + 16,151) / 4) = 5,039. Turn 2 then measures 4,014 bytes, 12 more
+        // ceil((4,002 + 16,719) / 4) = 5,181. Turn 2 then measures 4,014 bytes, 12 more
         // than the anchored prefix -> 900 + ceil(12 x 1.166 / 4) = 904, and the low-side
         // clamp (ceil(ceil(4,014/4) / 4) = 251) is far below it.
         expect(
             await estimatesWith([calls('usage', ['c1', 'echo', '{}']), answerTurn], 'p'.repeat(4000))
-        ).toEqual([5039, 904]);
+        ).toEqual([5181, 904]);
     });
 
     it('refuses a count the transcript cannot support and stays on the heuristic', async () => {
@@ -746,8 +753,8 @@ describe('provider-anchored context estimate (T5.4)', () => {
         // tokens, so this is not this request's prompt size (a provider counting only the
         // uncached delta, say). The estimate keeps the heuristic it has always used — the
         // heuristic that counts the catalogue, because on this leg nothing else can: turn 1
-        // ceil((4,002 + 16,151) / 4) = 5,039, then turn 2
-        // ceil((4,014 + 16,151) / 4) = 5,042.
+        // ceil((4,002 + 16,719) / 4) = 5,181, then turn 2
+        // ceil((4,014 + 16,719) / 4) = 5,184.
         const refused: HarnessStreamEvent[] = [
             {
                 type: 'done',
@@ -757,6 +764,6 @@ describe('provider-anchored context estimate (T5.4)', () => {
             }
         ];
 
-        expect(await estimatesWith([refused, answerTurn], 'p'.repeat(4000))).toEqual([5039, 5042]);
+        expect(await estimatesWith([refused, answerTurn], 'p'.repeat(4000))).toEqual([5181, 5184]);
     });
 });

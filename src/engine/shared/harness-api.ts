@@ -664,6 +664,16 @@ export interface HarnessCard {
     /** The declared tool set of this definition. */
     tools: string[];
     /**
+     * THE HARNESS-WIDE DEFAULT MODEL (T6): the model id every member without an explicit `agent_models` entry
+     * inherits. Optional and emitted only when the definition sets one, so a card that never configured a
+     * default keeps its exact previous shape. This is a BASELINE, not an effective map: an agent named in
+     * `agent_models` still runs its override, and the resolution order when an agent is built is
+     * `agent_models[agent]` then this value then the session's `settings.model`. The value is captured by the
+     * definition's factory and written into a session's frozen copy at creation, so a later PATCH changes
+     * FUTURE sessions only and never moves a conversation that already exists.
+     */
+    default_model?: string;
+    /**
      * Shipped with the application rather than created through POST. Informational only: a built-in is edited
      * and deleted exactly like a created entry.
      */
@@ -760,12 +770,13 @@ export type HarnessDefinition = HarnessCard
 };
 
 /**
- * Selection-only body. A client picks trusted agent names and may record per-agent model ids, instruction
- * overrides, and display colors; it cannot supply a provider, a credential, a transport, or a tool list. Every
- * override key must name a member of the resulting definition. THE ROSTER IS `agents`, in declaration order,
- * and it is the ONLY roster field: an agent listed in it more than once is a 400, because `delegate` targets an
- * agent, not a position in a list. `ranks` states AUTHORITY and may cover fewer agents than the roster; `entry`
- * states ROUTING, must be a member, and defaults to the roster's first agent.
+ * Selection-only body. A client picks trusted agent names and may record per-agent model ids, a harness-wide
+ * default model, instruction overrides, and display colors; it cannot supply a provider, a credential, a
+ * transport, or a tool list. Every override key must name a member of the resulting definition. THE ROSTER IS
+ * `agents`, in declaration order, and it is the ONLY roster field: an agent listed in it more than once is a
+ * 400, because `delegate` targets an agent, not a position in a list. `ranks` states AUTHORITY and may cover
+ * fewer agents than the roster; `entry` states ROUTING, must be a member, and defaults to the roster's first
+ * agent.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface CreateHarnessRequest {
@@ -800,6 +811,14 @@ export interface CreateHarnessRequest {
     agent_models?: {
       [key: string]: string;
       };
+    /**
+     * THE HARNESS-WIDE DEFAULT MODEL (T6). A non-blank model id sets the model every member without an explicit
+     * `agent_models` entry inherits; `null` or a blank string means "no default" and is stored as an ABSENT
+     * field, never an empty string. Omitting the property creates a definition with no default, which preserves
+     * the pre-T6 behaviour (members fall through to the session's `settings.model`). The same id safety rules
+     * as `agent_models` apply: trimmed, non-empty when set, at most 200 characters, and no control characters.
+     */
+    default_model?: string | null;
     /**
      * Agent name to instruction text. A stored value IS that member's COMPLETE prompt, so `GET /agents`'s
      * `guidelines` are the default for an un-overridden member and are never appended underneath an override;
@@ -862,6 +881,16 @@ export interface UpdateHarnessRequest {
     agent_models?: {
       [key: string]: string;
       };
+    /**
+     * Change the harness-wide default model (T6). OMITTED keeps the current value; `null` or a blank string
+     * CLEARS it (the key disappears from the stored definition, so no empty-string default is persisted); a
+     * non-blank model id sets it after trimming. The same id safety rules as `agent_models` apply (at most 200
+     * characters, no control characters). The change rebuilds the definition's factory for FUTURE sessions
+     * only: an existing session keeps the frozen default it was created with, and its agents only move when
+     * that conversation writes its own `agent_models` (or resets one agent to its inherited baseline with
+     * `model: null`).
+     */
+    default_model?: string | null;
     agent_instructions?: {
       [key: string]: string;
       };
@@ -1779,7 +1808,12 @@ export interface SessionAgentBinding {
     origin: "definition" | "session";
     /** The model this agent runs NOW, after any session override. */
     model: string;
-    /** What it would run if the session override were cleared, so a client can show a `null` patch's effect. */
+    /**
+     * What it would run if the session override were cleared, so a client can show a `null` patch's effect.
+     * This is the frozen creation-time baseline: an explicit definition `agent_models` entry when the
+     * definition pinned one, otherwise the definition's `default_model`, otherwise the session's
+     * `settings.model`. A `model: null` patch restores exactly this value.
+     */
     inherited_model: string;
     /**
      * Provenance of the effective text, so a client states where it came from instead of guessing. Read the
@@ -1961,8 +1995,10 @@ export interface UpdateSessionAgentRequest {
     rank?: AgentRank;
     /**
      * The model this member runs. Trimmed, non-empty, at most 200 characters, no control characters; a `null`
-     * clears the session override and runs the model this session's settings carry. The value is applied to the
-     * live brain, so an in-flight request keeps the model it started with.
+     * clears the session override and runs the member's INHERITED baseline: a creation-time `agent_models`
+     * entry when the frozen definition pinned one, otherwise the definition's `default_model`, otherwise the
+     * session's settings model. That is the same value the roster row reports as `inherited_model`. The value
+     * is applied to the live brain, so an in-flight request keeps the model it started with.
      */
     model?: string | null;
     /**

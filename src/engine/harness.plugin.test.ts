@@ -353,9 +353,17 @@ describe('turn.before interception', () => {
         // to the byte.
         // F1 (2026-11-30) added +731 B to the same declared `tasks` row — the R1 `where` clause and
         // the R2 `ids`/`afterId` clauses — and C1's inclusive R2 wording takes 6 B back, so the
-        // 7-row catalogue is 37,898 B. With the 8-byte transcript, ceil((8 + 37,898) / 4) = 9,477;
+        // 7-row catalogue was 37,898 B. With the 8-byte transcript, ceil((8 + 37,898) / 4) = 9,477;
         // the net move from the previous 9,296 pin is +181 tokens.
-        expect(hooks[0].estimatedTokens).toBe(9477);
+        // T18 (2026-12-01, the `tasks` RESUME FLOOR docs) — +568 B / +142 tokens on the SAME
+        // declared row: the entry description (+126 B) and the `since` parameter text now spell
+        // the resume floor (440 raw bytes, 442 once JSON-escaped) for a serialized +568. The
+        // `records` entry grew +2,297 B in the same wave but is `searchable`, so this 7-row
+        // roster does not declare it and prices none of it. The catalogue is 38,466 B
+        // (2 mod 4, unchanged), so ceil((8 + 38,466) / 4) = 9,619; the floor itself is
+        // ceil(38,466 / 4) = 9,617. Re-measured on a live request in this tree: the 7 rows
+        // serialize to 38,466 B exactly.
+        expect(hooks[0].estimatedTokens).toBe(9619);
         expect(hooks[0].iteration).toBe(1);
         expect(hooks[0].agent).toBe('writer');
         // The callable root runs in the entry agent's DEFAULT conversation.

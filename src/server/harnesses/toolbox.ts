@@ -713,7 +713,14 @@ export const agentsFromProfiles = (
     agentInstructions: Readonly<Record<string, string>> = {},
     agentColors: Readonly<Record<string, string>> = {},
     customAgents: Readonly<Record<string, string>> = {},
-    agentPrefixes: Readonly<Record<string, readonly HarnessPrefixTurn[]>> = {}
+    agentPrefixes: Readonly<Record<string, readonly HarnessPrefixTurn[]>> = {},
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). It sits AFTER the map arguments so every
+    // historical positional call keeps its exact argument list. Resolution inside the loop:
+    // `agentModels[name]` (the explicit override) wins, then this default, then
+    // `agentConfigurationFromProfile`/`ForCustom`'s own `settings.model` fallback. Passing
+    // the resolved value into the existing builders rather than teaching them a second
+    // fallback keeps the live-brain and rebuilt-brain rules byte-identical.
+    defaultModel?: string
 ): Record<string, Agent> => {
     const agents: Record<string, Agent> = {};
 
@@ -726,7 +733,8 @@ export const agentsFromProfiles = (
                 agentConfigurationForCustom(
                     name,
                     settings,
-                    agentModels[name],
+                    // T6: explicit per-agent override → frozen harness default → settings.
+                    agentModels[name] ?? defaultModel,
                     // A later session-scoped instruction override wins over the base the agent
                     // was invented with — the same precedence `setSessionAgentInstruction`
                     // applies live, so a restart cannot revert the prompt.
@@ -742,7 +750,8 @@ export const agentsFromProfiles = (
         agents[name] = agentFromProfile(
             name,
             settings,
-            agentModels[name],
+            // T6: explicit per-agent override → frozen harness default → settings.
+            agentModels[name] ?? defaultModel,
             agentInstructions[name],
             agentColors[name],
             agentPrefixes[name]
@@ -790,7 +799,11 @@ export const createProfiledHarness =
         // card, ./boot.ts's compiled cards, and ./registry.ts's rebuild paths), and each now names
         // the band map in front of it.
         agentPrefixes: Readonly<Record<string, readonly HarnessPrefixTurn[]>> = {},
-        toolbox?: ProfiledHarnessToolbox
+        // T6: the harness-wide default model, trailing so the toolbox argument keeps the
+        // position every historical caller already uses. It is the value every member
+        // without an explicit `agentModels` entry is built with (before `settings.model`).
+        toolbox?: ProfiledHarnessToolbox,
+        defaultModel?: string
     ) =>
     (
         settings: RunnerSettings,
@@ -812,7 +825,10 @@ export const createProfiledHarness =
                     agentInstructions,
                     agentColors,
                     customAgents,
-                    agentPrefixes
+                    agentPrefixes,
+                    // T6: the trailing harness default; resolution order is documented on
+                    // `agentsFromProfiles` above.
+                    defaultModel
                 ),
                 entry,
                 ranks: { ...ranks },

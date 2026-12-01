@@ -5909,9 +5909,9 @@ export class SessionStore {
             ...(pending === 0 ? {} : { queueDepth: pending }),
             model: session.harness.agent.model(),
             // Per-agent models THIS session runs (R9), frozen with the harness: an
-            // override from the preset, otherwise the session's settings.model. A
-            // UI can therefore render every agent's model after a reload, and a
-            // later PATCH cannot rewrite what this session reports.
+            // override from the preset, otherwise the frozen harness default, otherwise the
+            // session's settings.model. A UI can therefore render every agent's model after a
+            // reload, and a later PATCH cannot rewrite what this session reports.
             agentModels: Object.fromEntries(
                 Object.entries(session.harness.agents).map(([name, brain]) => [name, brain.model()])
             ),
@@ -7787,7 +7787,9 @@ export class SessionStore {
         const model =
             typeof input.model === 'string' && input.model.trim().length > 0
                 ? input.model.trim()
-                : session.settings.model;
+                // T6: a binding without an explicit model inherits the FROZEN harness default
+                // before the session model, exactly like a member the definition shipped.
+                : session.preset.defaultModel ?? session.settings.model;
 
         const instruction =
             typeof input.instruction === 'string' && input.instruction.trim().length > 0

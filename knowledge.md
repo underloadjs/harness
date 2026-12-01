@@ -2293,9 +2293,10 @@ const engine = createRecordEngine();   // collections + the single id counter + 
   nothing the reader was owed), `changesTruncated` (**the retention floor**: the retained
   window no longer covers `since + 1`, so the reader never saw part of the gap —
   `:3626-3628`, `:3659`), `oldestAvailableRev` (the floor itself: the oldest revision this
-  collection's window can still show) and `droppedEvents` (its SIZE —
-  `max(0, oldestAvailableRev - since - 1)`, the events strictly BELOW the floor that are gone
-  for good, `:3660-3677`). **What `responseBudgetBytes` bounds is the ANSWER, and it is charged
+  collection's window can still show, or — for an EMPTY window — `storeRev`, the revision a
+  caller resumes from; R2/D2) and `droppedEvents` (its SIZE: the events strictly BELOW a
+  non-empty window's oldest retained revision, `max(0, oldestAvailableRev - since - 1)`, or
+  every event in `(since, storeRev]` for an empty one, `:3660-3677`). **What `responseBudgetBytes` bounds is the ANSWER, and it is charged
   in one order: the page first, then the bodies this call echoes back.** Before R-0012 the budget
   stopped at the page and everything else was appended free, which made the size of a response a
   function of the caller's arithmetic rather than of the cap: patching the record at the head of
@@ -2372,20 +2373,30 @@ const engine = createRecordEngine();   // collections + the single id counter + 
   `changesHasMore: true` with `changesTruncated: false` and `droppedEvents: 0` is a reader
   that simply has more to read (`src/core/records.test.ts:3196-3230`), and a reader parked at
   `since = floor − 1` loses nothing even though the window has trimmed behind it
-  (`src/core/records.test.ts:3256-3260`). `windowFloor` (`:2205-2213`) is the only source of
+  (`src/core/records.test.ts:3256-3260`). `windowFloor` (`:2251-2258`) is the only source of
   the floor and has two branches a consumer cannot derive from the messages: an EMPTY window
-  reports `storeRev + 1` — nothing at or below `storeRev` survives, whether the window was
-  trimmed to nothing or this is the epoch floor a re-`define` inherits — while a non-empty one
-  reports the revision its own oldest entry carries (`rev` in a per-collection window, `seq` in
-  the store-wide feed). A collection that has NEVER written therefore answers `1` — the revision
-  its first event will carry — and an empty-window reader is current only AT
-  `since === storeRev` (`src/core/records.test.ts:3145-3163` pins the `1`; `:3292-3337` pins the
-  idle store at 1 and a re-`define`d collection at `storeRev 3` answering 4). The floor is
-  never arithmetic on `storeRev`, because a no-op patch records nothing and does not advance
-  it. `droppedEvents` exists precisely so a poller does not have to know
+  reports `storeRev` — the RESUME POINT, the value a caller sends back as `since` to get an
+  ordinary empty feed — while a non-empty one reports the revision its own oldest entry
+  carries (`rev` in a per-collection window, `seq` in the store-wide feed). R2/D2: the empty
+  branch used to report `storeRev + 1`, a revision the store can never have, so a never-written
+  collection answered `1` beside `storeRev: 0` and handing that back as `since` was refused as
+  AHEAD of the store — an unusable cursor, in the one field whose whole job is to be resumed
+  from. Now a never-written collection answers `0` (`since: 0` is an ordinary empty feed), a
+  trimmed-to-nothing window answers `storeRev`, and a dropped-then-re-`define`d collection
+  answers its epoch's `storeRev`, which is also `epochFloors`' entry, so `since: storeRev` is
+  not "predating the log" (`src/core/records.test.ts:3145-3163` pins the `0`; `:3292-3337`
+  pins the idle store and a re-`define`d collection; `src/core/records.store-events.test.ts`
+  pins the store-wide twin). Only `since > storeRev` is `invalid-input`. The floor is never
+  arithmetic on `storeRev` when the window is non-empty, because a no-op patch records nothing
+  and does not advance it. `droppedEvents` exists precisely so a poller does not have to know
   `RECORD_MAX_CHANGES` out of band to report how far behind it is, and it stands in for a
   separate truncation field: `oldestAvailableRev` says where to resume, `droppedEvents` says
-  how much was lost. Outside a feed there is no gap to size, so `droppedEvents` appears ONLY
+  how much was lost. Its arithmetic is `droppedEventsOf` (`:2269-2277`), NOT one formula: a
+  non-empty window loses the events strictly below its oldest retained one
+  (`max(0, floor - since - 1)`), while an empty window's floor is a resume point that
+  retains nothing, so it loses every event in `(since, storeRev]`
+  (`max(0, storeRev - since)`) — the retired `floor - since - 1` under-counted that case by
+  one. Outside a feed there is no gap to size, so `droppedEvents` appears ONLY
   beside `changes`; `oldestAvailableRev` also rides EVERY projected result of one collection
   on the un-wrapped `records` surface — reads and mutations alike, `:3610-3612` — while the
   `define`/`drop`/`describe`/bare-name answers are separate literals that carry neither key
@@ -2489,7 +2500,20 @@ explicit instead of letting the last write win:
   moved, and CARRIES THE CURRENT RECORD (R9 — one round trip, not two):
   `tasks "1" changed since revision 1 (now 2, last edited by "writer" at <ISO>); changed fields: text; retry with "expects" [{ id: "1", rev: 2 }] or pass "mergeDisjoint": true. current: {"id":"1",…}`
   (`src/core/records.ts:1301-1317`, pinned byte-for-byte at
-  `src/harness.task.test.ts:589`). A token AHEAD of the record is a different fact and gets its
+  `src/harness.task.test.ts:589`). What rides that `current:` payload is the PROJECTION a page
+  uses, never the full entry: R5/D5 made `stalePayloadOf` drop `getOnly` fields
+  UNCONDITIONALLY (they used to come back whenever the entry fitted the 8 KiB payload budget,
+  which handed a chapter body — or any `define`d body — to a refusal that only asked for a
+  retry token), in the message AND in `details.entry`, and the `guarded-write` refusal shares
+  the same helper so the two can never diverge. What the projection withheld is named
+  (`(projection: "content" omitted)` in the message, `note` in `details`, and those keys are
+  removed at ANY size). **The 8 KiB `RECORD_STALE_PAYLOAD_BUDGET_BYTES` is a FLAG, not a
+  trimmer** (corrected by review, T11 2026-12-01 — the first wording of this bullet claimed
+  it bounded the rest of the entry): it only sets `projected: true` when the already-projected
+  JSON exceeds it, and an entry made only of plain (non-`getOnly`) fields rides the refusal
+  WHOLE at any size, with the legacy `large fields omitted` clause naming nothing. So the
+  refusal is bounded only for an entry that has `getOnly` fields to drop; it is not a byte
+  ceiling. A legacy read is unaffected: `ids` returns the field whole. A token AHEAD of the record is a different fact and gets its
   own sentence — `tasks "1" is at revision 1 — revision 99 has not been reached, so nothing has
   changed since you read it (last edited by "writer" at <ISO>); retry with "expects" [{ id: "1",
   rev: 1 }].` — because "changed since revision 99" claimed a change that cannot exist and
@@ -2691,7 +2715,15 @@ drift from what the engine returns and adding a collection adds no validator.
   marker and counts pinned at `src/core/records.test.ts:2972-2982`). `dropped` is a success
   marker, never a maybe: every
   other outcome throws, and a second `drop` of the same name is the named refusal rather than a
-  second `true` (`src/core/records.test.ts:2984-2996`). Neither verb carries `oldestAvailableRev` or
+  second `true` (`src/core/records.test.ts:2984-2996`). **Both verbs are answered ON THEIR OWN
+  (R6/D6).** `describe: true` has always refused the seven other controls; `drop: true` used to
+  refuse only `entries`/`remove`/`ids`, so `drop: true, since: 999` dropped a storeRev-0
+  collection where the same `since` on any other call is an `invalid-input`, and `drop: true,
+  where: …` read like a conditional drop. It now refuses ANY of `entries`, `remove`, `ids`,
+  `since`, `offset`, `limit`, `afterId`, `where` or `describe` with one exclusive-operation
+  sentence; presence is what counts (an explicit control, whatever its value), and a bare
+  `{ collection, drop: true }` on an empty `define`d collection still succeeds with
+  `dropped: true` (`src/core/records.stress.test.ts`'s D17 is the pin). Neither verb carries `oldestAvailableRev` or
   `droppedEvents` — those literals are written out separately from the projected results
   (`src/core/records.test.ts:3166-3181` covers the read, `src/harness.records.test.ts:639-655`
   the `describe` answer, `:722-727` the bare-name `collections` list, whose `storeRev` is `0`
@@ -2704,6 +2736,22 @@ drift from what the engine returns and adding a collection adds no validator.
   beside it.` (`src/core/records.ts:3946-3948`, pinned at `src/harness.records.test.ts:689-699`)
   — while `{ define }` on its own stays the documented call, because `undefined` is absence,
   not a sent collection.
+- **`required`, `default`, `getOnly` and `count` each mean one thing (R3/R4/R7).**
+  `required: true` means an ADD must supply the field UNLESS the field also declares
+  `default` — the default is what an omitted field stores, so requiredness is already
+  satisfied (`readEntryInput` skips the check when `spec.default !== undefined`, which is the
+  behaviour its own comment always described, the apply loop implemented, and
+  `readStoredEntry` relied on when it materializes a default for a missing required key). An
+  explicit value still overrides the default, and `required` with NO default still refuses an
+  omit. `getOnly` is valid only on `text` and `strings` (any other type is refused at
+  `define` — `records "define".fields[0].getOnly is only valid on a text or strings field.`);
+  it withholds the field from lists, pages, mutation echoes and conflict refusals, and a read
+  that NAMES ids returns it — for one id (`entry`) and several (`entries`) alike, because
+  `ids` is answered per record. `count` names STRINGS that become keys of `counts` — the
+  literal `true` on an `enum` (one key per declared value) or `{ key, complement? }` on a
+  `boolean`, both non-empty, and the model-facing schema types it as exactly that
+  `oneOf` so `{ key: true }` or a non-string `complement` is refused before the call — never
+  as booleans (R4/D4).
 - **A field option belongs to exactly one type, and the cap that bites says what it measured.**
   A `define` spec that declares `maxLength` on a boolean, `maxItems` on an enum, `max` on a
   strings field or `values` on an integer is refused AT DEFINE —
@@ -2741,7 +2789,13 @@ drift from what the engine returns and adding a collection adds no validator.
   is 200. Remove one before adding.`, and `Remove 2 more before adding.` at two over — the
   count is `resulting - maxRecords` after the call's own `remove` list is netted off, so a
   5-addition batch over `maxRecords: 3` is told the number that actually fits instead of being
-  told to delete one record and retry into the same wall four more times
+  told to delete one record and retry into the same wall four more times. The counted thing is
+  the collection's NOUN, never its name (R1/D1): a wrapper keeps its own (`201 tasks`,
+  `3 chapters`), a `define`d collection uses the generic `1 record` / `5 records` —
+  `tiny12 would hold 5 records; the maximum is 3.`, not `5 tiny12`. The same noun rule governs
+  the other three collection-named sentences: the drop refusal (`it still holds 1 record`),
+  the restore cap (`records state.collections.x.items holds 5 records`) and the absent-id
+  refusal (`notes has no record with id "9"`)
   (`src/core/records.ts:2013-2036`, pinned at `src/core/records.test.ts:867`, `:3034`, `:3047`,
   `:3057`). The `store-full:` prefix and the two facts before the advice are unchanged.
 - **Partial update is atomic.** The tool validates into a patch object and then
@@ -2752,8 +2806,10 @@ drift from what the engine returns and adding a collection adds no validator.
   Traits are trimmed and deduplicated; an omitted `traits` on `add` defaults to
   `[]`.
 - **Chapters return summaries.** `ChapterSummary` is `{ id, title, summary,
-  status, order? }`; `content` is stored (`ChapterItem`) but only `get` returns it
-  in the result. `order` sorts the returned list: ordered chapters ascending
+  status, order? }`; `content` is stored (`ChapterItem`) and `get` returns it — as does a
+  `records` read that NAMES ids, for one id (`entry`) and several (`entries`) alike, which is
+  the escalation path when a body is withheld from a page or from a write refusal (R5/R7).
+  `order` sorts the returned list: ordered chapters ascending
   first, then unordered ones in insertion order (stable sort); the live array is
   never sorted and there is no move action. `order` must be a safe integer and
   cannot be cleared through `update` (set a new value). `status` is
@@ -2789,7 +2845,9 @@ drift from what the engine returns and adding a collection adds no validator.
   (current, nothing to apply, NOT a reset), or `since < storeRev` with an empty window or a
   window whose oldest event sits above `since + 1` (a real gap: trimmed, or a restore/restart
   that cleared the feed) — `changesSince`, `src/core/records.ts:4143-4172`. The resume number is
-  `oldestAvailableRev`; how many events were lost is NOT published here, because
+  `oldestAvailableRev` — R2/D2 applied the same empty-window rule here (`windowFloor` answers
+  `storeRev`, so a caller that feeds the reported floor back lands exactly on `since ===
+  storeRev` and gets a clean empty delta instead of an eternal reset); how many events were lost is NOT published here, because
   `droppedEvents` is a per-collection feed key and this plane kept its boolean (`Session
   tasks`' change-feed bullet). Over REST the delta is a CLOSED object —
   `{ session_id, revision, store_rev, collections_rev, changes, reset }` — and neither low-water
@@ -5885,7 +5943,7 @@ are independent shards, so one session's record is read from
 executable fields still match `LEGACY_PRESET_DEFINITIONS` (the previous shipped
 defaults) is refreshed to the current template instead of pinning the old one. It is
 the provable case: any executable difference (`entry`, the `ranks` map, `agents`, tools,
-environment tools, template, a non-empty `agentModels`/`agentInstructions`/`agentColors`/
+environment tools, template, a set `defaultModel`, a non-empty `agentModels`/`agentInstructions`/`agentColors`/
 `agentPrefixes`/`customAgents` map) means the operator customised the row, and a customised row is
 replayed verbatim. A preset-history band counts EVEN WHEN IT IS EMPTY — `{ writer: [] }` states
 "this member seeds no history", an executable decision about the next session's transcript — which
@@ -8498,7 +8556,7 @@ startHarnessServer({
 
 `HarnessBootPresetConfiguration` declares a template without building a factory: `name`,
 `agents` (trusted profile ids, in order), optional `entry`/`ranks`/`agentModels`/
-`agentInstructions`/`agentColors`, the declared `tools`/`environmentTools`, and per-preset
+`defaultModel`/`agentInstructions`/`agentColors`, the declared `tools`/`environmentTools`, and per-preset
 `sharedToolbox`/`maxIterations`/`websearch`/`webfetch`/`extraToolSources`/`extraTools`/
 `toolFolders`. The boot resolver compiles each entry through a scratch
 `createHarnessRegistry([], { creation }).create(...)`, i.e. the SAME validator as
@@ -8978,10 +9036,10 @@ table.
 | Route | Purpose |
 |---|---|
 | `GET /v1/harness/health` | Liveness and session count (`{ ok, sessions, epoch }`, `src/server/api.ts:1675-1680`) |
-| `GET /v1/harness/harnesses` | Harness definitions, **paged** (`q` matches name/title/description); every entry is an editable application copy and `editable` is always `true`. CORRECTED IN PLACE 2026-11-11: this row also used to promise "provider defaults, and `agents`" in the same answer — defaults are `GET /config` now and the registry is `GET /agents`, each its own bounded page |
-| `POST /v1/harness/harnesses` | `{ name, title?, description?, agents, entry?, ranks?, agent_models?, agent_instructions?, agent_prefixes?, agent_colors? }` → `201 { harness }` (`agents` is the ONLY roster field, in declaration order, and is REQUIRED beside `name`; `entry` defaults to its first name and `ranks` may cover fewer members than the roster. CORRECTED IN PLACE 2026-11-11: these fields are snake_case on the wire, not the old camelCase `agentModels`/`agentInstructions`, `src/shared/harness-api.ts:643-652`; CORRECTED AGAIN 2026-11-18: `primary`/`subagents` are gone from the contract — the row is `entry` + `ranks`, and `AgentRank` is the 26-letter enum at `src/harness-server.swagger.yaml:4587-4593`) |
-| `PATCH /v1/harness/harnesses/:name` | `{ title?, description?, agents?, entry?, ranks?, agent_models?, agent_instructions?, agent_prefixes?, agent_colors? }` → `{ harness }`; every template is patchable, `entry` re-targets routing ALONE (an omitted `entry` keeps the current one while it stays a member and otherwise falls back to the new roster's first agent), `ranks` REPLACES the authority map (`{}` clears every rank, an omitted map keeps the ranks of the surviving members), and each other map field REPLACES the map it names — `agent_prefixes` included, where a member's `[]` is a VALID band that seeds no history (U6) |
-| `GET /v1/harness/harnesses/:name` | `200 { harness }` — one definition with the IDENTIFIED read's own projection: the card plus `core_tools`, the `agent_models`/`agent_colors`/`agent_prefixes` maps (`agent_models` and `agent_colors` ONLY when non-empty, while `agent_prefixes` is stated on EVERY answer — `{}` when nothing is seeded — `src/server/api-reads.ts:1676-1720`), and `instruction_summary` (one row per member with provenance and length — never the text). CORRECTED IN PLACE 2026-11-23: the row used to claim `agent_instructions` was inlined here; the identified read carries the SUMMARY, and the one band text a client can read is `agent_prefixes`, because a band is an array of turns per member and the roster is bounded (U6). CORRECTED AGAIN 2026-11-24 (F2): that row also claimed all three maps were emitted only when non-empty, and `agent_prefixes` no longer follows that rule — always stating it is the CAPABILITY flag a client negotiates the preset editor from, because the PATCH field is a whole-map REPLACE whose `{}` clears every band, so only a map the client actually READ may be sent back; a pre-U6 backend omits the property and its PATCH refuses the field, which is why folding "the GET answered" into `{}` was a bug (`agent_prefixes` absent = no editor, `{}` = editor with nothing seeded). The paged listing carries none of these maps, so the configuration dialog reads the single card it opens. A member absent from `agent_prefixes` seeds no history, and a member keyed `[]` is echoed back — an explicit "no preset history" is a stated choice, not an omission. A legacy NAME alias (`writer` → `instruct`) resolves to its target; unknown is `404` |
+| `GET /v1/harness/harnesses` | Harness definitions, **paged** (`q` matches name/title/description); every entry is an editable application copy and `editable` is always `true`, and a card carries the scalar `default_model` when the definition sets one. CORRECTED IN PLACE 2026-11-11: this row also used to promise "provider defaults, and `agents`" in the same answer — defaults are `GET /config` now and the registry is `GET /agents`, each its own bounded page |
+| `POST /v1/harness/harnesses` | `{ name, title?, description?, agents, entry?, ranks?, agent_models?, default_model?, agent_instructions?, agent_prefixes?, agent_colors? }` → `201 { harness }` (`agents` is the ONLY roster field, in declaration order, and is REQUIRED beside `name`; `entry` defaults to its first name and `ranks` may cover fewer members than the roster. CORRECTED IN PLACE 2026-11-11: these fields are snake_case on the wire, not the old camelCase `agentModels`/`agentInstructions`, `src/shared/harness-api.ts:643-652`; CORRECTED AGAIN 2026-11-18: `primary`/`subagents` are gone from the contract — the row is `entry` + `ranks`, and `AgentRank` is the 26-letter enum at `src/harness-server.swagger.yaml:4587-4593`. **T6:** `default_model` is the optional harness-wide inherited baseline; a non-blank id sets it, `null`/blank means no default on create, and an absent/unset value writes NO field — never an empty string) |
+| `PATCH /v1/harness/harnesses/:name` | `{ title?, description?, agents?, entry?, ranks?, agent_models?, default_model?, agent_instructions?, agent_prefixes?, agent_colors? }` → `{ harness }`; every template is patchable, `entry` re-targets routing ALONE (an omitted `entry` keeps the current one while it stays a member and otherwise falls back to the new roster's first agent), `ranks` REPLACES the authority map (`{}` clears every rank, an omitted map keeps the ranks of the surviving members), and each other map field REPLACES the map it names — `agent_prefixes` included, where a member's `[]` is a VALID band that seeds no history (U6). **T6:** `default_model` is a SCALAR three-state field — omitted keeps the current default, `null`/blank CLEARS it, a non-blank id sets it — and a stated value rebuilds the factory for FUTURE sessions only |
+| `GET /v1/harness/harnesses/:name` | `200 { harness }` — one definition with the IDENTIFIED read's own projection: the card plus `core_tools`, the `agent_models`/`agent_colors`/`agent_prefixes` maps (`agent_models` and `agent_colors` ONLY when non-empty, while `agent_prefixes` is stated on EVERY answer — `{}` when nothing is seeded — `src/server/api-reads.ts:1676-1720`), the optional `default_model` scalar (emitted only when the definition sets one; T6), and `instruction_summary` (one row per member with provenance and length — never the text). CORRECTED IN PLACE 2026-11-23: the row used to claim `agent_instructions` was inlined here; the identified read carries the SUMMARY, and the one band text a client can read is `agent_prefixes`, because a band is an array of turns per member and the roster is bounded (U6). CORRECTED AGAIN 2026-11-24 (F2): that row also claimed all three maps were emitted only when non-empty, and `agent_prefixes` no longer follows that rule — always stating it is the CAPABILITY flag a client negotiates the preset editor from, because the PATCH field is a whole-map REPLACE whose `{}` clears every band, so only a map the client actually READ may be sent back; a pre-U6 backend omits the property and its PATCH refuses the field, which is why folding "the GET answered" into `{}` was a bug (`agent_prefixes` absent = no editor, `{}` = editor with nothing seeded). The paged listing carries none of these maps, though it does carry the scalar `default_model` when set, so the configuration dialog reads the single card it opens. A member absent from `agent_prefixes` seeds no history, and a member keyed `[]` is echoed back — an explicit "no preset history" is a stated choice, not an omission. A legacy NAME alias (`writer` → `instruct`) resolves to its target; unknown is `404` |
 | `DELETE /v1/harness/harnesses/:name` | `200 { deleted: true, harness_name, tombstoned, restored_by_restart: false }`; `404` unknown name or repeat delete (name aliases are not deletable identities); `409` while a live or restored session belongs to that exact canonical harness — the message names the count, nothing is removed, and no session is cascaded, so each owned session must be deleted individually (`DELETE /v1/harness/sessions/:id`; there is deliberately no bulk delete) before the retry answers `200`. Removes a user harness or a shipped built-in; a built-in's name is persisted in the database's additive `deleted` list so a restart keeps it removed. A session still keeps the frozen definition it captured, which is exactly why the route refuses while any remain: a conversation must never outlive its harness card as an orphan the UI cannot reach. **T6:** after the registry write succeeds, the route also removes every knowledge article ATTRIBUTED to this canonical harness (`KnowledgeArticle.harness`) from the shared base and awaits the store's flush before the `200`; other harnesses' articles, unowned/legacy rows and Storyline records survive, and the base is never reset. The two stores are not transactional: a cleanup/flush failure after the committed harness delete answers `500` naming the partial outcome (the harness is gone; a repeat DELETE is `404` and does not retry the cleanup) |
 | `GET /v1/harness/agents` | Trusted agent registry (`AgentDescriptor[]` rows), **paged** |
 | `GET /v1/harness/tools` | The host-wide catalogue, **paged**: session-bound core entries (`group: 'Core tools'`, `sessionBound: true`) plus every directly callable tool (including the core file tools); `search` always present with `availability` |
@@ -10502,13 +10560,15 @@ the dispatcher:
   lowest rank it names; `ranks: {}` is the flat team it reads as (every member `B`, no
   delegation anywhere). The registry stores the RESOLVED map, so the durable record,
   the card and the construction argument state the SAME ranks and the operator's map is
-  resolved ONCE here instead of re-derived at every start;
+  resolved ONCE here instead of re-derived at every start. An optional `defaultModel` is
+  trimmed and validated with the model-id bounds/control rules; a blank/null create value
+  means "no default", and an unset default writes no key to the preset or its durable record;
 - `update()` changes `title`/`description`/`entry`/`ranks`/`agents`/`agentModels`/
-  `agentInstructions`/`agentColors` for
+  `defaultModel`/`agentInstructions`/`agentColors` for
   **every** entry (there is no 403/read-only branch; `editable` is a compatibility
   wire field, always true). It **replaces** the preset object instead of mutating
   it. A metadata-only patch keeps the captured factory. An executable patch
-  (`entry`/`ranks`/`agents`/`agentModels`/`agentInstructions`/`agentPrefixes`/`agentColors`) rebuilds
+  (`entry`/`ranks`/`agents`/`agentModels`/`defaultModel`/`agentInstructions`/`agentPrefixes`/`agentColors`) rebuilds
   from the `template`:
   `live` uses `createProfiledHarness`, and `flaky` — the marker the deleted example
   preset carried, still rebuildable for a saved row or an injected preset — goes
@@ -10566,12 +10626,27 @@ the dispatcher:
   control characters. `update()` REPLACES the map when one is stated — `{}` clears
   every override — and otherwise keeps only the entries whose agent is still
   selected. `createProfiledHarness(entry, roster, ranks, agentModels, agentInstructions,
-  agentColors, customAgents, agentPrefixes, toolbox?)` (`src/server/harnesses/toolbox.ts:655-671`) captures the
+  agentColors, customAgents, agentPrefixes, toolbox?, defaultModel?)` (`src/server/harnesses/toolbox.ts`) captures the
   map in the factory closure, so `update()` builds a NEW closure and a harness edit
   never reaches an existing session; that session's models change only through
   `PATCH /sessions/:id`. Only ids are overridable: provider, base URL, and key
   always come from `RunnerSettings`. `describeHarness()` emits the override map
-  only when it is non-empty, so an omitted agent reads as "session default";
+  only when it is non-empty, so an omitted agent inherits the harness `defaultModel`
+  (when set) and then reads as "session default";
+- `defaultModel` (T6) is the harness-wide inherited baseline: ONE optional model id on
+  create/patch. It is trimmed and validated with the same bounds/control rules as
+  `agentModels`; on `PATCH` it is a scalar three-state field — omitted = unchanged,
+  `null`/blank = clear, non-blank = set — while create treats `null`/blank as unset. An
+  unset default writes no key (never `''`) to the preset, registry record or frozen
+  descriptor, so every pre-T6 document restores unchanged. Resolution when a member is
+  built is `agentModels[agent]` → `defaultModel` → `RunnerSettings.model`; an absent
+  per-agent key is the ONLY spelling of "inherit" (no literal `"inherit"` model id). The
+  factory closure captures the value, `presetToRecord`/`readDescriptor` persist it, and
+  boot/lane replicas rebuild from those records, so a later harness PATCH changes FUTURE
+  sessions only. A session-bound agent with no model of its own inherits the frozen
+  default, the roster reports that baseline as `inherited_model`, and
+  `PATCH /sessions/:id/agents/:agentId { model: null }` restores exactly it (explicit
+  creation-time `agentModels` entry → frozen `defaultModel` → session settings);
 - `agentInstructions` (T3 editable configuration) is the parallel map of selected
   agent id → instruction OVERRIDE on create/patch. Same validation shape
   (`normalizeAgentInstructions`: keys must be FINAL members, values trimmed,
@@ -10662,7 +10737,10 @@ Rules that matter:
   keep the old model and the next request uses the new one (a queued task reads it
   when the pump starts that task, so the patch applies there too);
 - `SessionSnapshot.model`/`agentModels` are derived from the live brains on every
-  snapshot, while `harnessDefinition.agentModels` stays the creation-time record.
+  snapshot, while `harnessDefinition.agentModels` and `harnessDefinition.defaultModel`
+  stay the creation-time record. The roster's `inherited_model` is that frozen baseline
+  (explicit creation-time override → frozen `defaultModel` → session settings), and a
+  single-agent `{ model: null }` PATCH writes it back to the brain.
 
 This frozen-team rule is not a read-only harness rule: every harness card is
 editable (R20.1), and a team edit applies to the next session started. Models are

@@ -249,11 +249,17 @@ export const RECORD_MAX_CHANGES_IN_RESULT = 50;
 export const RECORD_MAX_FIELDS = 16;
 export const RECORD_MAX_COLLECTION_NAME = 200;
 
-// R9's payload budget. The current entry rides inside the REJECTION, so it is
-// budgeted like a page: a chapter with a 4000-character body must not turn a
-// conflict into a second flood. When the whole entry does not fit, the engine drops
-// the `getOnly` fields (the projection a list already uses) and says so — a
-// degradation the caller can read, never a silent truncation.
+// R9's payload budget. The current entry rides inside the REJECTION, and the payload is
+// ALWAYS the projection a list already uses (`getOnly` fields excluded — R5/D5), so a
+// chapter body can never turn a conflict into a second flood (an entry of PLAIN fields
+// still can — the budget does not trim, see below).
+//
+// What this number does NOT do (T11 review correction, 2026-12-01): it is a FLAG, not a
+// second-level trimmer on the remaining entry. `stalePayloadOf` measures the projection and
+// reports `projected: true` when it is over the budget, but it removes no further field —
+// an entry made only of plain fields can still be delivered OVER this number, and the
+// refusal's legacy `large fields omitted` clause then names nothing. Only `getOnly` fields
+// are actually removed, and those are removed unconditionally (not by size) and named.
 export const RECORD_STALE_PAYLOAD_BUDGET_BYTES = 8 * 1024;
 
 // The batch size a single call may carry. Not a context rule — a 200-add call is
@@ -354,11 +360,30 @@ const DEFINE_WITH_COLLECTION_MESSAGE =
     'records "define" registers a NEW collection, so it takes no "collection" beside it.';
 
 // The human-facing label for a collection: the wrapper's singular noun when it has
-// one (`task`, `profile`), otherwise the collection name. It keeps the historical
-// sentence shape (`tasks has no task with id "9".`) while the code carries the
-// machine name.
+// one (`task`, `profile`). It keeps the historical sentence shape (`tasks has no task
+// with id "9".`) while the code carries the machine name.
+//
+// R1 (D1) — a `define`d collection has NO noun, and its NAME is not one: substituting it
+// produced sentences that read as typos (`notes has no notes with id "9"`, `add a notes`,
+// `would hold 5 notes`). The generic noun is `record`, so a custom collection answers
+// `notes has no record with id "9"` — the collection name still identifies WHICH store,
+// and the noun stays English. Every built-in wrapper's noun is untouched, so its exact
+// sentences are byte-identical.
 const recordLabel = (definition: RecordCollectionDefinition): string =>
-    definition.wrapper === undefined ? definition.name : definition.wrapper.singular;
+    definition.wrapper === undefined ? 'record' : definition.wrapper.singular;
+
+// R1 (D1) — the PLURAL twin, for a count (`5 records`, `201 tasks`). Same rule and same
+// generic fallback; `recordLabelPlural` is only used where the number is always > 1 (a
+// capacity overhang, a restore over the cap), so there is no singular branch to get wrong.
+const recordLabelPlural = (definition: RecordCollectionDefinition): string =>
+    definition.wrapper === undefined ? 'records' : definition.wrapper.plural;
+
+// R1 (D1) — `"<n> <noun>"` with singular/plural agreement, for the sentences that state
+// how many records a collection HOLDS (drop refusal, store-full, restore). `count === 1`
+// is reachable (a one-record collection refuses a drop), which is exactly why the pair of
+// labels above is not enough on its own.
+const countedRecords = (definition: RecordCollectionDefinition, count: number): string =>
+    `${count} ${count === 1 ? recordLabel(definition) : recordLabelPlural(definition)}`;
 
 // The label argument errors quote: the wrapper's tool name when the call came through
 // a wrapper, otherwise the collection itself. Naming the COLLECTION rather than
@@ -1862,30 +1887,48 @@ const changedFieldsSince = (
     return definition.fields.map((field) => field.key).filter((key) => seen.has(key));
 };
 
-// The current entry, rendered for a rejection. Budgeted like a page (F13's inner ≤
-// outer rule applies to a refusal too — a chapter's 4000-character body must not turn
-// a conflict into a second flood), degrading to the projection a list uses and SAYING
-// so (T7's requirement) instead of truncating mid-JSON.
+// The current entry, rendered for a rejection. The rendering is the PROJECTION a page
+// already uses — `getOnly` fields out — and the refusal SAYS what it removed (T7's
+// requirement) instead of truncating mid-JSON.
+//
+// R5 (D5) — THE PROJECTION IS UNCONDITIONAL, NOT A BUDGET FALLBACK. The previous shape
+// returned the FULL entry whenever it fitted 8 KiB, so a chapter body, a profile note or
+// any `define`d body under the budget rode a refusal that only asked for a retry token —
+// the widest disclosure of a read boundary the engine has (a page withholds exactly these
+// fields, and `guarded-write`/`stale-record` handed them back unprompted). Two refusals
+// share this helper, so the leak was in both; both are fixed here, once.
+//
+// WHAT THE BUDGET DOES (corrected by review, T11 2026-12-01 — the first T5 wording claimed
+// this number bounded the rest of the entry, which is not true). It only FLAGS:
+//   - the note names the `getOnly` keys the entry ACTUALLY carries (a field that was never
+//     set is absent, not withheld), and those are removed at ANY size;
+//   - `projected` is true when such a key was removed, OR when the already-projected JSON
+//     is over `RECORD_STALE_PAYLOAD_BUDGET_BYTES`.
+// Nothing else is ever trimmed. An entry of plain (non-`getOnly`) fields therefore rides the
+// refusal WHOLE, however large, with `projected: true` and no `note` — the legacy fallback
+// clause the message then renders is `large fields omitted`, which names nothing (a
+// pre-existing inaccuracy this pass deliberately does not redesign). So the delivered
+// `current:` payload is bounded only for an entry that has `getOnly` fields to drop; the
+// budget does NOT guarantee a byte ceiling.
 const stalePayloadOf = (
     definition: RecordCollectionDefinition,
     entry: RecordEntry
 ): { json: string; projected: boolean; note?: string } => {
-    const full = copyEntry(definition, entry, true);
-    const fullJson = JSON.stringify(full);
-
-    if (Buffer.byteLength(fullJson, 'utf8') <= RECORD_STALE_PAYLOAD_BUDGET_BYTES) {
-        return { json: fullJson, projected: false };
-    }
-
     const projected = copyEntry(definition, entry, false);
+    const json = JSON.stringify(projected);
+
+    // Only fields the stored entry really carries: naming an unset body as "omitted" would
+    // claim the projection hid something the record never had.
     const names = definition.fields
-        .filter((field) => field.getOnly === true)
+        .filter((field) => field.getOnly === true && entry[field.key] !== undefined)
         .map((field) => `"${field.key}"`)
         .join(', ');
 
+    const overBudget = Buffer.byteLength(json, 'utf8') > RECORD_STALE_PAYLOAD_BUDGET_BYTES;
+
     return {
-        json: JSON.stringify(projected),
-        projected: true,
+        json,
+        projected: overBudget || names.length > 0,
         // The note is composed into the MESSAGE, never into the payload, so the JSON a
         // caller parses stays exactly the entry shape.
         ...(names.length === 0 ? {} : { note: names })
@@ -2007,7 +2050,10 @@ const staleRecordError = (
             // provable-merge refusal's `details.clash`. Only for a patch that opted in.
             ...(advice.mergeDisjoint && clash.length > 0 ? { clash } : {}),
             projected: payload.projected,
-            entry: copyEntry(definition, entry, payload.projected === false)
+            // R5 (D5) — the structured twin obeys the same read boundary as the message:
+            // `getOnly` fields are NEVER part of a conflict refusal, whatever the budget
+            // said (the payload above is the projection, always).
+            entry: copyEntry(definition, entry, false)
         }
     );
 };
@@ -2037,7 +2083,9 @@ const guardedWriteError = (definition: RecordCollectionDefinition, entry: Record
         {
             id: entry.id,
             projected: payload.projected,
-            entry: copyEntry(definition, entry, payload.projected === false),
+            // R5 (D5) — same boundary as `stale-record`: the projection, never the full
+            // entry, so a `getOnly` secret cannot ride a guarded-write refusal.
+            entry: copyEntry(definition, entry, false),
             ...(payload.note === undefined ? {} : { note: payload.note })
         }
     );
@@ -2191,28 +2239,57 @@ export type RecordStoreWindow = {
     oldestAvailableRev: number;
 };
 
-// 0011 — THE FLOOR OF A FIFO CHANGE WINDOW: the oldest revision it still holds.
+// 0011 — THE FLOOR OF A FIFO CHANGE WINDOW: the revision a reader RESUMES from.
 //
-// WHY IT IS READ OFF THE RETAINED EVENTS AND NEVER DERIVED FROM `storeRev`
-// -----------------------------------------------------------------------
+// WHY A NON-EMPTY FLOOR IS READ OFF THE RETAINED EVENTS, NEVER DERIVED FROM `storeRev`
+// ---------------------------------------------------------------------------------
 // `storeRev` steps once per RECORDED event, and a no-op patch or a lease-style write
 // records nothing (knowledge.md:1899), so `storeRev - RECORD_MAX_CHANGES` is not
-// the floor. An EMPTY window means nothing at or below `storeRev` survives — a trimmed
-// window, or the epoch floor a re-`define` inherits (`freshState(definition, storeRev)`
-// below) — so the floor is then `storeRev + 1`: the reader is current only at
-// `since === storeRev`. A collection that has never written is 1, which is the revision
-// its first event will carry.
+// the floor. A non-empty window reports its own oldest retained event; only the EMPTY
+// window (which retains nothing to read) falls back to `storeRev` — see below.
 //
-// `window[0]` is the oldest retained entry; `revKey` names the revision field of that
-// feed (`rev` for a per-collection window, `seq` for the store-wide feed).
+// R2 (D2) — AN EMPTY WINDOW REPORTS `storeRev`, NOT `storeRev + 1`. The old sentinel
+// (`storeRev + 1`) was not a revision the store could ever have: a fresh collection
+// answered `1` beside `storeRev: 0`, and handing that number back as `since` was refused
+// as ahead of the store — the one thing a resume cursor must never be. `storeRev` is the
+// value that WORKS for every empty window, and it means the same thing in both shapes:
+//   - never written: `floor` is `0` and `since: 0` answers an ordinary empty feed;
+//   - dropped and re-`define`d (the new epoch starts at `storeRev`): `since: storeRev` is
+//     the epoch's own first revision, so it is not "predating the log" and the feed is
+//     empty, which is the truth — nothing has happened in this epoch yet.
+// A reader that resumes at the floor is therefore always current, and `since > storeRev`
+// stays the only `invalid-input` case (`executeCollection`).
+//
+// `oldest` is the first retained entry of the feed it was handed: a per-collection window
+// numbers its entries by `rev`, the store-wide feed by `seq`.
 const windowFloor = (oldest: { rev?: number; seq?: number } | undefined, storeRev: number): number => {
-    if (oldest === undefined) return storeRev + 1;
+    if (oldest === undefined) return storeRev;
 
     // Both feeds are read here, and only one key exists on each; taking whichever is
     // present keeps the helper honest about the feed it was handed.
     const rev = oldest.rev ?? oldest.seq;
 
-    return rev ?? storeRev + 1;
+    return rev ?? storeRev;
+};
+
+// 0012 (R2/D2) — HOW MANY recorded events between `since` and the floor are gone for
+// good. The floor alone no longer sizes the gap: an EMPTY window's floor is `storeRev`
+// (see `windowFloor`), which is a RESUME POINT rather than a retained event, so every
+// event in `(since, storeRev]` is lost — `storeRev - since` — while a non-empty window
+// keeps its own oldest event and only the events strictly below it are gone
+// (`floor - since - 1`, the historical formula). Both branches clamp at 0: `since` can
+// never be ahead of the store (refused at the `since` guard), but a watermark inside the
+// window makes the raw difference negative and "nothing was lost" is not a negative receipt.
+const droppedEventsOf = (
+    oldest: { rev?: number; seq?: number } | undefined,
+    since: number,
+    storeRev: number
+): number => {
+    const retained = oldest === undefined ? undefined : (oldest.rev ?? oldest.seq);
+
+    return retained === undefined
+        ? Math.max(0, storeRev - since)
+        : Math.max(0, retained - since - 1);
 };
 
 // The store reads the planner needs. Reads only: the planner never mutates, so a
@@ -2231,11 +2308,11 @@ type StoreView = {
     ownerOf?: (id: string) => string | undefined;
     // 0011 — the two facts that let the absent-id refusal below state ONE cause instead
     // of hedging between two (issue 0011, proposal step 2):
-    //   - `oldestAvailableRev()` is this collection's window floor, the oldest revision
-    //     its change log still holds. At 1 the log reaches the collection's first event,
-    //     so "the log holds no removal" really is evidence that no removal happened;
-    //     above 1 the window has dropped events and stops being evidence about anything
-    //     older.
+    //   - `oldestAvailableRev()` is this collection's window floor, the revision a reader
+    //     resumes from (`windowFloor`). At or below 1 the log reaches the collection's
+    //     first event — a never-written collection answers 0 (R2/D2) — so "the log holds
+    //     no removal" really is evidence that no removal happened; above 1 the window has
+    //     dropped events and stops being evidence about anything older.
     //   - `everMinted(id)` asks the id counter, which is global, monotonic and never
     //     re-uses an id inside an instance (F3): `false` proves this store never handed
     //     that id out at all, so the record was never anything anywhere — no removal can
@@ -2359,8 +2436,16 @@ const readEntryInput = (
         // default is covered by the default, and every other required field must be
         // present. `records` is the escalation surface, so this is the field spec's
         // rule, not a wrapper's cap (R6).
+        //
+        // R3 (D3) — THE DEFAULT SATISFIES `required`, which is what this comment always
+        // said and what the apply loop and `readStoredEntry` both do: `default` is the
+        // value an ADD stores when the caller omits the field, so requiring the caller to
+        // send it anyway made the default dead on the one path that could use it and made
+        // a restored snapshot (`readStoredEntry` materializes the default for a missing
+        // required field, `:2964-2968`) unsatisfiable when re-sent as entries. A required
+        // field with NO default still fails, and an explicit value still overrides it.
         for (const spec of definition.fields) {
-            if (spec.required === true && patch[spec.key] === undefined) {
+            if (spec.required === true && spec.default === undefined && patch[spec.key] === undefined) {
                 throw recordError(
                     RECORD_ERROR_CODES.invalidField,
                     `${label} ${field} needs "${spec.key}" to add a ${recordLabel(definition)}, or an existing "id" to change one.`
@@ -2769,7 +2854,10 @@ const readPlan = (
 
         throw recordError(
             RECORD_ERROR_CODES.storeFull,
-            `${label} would hold ${resulting} ${definition.name}; the maximum is ${definition.maxRecords}. Remove ${
+            // R1 (D1) — the count is sized with the collection's NOUN, never its name:
+            // `tasks would hold 201 tasks` stays byte-identical, while a `define`d
+            // collection answers `tiny12 would hold 5 records` instead of `5 tiny12`.
+            `${label} would hold ${countedRecords(definition, resulting)}; the maximum is ${definition.maxRecords}. Remove ${
                 over === 1 ? 'one' : `${over} more`
             } before adding.`
         );
@@ -3062,7 +3150,9 @@ const readStoredCollection = (
     if (entries.length > definition.maxRecords) {
         throw recordError(
             RECORD_ERROR_CODES.storeFull,
-            `${label}.items holds ${entries.length} ${definition.name}; the maximum is ${definition.maxRecords}.`
+            // R1 (D1) — same noun rule as the write path (see `countedRecords`): a
+            // persisted document over its cap says `holds 5 records`, not `holds 5 tiny12`.
+            `${label}.items holds ${countedRecords(definition, entries.length)}; the maximum is ${definition.maxRecords}.`
         );
     }
 
@@ -3625,10 +3715,11 @@ export const createRecordEngine = (): RecordEngine => {
 
         // The window is FIFO-trimmed, so a reader that fell behind the oldest retained
         // event never sees the whole gap. Say so, rather than handing back a short list
-        // that looks complete.
-        const truncated =
-            since < state.storeRev &&
-            (state.changes.length === 0 || state.changes[0].rev > since + 1);
+        // that looks complete. R2 (D2) — the gap SIZE is computed once, by the shared
+        // helper, and the flag is its boolean form: `changesTruncated` is true exactly
+        // when `droppedEvents` is non-zero, on both window shapes (see `droppedEventsOf`).
+        const dropped = droppedEventsOf(state.changes[0], since, state.storeRev);
+        const truncated = dropped > 0;
 
         // Same first-entry-always-fits rule as the page: a change entry is ~100 bytes,
         // so one can never blow the budget, and a feed that only reported "more exist"
@@ -3655,20 +3746,24 @@ export const createRecordEngine = (): RecordEngine => {
         result.changesHasMore = kept.length < feed.length;
         // `changesTruncated` is a DIFFERENT signal, and the two must not be read as one: it
         // is the RETENTION-FLOOR flag, true only when the FIFO window no longer holds the
-        // event after `since` at all (`state.changes[0].rev > since + 1`, computed above). A
-        // feed can be `changesHasMore: true` with `changesTruncated: false` — cut by the cap
-        // or the budget while every event since `since` is still retained — and that reader
-        // has lost nothing, it just has more to read.
+        // event after `since` at all — a non-empty window whose oldest retained revision is
+        // above `since + 1`, or an EMPTY window with events above `since` (R2/D2: its floor
+        // is the resume point, so every one of them is gone). A feed can be
+        // `changesHasMore: true` with `changesTruncated: false` — cut by the cap or the
+        // budget while every event since `since` is still retained — and that reader has
+        // lost nothing, it just has more to read.
         result.changesTruncated = truncated;
         // 0012 (R2/R8) — the SIZE of the retention gap, so a poller does not have to know
-        // RECORD_MAX_CHANGES out of band to report how far behind it is. Everything at or
-        // below `floor` that is above `since` is gone for good: `floor - since - 1`. The
-        // boundary is exact — `since === floor - 1` loses nothing (the reader resumes AT the
-        // floor, which is what records.test.ts's at-floor case pins) — and an empty window
-        // makes `floor` `storeRev + 1` (see `windowFloor`), so the count is then every event
-        // after `since`. `since` can never be ahead of the store (refused at the `since`
-        // guard), but a watermark inside the window makes the raw difference negative —
-        // nothing was lost — hence the clamp rather than a negative receipt.
+        // RECORD_MAX_CHANGES out of band to report how far behind it is. R2 (D2) moved the
+        // arithmetic into `droppedEventsOf`, because the floor of an EMPTY window is now a
+        // resume point (`storeRev`) rather than a retained event, and `floor - since - 1`
+        // would under-count that case by one: an empty window at `storeRev 5` with
+        // `since: 0` lost five events, not four. For a non-empty window the formula is
+        // unchanged — `since === floor - 1` loses nothing (the reader resumes AT the floor,
+        // which is what records.test.ts's at-floor case pins). `since` can never be ahead of
+        // the store (refused at the `since` guard), but a watermark inside the window makes
+        // the raw difference negative — nothing was lost — hence the clamp rather than a
+        // negative receipt.
         //
         // Emitted ONLY inside the `since` block, i.e. exactly when `changes` is present:
         // outside a feed there is no gap to size. The store-wide observation plane keeps its
@@ -3677,7 +3772,7 @@ export const createRecordEngine = (): RecordEngine => {
         // `records()` envelope (src/types/index.ts:2004) and has no `reset` of its own, so it
         // is named here only as the same plane's other surface — deliberately, so the REST
         // delta contract and the swagger stay as published.
-        result.droppedEvents = Math.max(0, floor - since - 1);
+        result.droppedEvents = dropped;
 
         return result;
     };
@@ -3719,14 +3814,29 @@ export const createRecordEngine = (): RecordEngine => {
         }
 
         if (raw.drop === true) {
-            if (
+            // R6 (D6) — "on its own" means every OTHER operation and control too. The
+            // guard used to refuse only the three batch keys, so `drop: true` beside a
+            // read control rode along unvalidated and was silently ignored: `drop: true,
+            // since: 999` on a storeRev-0 collection dropped the collection where the same
+            // `since` on any other call is an `invalid-input`, and `drop: true, where: …`
+            // looked like a conditional drop. A drop is a collection-set edit: it answers
+            // no page and no feed, so none of the eight controls can mean anything beside
+            // it. Same sentence shape as `describe`'s guard below, for the same reason.
+            const crowded =
                 raw.entries !== undefined ||
                 raw.remove !== undefined ||
-                raw.ids !== undefined
-            ) {
+                raw.ids !== undefined ||
+                raw.since !== undefined ||
+                raw.offset !== undefined ||
+                raw.limit !== undefined ||
+                raw.afterId !== undefined ||
+                raw.where !== undefined ||
+                raw.describe !== undefined;
+
+            if (crowded) {
                 throw recordError(
                     RECORD_ERROR_CODES.invalidInput,
-                    'records "drop" removes a collection on its own; send it without "entries", "remove" or "ids".'
+                    'records "drop" removes a collection on its own; send it without "entries", "remove", "ids", "since", "offset", "limit", "afterId", "where" or "describe".'
                 );
             }
 
@@ -3737,8 +3847,8 @@ export const createRecordEngine = (): RecordEngine => {
         // paging, cursor, `since` and plan rules run at all: nothing about a page can
         // disturb it, and it cannot be combined with a write (a call that both asked for
         // the definition and sent `entries` would otherwise silently drop the write).
-        // `drop` is checked above and still wins, because it was here first and its
-        // error wording is pinned.
+        // `drop` is checked above; R6 (D6) made that guard refuse `describe` too, so the
+        // pair never reaches this branch (the drop refusal is the one that fires).
         if (raw.describe !== undefined) {
             // Read the flag even when it is `false`, so a non-boolean is still refused.
             const described = readDescribe(label, raw.describe);
@@ -4395,7 +4505,12 @@ export const createRecordEngine = (): RecordEngine => {
         if (state.items.length > 0) {
             throw recordError(
                 RECORD_ERROR_CODES.collectionNotEmpty,
-                `records cannot drop "${state.definition.name}": it still holds ${state.items.length} ${state.definition.name}. Remove them first — dropping a non-empty collection would delete history.`,
+                // R1 (D1) — `1 record` / `3 records`, never the collection name used as a
+                // noun (`it still holds 1 notes`). `countedRecords` carries the agreement.
+                `records cannot drop "${state.definition.name}": it still holds ${countedRecords(
+                    state.definition,
+                    state.items.length
+                )}. Remove them first — dropping a non-empty collection would delete history.`,
                 { collection: state.definition.name, count: state.items.length }
             );
         }
@@ -5120,9 +5235,15 @@ export const createRecordEngine = (): RecordEngine => {
             //     is above `since + 1`: the gap is real (trimmed, or a restore/restart that
             //     cleared the feed), and an honest reader says so instead of answering a
             //     delta that quietly skipped events.
-            const reset =
-                since > storeRev ||
-                (since < storeRev && (storeFeed.length === 0 || (storeFeed[0] as RecordStoreChange).seq > since + 1));
+            //
+            // R2 (D2) — the middle case is what makes the reported floor USABLE on this
+            // plane too: an empty feed's `oldestAvailableRev` is `storeRev` (see
+            // `windowFloor`), and a caller that feeds it back lands exactly on `since ===
+            // storeRev`, i.e. a clean empty delta rather than a reset. The gap test is the
+            // same arithmetic the per-collection feed sizes with, so the two planes cannot
+            // disagree about whether a cursor is still answerable.
+            const dropped = droppedEventsOf(storeFeed[0], since, storeRev);
+            const reset = since > storeRev || (since < storeRev && dropped > 0);
 
             return { storeRev, collectionsRev, changes, reset, oldestAvailableRev: windowFloor(storeFeed[0], storeRev) };
         },

@@ -409,9 +409,14 @@ export type HarnessDescriptor = {
     coreTools?: string[];
     // Per-agent model overrides (R9): agent id → model id. PRESENT ONLY WHEN a
     // harness actually overrides something, so existing cards keep their exact
-    // shape. A member absent from the map uses the session's model; the UI labels
-    // that no-override choice with the resolved id (R18), never "inherit".
+    // shape. A member absent from the map inherits `defaultModel` and then the
+    // session's model; the UI labels that no-override choice with the resolved id
+    // (R18), never "inherit".
     agentModels?: Record<string, string>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). PRESENT ONLY WHEN the definition sets one, so
+    // every pre-T6 card keeps its exact shape. It is the baseline every member without an
+    // explicit `agentModels` entry runs; a session freezes the value it was created with.
+    defaultModel?: string;
     // Per-agent INSTRUCTION overrides (T3 editable configuration): agent id →
     // instruction text. PRESENT ONLY WHEN the harness actually overrides something,
     // so every existing card keeps its exact shape. Like `agentModels` it is the
@@ -453,10 +458,11 @@ export type HarnessDescriptor = {
 // Body of POST /harnesses. A client selects trusted agents; it cannot supply a
 // provider, a model, or a tool list. It CAN pick the model id each selected agent
 // runs (`agentModels`, R9) — an id only, never a provider or credential, because
-// those come from the session settings — it CAN record a per-agent instruction
-// override (`agentInstructions`, T3), which the registry validates against the
-// final member set and the server applies when it builds the agent, and it CAN
-// record a per-agent display color (`agentColors`, R2), a validated CSS hex color
+// those come from the session settings — it CAN set a harness-wide default model
+// (`defaultModel`, T6) that every agent without an explicit override inherits, it CAN
+// record a per-agent instruction override (`agentInstructions`, T3), which the registry
+// validates against the final member set and the server applies when it builds the agent,
+// and it CAN record a per-agent display color (`agentColors`, R2), a validated CSS hex color
 // the registry applies the same way and projects onto the descriptor.
 //
 // THE ROSTER IS `agents` (R1/R5/R7), in declaration order, and it is the only
@@ -479,6 +485,7 @@ export type CreateHarnessRequest = {
     // (everyone 'B', one rank, no delegation).
     ranks?: Record<string, AgentRank>;
     agentModels?: Record<string, string>;
+    defaultModel?: string | null;
     agentInstructions?: Record<string, string>;
     agentColors?: Record<string, string>;
 };
@@ -505,6 +512,10 @@ export type CreateHarnessRequest = {
 // (400 otherwise). An existing override for a member the same patch removes is
 // dropped rather than rejected.
 //
+// `defaultModel` (T6) is the harness-wide scalar: an omitted field keeps the current
+// default, `null` or a blank string clears it, and a non-blank id sets it. A stated
+// value rebuilds the factory for FUTURE sessions only, exactly like the maps below.
+//
 // `agentInstructions` follows the SAME replace/key-membership rules (T3): `{}`
 // clears every instruction override so every member runs its trusted catalogue
 // instruction again, a value must be non-empty bounded text, and an omitted key
@@ -521,6 +532,7 @@ export type UpdateHarnessRequest = {
     entry?: string;
     ranks?: Record<string, AgentRank>;
     agentModels?: Record<string, string>;
+    defaultModel?: string | null;
     agentInstructions?: Record<string, string>;
     agentColors?: Record<string, string>;
 };

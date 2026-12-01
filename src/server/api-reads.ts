@@ -1540,6 +1540,10 @@ export const sessionAgentRowsOf = (record: SessionRecord, context: ReadContext):
     return members.map((name) => {
         const brain = brains[name];
         const inherited = definition.agentModels?.[name];
+        // T6: the harness-wide default sits between a creation-time per-agent override and
+        // the session/model fallback. It is the same frozen descriptor the agent was built
+        // from, so this row and the brain cannot disagree about the baseline.
+        const inheritedModel = inherited ?? definition.defaultModel ?? record.settings.model;
         const instructionText = (brain?.instructions ?? []).join('\n');
         const isCustom = Object.prototype.hasOwnProperty.call(customs, name);
 
@@ -1569,8 +1573,8 @@ export const sessionAgentRowsOf = (record: SessionRecord, context: ReadContext):
             // store keeps that provenance list on the record (durable, `sessionAgents`) rather
             // than inferring it from the preset, which a session-local override also mutates.
             origin: (record.sessionAgents ?? []).includes(name) ? 'session' : 'definition',
-            model: brain?.model() ?? record.settings.model,
-            inherited_model: inherited ?? record.settings.model,
+            model: brain?.model() ?? inheritedModel,
+            inherited_model: inheritedModel,
             instruction_source: source,
             instruction_chars: instructionText.length,
             // R7: for a session-defined member the flag states the narrower truth: this
@@ -1665,6 +1669,10 @@ export const harnessCardOf = (preset: HarnessPreset, hub: HarnessEventHub, tools
     ranks: { ...preset.ranks },
     agents: [...preset.agents],
     tools: [...tools],
+    // T6: the harness-wide inherited model baseline, present only when configured. A card is
+    // where the harness-scope editor reads it; the same field flows into the identified
+    // definition and a session's frozen definition.
+    ...(preset.defaultModel === undefined ? {} : { default_model: preset.defaultModel }),
     builtin: preset.builtin,
     definition_revision: hub.getRevision('definition', preset.name)
 });
@@ -1683,6 +1691,7 @@ export const harnessDefinitionOf = (
     ...harnessCardOf(preset, hub, registeredTools),
     core_tools: [...coreTools],
     ...(Object.keys(preset.agentModels ?? {}).length === 0 ? {} : { agent_models: { ...preset.agentModels } }),
+    // T6: `default_model` rides the card above (`harnessCardOf`) and therefore this read too.
     // R2: the per-agent display colors, emitted under the same non-empty rule as
     // `agent_models`, so an uncolored definition keeps its exact pre-R2 shape. This is
     // the field the UI paints swatches from (`HarnessDescriptor.agentColors` in the
@@ -1944,6 +1953,10 @@ export const sessionDefinitionOf = (
         ...(definition.agentModels === undefined || Object.keys(definition.agentModels).length === 0
             ? {}
             : { agent_models: { ...definition.agentModels } }),
+        // T6: the frozen harness-wide default, so a saved session read states the baseline its
+        // un-overridden members carry. Emitted only when the captured copy set one, which is
+        // the same non-empty/additive rule the override maps above follow.
+        ...(definition.defaultModel === undefined ? {} : { default_model: definition.defaultModel }),
         // R2/R1: the frozen definition's per-agent display COLORS, emitted under the exact
         // non-empty rule `harnessDefinitionOf` above and `describeHarness` use, so a session
         // built from an uncolored definition keeps its pre-R2 wire shape (and a document

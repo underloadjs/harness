@@ -3243,11 +3243,12 @@ describe('context inclusion — the entry-time and live context estimates (conte
                     // src/core/context-estimate.ts is `ceil(serialized-payload bytes / 4)`. On top
                     // of the transcript sits the tool catalogue this round declares
                     // (`toolSchemaChars`, src/harness.ts `toolSchemaBytes`): `controlRun` declares
-                    // `alpha` plus the two runtime controls, now 16,163 serialized payload bytes
-                    // after F1's +725 B net and C1's 6-byte wording correction (the pre-F1 figure
-                    // was 15,438). The measured entry estimate is 4,047; nothing has been written
-                    // yet, so the live accessor answers the same number. (Before the catalogue
-                    // floor this read 6, the transcript alone.)
+                    // `alpha` plus the two runtime controls, now 16,731 serialized payload bytes
+                    // (F1's +725 B net and C1's 6-byte wording correction took it to 16,163;
+                    // T18's +568 B then to 16,731; the pre-F1 figure was 15,438). The measured
+                    // entry estimate is 4,189; nothing has been written yet, so the live accessor
+                    // answers the same number. (Before the catalogue floor this read 6, the
+                    // transcript alone.)
                     //
                     // WHY THE FLOOR WAS 15,438 AND NOT the 12,669 this case carried until
                     // 2026-11-25: the record tools' model-facing descriptions now disclose the
@@ -3274,8 +3275,8 @@ describe('context inclusion — the entry-time and live context estimates (conte
                     // (`TOOL_ASYNC_PARAMETER_DESCRIPTION`) — and it is a MEASURED figure, not a
                     // derivation: the round's catalogue was 15,438 bytes (14,951 + 487) before
                     // F1 (2026-11-30), whose R1/R2/R3 schema text added +731 B to the declared
-                    // `tasks` row; C1's inclusive R2 wording took 6 B back, so the current
-                    // catalogue is 16,163 bytes. The pre-F1 figure was read on a live request by
+                    // `tasks` row; C1's inclusive R2 wording took 6 B back, so the catalogue was
+                    // 16,163 bytes at that pass. The pre-F1 figure was read on a live request by
                     // probe Temp/coding/probe-floor-live.ts, which intercepts the array the
                     // estimator itself receives and finds the injected key on all three rows
                     // (`toolRequest`, `tasks`, `alpha`). Per row the cost is not uniform — the
@@ -3286,7 +3287,13 @@ describe('context inclusion — the entry-time and live context estimates (conte
                     // the async wave, and the net +725 B moved them to 4,047/4,045 (+181 each),
                     // while the SAVING each figure pairs against is untouched (2 tokens here),
                     // because the catalogue is the same constant on both sides.
-                    // Re-derive with Math.ceil((<transcript bytes> + 16_163) / 4).
+                    // T18 (2026-12-01, the `tasks` RESUME FLOOR docs) adds +568 B / +142 tokens
+                    // to this SAME declared row — the entry description (+126 B) and its `since`
+                    // parameter text (442 B serialized) — so the catalogue is 16,731 B and the
+                    // floor ceil(16,731 / 4) = 4,183; the `records` row's +2,297 B is searchable
+                    // and prices nothing here. The two figures move together again:
+                    // 4,047/4,045 -> 4,189/4,187, and the 2-token saving is unchanged.
+                    // Re-derive with Math.ceil((<transcript bytes> + 16_731) / 4).
                     record.entryBefore = context.estimatedTokens;
                     record.liveBefore = context.currentEstimatedTokens();
                     record.listBefore = context.currentMessages().length;
@@ -3304,7 +3311,7 @@ describe('context inclusion — the entry-time and live context estimates (conte
 
                     // ...and the live accessor is the same estimator over the same list
                     // `currentMessages()` returns: 18 bytes on that projection now, so
-                    // ceil((18 + 16,163) / 4) = 4,045. The write saved exactly 2 tokens by
+                    // ceil((18 + 16,731) / 4) = 4,187. The write saved exactly 2 tokens by
                     // this measure — the catalogue is the same constant on both sides, so it
                     // cancels out of the saving — which is what a minimum-savings floor needs
                     // to see in the handler that made the write.
@@ -3321,15 +3328,17 @@ describe('context inclusion — the entry-time and live context estimates (conte
             // catalogue floor 14,951 -> 15,438 B (+487 B over this round's three declarations,
             // measured live by probe Temp/coding/probe-floor-live.ts). F1 (2026-11-30) lifts it
             // again by the +731 B R1/R2/R3 schema text in the declared `tasks` row; C1's
-            // inclusive R2 wording took 6 B back. The arithmetic and the savings this case
-            // pins are unchanged: 3,866/3,864 -> 4,047/4,045.
-            entryBefore: 4047,
-            liveBefore: 4047,
+            // inclusive R2 wording took 6 B back. T18 (2026-12-01) adds the `tasks` RESUME
+            // FLOOR docs (+568 B / +142 tokens, the `since` parameter text and the entry
+            // description), so the arithmetic is unchanged from the 2026-11-27/30 shape:
+            // 3,866/3,864 -> 4,189/4,187.
+            entryBefore: 4189,
+            liveBefore: 4189,
             listBefore: 4,
             staticListBefore: 4,
-            entryAfter: 4047,
+            entryAfter: 4189,
             staticListAfter: 4,
-            liveAfter: 4045,
+            liveAfter: 4187,
             listAfter: 3
         });
 
@@ -3338,11 +3347,11 @@ describe('context inclusion — the entry-time and live context estimates (conte
         // still useful to a late reader (a parked context, a test inspecting one after the
         // run). The run has since committed its answer, so the canonical transcript is FIVE
         // entries and a naive re-projection now would measure four; this answers three
-        // entries and 4,045 tokens (18 counted bytes + the 16,163-byte catalogue), exactly
+        // entries and 4,187 tokens (18 counted bytes + the 16,731-byte catalogue), exactly
         // the request that went out.
         expect(late?.currentMessages()).toHaveLength(3);
-        expect(late?.currentEstimatedTokens()).toBe(4045);
-        expect(late?.estimatedTokens).toBe(4047);
+        expect(late?.currentEstimatedTokens()).toBe(4187);
+        expect(late?.estimatedTokens).toBe(4189);
         expect(writer.agent.messages).toHaveLength(5);
 
         // The provider received the live view, not the entry-time one: the disabled turn
@@ -3385,10 +3394,10 @@ describe('context inclusion — the entry-time and live context estimates (conte
 
                     // The projection at entry is 6 + 8 + the 27-character thought + the
                     // run's own 2-character prompt — the estimator counts 45 payload bytes for
-                    // that projection — over the same 16,163-byte catalogue `controlRun`
-                    // declares (15,438 at the async wave + F1's +731 B, less C1's 6 B), and
-                    // the measured entry estimate is 4,052 (3,871 + 181). The
-                    // 14,951 -> 15,438 move on 2026-11-27 is the reserved optional `async`
+                    // that projection — over the same 16,731-byte catalogue `controlRun`
+                    // declares (15,438 at the async wave + F1's +731 B, less C1's 6 B, plus
+                    // T18's +568 B), and the measured entry estimate is 4,194 (4,052 + 142).
+                    // The 14,951 -> 15,438 move on 2026-11-27 is the reserved optional `async`
                     // property every offered declaration now advertises — see the measured
                     // constant and its arithmetic in the case above — and 27 of those bytes
                     // are the thinking (one counted character = one counted byte for that
@@ -3399,13 +3408,13 @@ describe('context inclusion — the entry-time and live context estimates (conte
 
                     context.setReasoningIncluded(entryWith(context, 'answered'), false);
 
-                    // 18 bytes on that projection now, so ceil((18 + 16,163) / 4) = 4,045. The
+                    // 18 bytes on that projection now, so ceil((18 + 16,731) / 4) = 4,187. The
                     // entry still travels, in the same slot, with its `content` — only its
                     // thinking stopped riding, and the number knows it. The saving reads 7
-                    // tokens here (4,052 - 4,045) where the transcript-only fixture read 7
+                    // tokens here (4,194 - 4,187) where the transcript-only fixture read 7
                     // (11 - 4): the same 27 bytes cross one fewer `ceil` boundary once the
                     // constant catalogue sits under both figures, which is the rounding of
-                    // `ceil((n + 16_163) / 4)`, not a smaller withholding.
+                    // `ceil((n + 16_731) / 4)`, not a smaller withholding.
                     record.after = context.currentEstimatedTokens();
                 })
             ]
@@ -3414,9 +3423,10 @@ describe('context inclusion — the entry-time and live context estimates (conte
         // Re-baselined 2026-11-27 for the injected `async` property (3,749/3,742 -> 3,871/3,864);
         // F1 (2026-11-30) moved the catalogue by the same +731 B the other declared-roster
         // fixtures record (the `tasks` row's R1/R2/R3 schema text), less C1's 6-byte inclusive
-        // R2 wording. The 7-token saving this case exists to pin is unchanged:
-        // 3,871/3,864 -> 4,052/4,045.
-        expect(record).toEqual({ before: 4052, after: 4045 });
+        // R2 wording. T18 (2026-12-01) adds the `tasks` RESUME FLOOR docs (+568 B / +142
+        // tokens). The 7-token saving this case exists to pin is unchanged:
+        // 4,052/4,045 -> 4,194/4,187.
+        expect(record).toEqual({ before: 4194, after: 4187 });
 
         // The provider received the view the accessor measured: the answer is still there, its
         // thinking is not, and neither the flag nor the withheld text reaches the wire.

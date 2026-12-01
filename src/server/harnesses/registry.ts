@@ -272,6 +272,12 @@ export type HarnessRegistration = {
     // member uses the session's model. Only ids are client-supplied — never a
     // provider, base URL, or credential.
     agentModels?: Readonly<Record<string, string>>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). Optional; a non-blank model id sets it and a
+    // blank/null value on create means "no default" (the same optional-scalar convention
+    // as an omitted title). It is the model every member without an explicit
+    // `agentModels` entry inherits; see ./types.ts `HarnessPreset.defaultModel` for the
+    // resolution order and the frozen-session rule.
+    defaultModel?: string | null;
     // Per-agent instruction overrides (T3): agent id → instruction text. Optional;
     // an omitted member runs its trusted catalogue instruction.
     agentInstructions?: Readonly<Record<string, string>>;
@@ -313,6 +319,12 @@ export type HarnessPatch = {
     // member; an existing key for a member the same patch removed is dropped
     // silently (it can no longer apply) rather than rejected.
     agentModels?: Readonly<Record<string, string>>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). An omitted field leaves the current default
+    // untouched; `null` or a blank string CLEARS it; a non-blank model id sets it. Unlike
+    // the per-agent maps this is a scalar, so the value itself states the change instead
+    // of a whole-map replacement. Like every other executable field, a stated value
+    // rebuilds the factory and changes FUTURE sessions only.
+    defaultModel?: string | null;
     // Same REPLACE semantics as `agentModels` (T3): `{}` clears every instruction
     // override so every member runs its trusted instruction again.
     agentInstructions?: Readonly<Record<string, string>>;
@@ -666,6 +678,37 @@ const requireModelId = (value: unknown, agent: string): string => {
             400,
             `\`agentModels.${agent}\` contains control characters.`
         );
+    }
+
+    return model;
+};
+
+// Validate the HARNESS-WIDE default model (T6). It follows the same safety rules as a
+// per-agent model id (trimmed, non-empty when set, bounded, no control characters), but
+// the messages name `defaultModel` instead of `agentModels.<agent>` so a client can point
+// at the right editor. `null` and a blank string both mean "no default": create treats
+// that as unset, and update treats it as the explicit clear. Returning `undefined` for
+// both is what keeps an empty string out of every persisted record.
+const normalizeDefaultModel = (value: unknown): string | undefined => {
+    if (value === undefined || value === null) return undefined;
+
+    if (typeof value !== 'string') {
+        throw new HarnessRegistryError(400, '`defaultModel` must be a model id string or null.');
+    }
+
+    const model = value.trim();
+
+    if (model.length === 0) return undefined;
+
+    if (model.length > MAX_MODEL_ID_LENGTH) {
+        throw new HarnessRegistryError(
+            400,
+            `\`defaultModel\` cannot exceed ${MAX_MODEL_ID_LENGTH} characters.`
+        );
+    }
+
+    if (!MODEL_ID_PATTERN.test(model)) {
+        throw new HarnessRegistryError(400, '`defaultModel` contains control characters.');
     }
 
     return model;
@@ -1093,7 +1136,12 @@ const liveFactory = (
     // the maps above: a harness created (or a saved row rebuilt) by this registry keeps the
     // deployment's toolbox posture and extra sources. Absent = the historical shared
     // toolbox, so every existing `createHarnessRegistry()` caller is unchanged.
-    toolbox?: HarnessToolboxDefaults
+    toolbox?: HarnessToolboxDefaults,
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). Trailing rather than beside `agentModels` so every
+    // historical positional call (the shipped presets, the boot compiler, a hand-built
+    // fixture) keeps its exact argument list; new callers that have a default state it here.
+    // Captured by the closure, so a rebuilt factory freezes the value it was built with.
+    defaultModel?: string
 ): HarnessPreset['create'] => {
     // A registry-level posture that omits `sharedToolbox` keeps the historical shared set and
     // SAYS SO, so the rebuilt factory states the same posture its card declares (see
@@ -1112,7 +1160,8 @@ const liveFactory = (
             agentColors,
             customAgents,
             agentPrefixes,
-            resolvedToolbox
+            resolvedToolbox,
+            defaultModel
         );
     }
 
@@ -1130,7 +1179,10 @@ const liveFactory = (
                     agentInstructions,
                     agentColors,
                     customAgents,
-                    agentPrefixes
+                    agentPrefixes,
+                    // T6: the harness wide default sits between the explicit per-agent
+                    // overrides and `settings.model` inside `agentsFromProfiles`.
+                    defaultModel
                 ),
                 entry,
                 ranks: { ...ranks },
@@ -1239,6 +1291,9 @@ export const presetToRecord = (preset: HarnessPreset): HarnessPresetRecord => ({
     ...(preset.agentModels === undefined || Object.keys(preset.agentModels).length === 0
         ? {}
         : { agentModels: { ...preset.agentModels } }),
+    // T6: a harness-wide default is written only when it is SET, so a harness that never
+    // configured one (and every document saved before T6) keeps its exact record shape.
+    ...(preset.defaultModel === undefined ? {} : { defaultModel: preset.defaultModel }),
     ...(preset.agentInstructions === undefined ||
       Object.keys(preset.agentInstructions).length === 0
         ? {}
@@ -1291,6 +1346,11 @@ const presetToRecordShape = (record: HarnessPresetRecord): HarnessPresetRecord =
     ...(record.agentModels === undefined || Object.keys(record.agentModels).length === 0
         ? {}
         : { agentModels: { ...record.agentModels } }),
+    // T6: part of the fixed key order for the same two reasons as the maps below: a row
+    // that carries a default compares equal to the registry entry rebuilt from it, and a
+    // frozen session whose entry later gained or changed a default compares UNEQUAL,
+    // which routes its restore through `presetFromRecord` and preserves the old baseline.
+    ...(record.defaultModel === undefined ? {} : { defaultModel: record.defaultModel }),
     ...(record.agentInstructions === undefined ||
       Object.keys(record.agentInstructions).length === 0
         ? {}
@@ -1436,6 +1496,10 @@ const assertFallbackMatchesRecord = (record: HarnessPresetRecord, fallback: Harn
         JSON.stringify(sortedRanks(current.ranks)) !== JSON.stringify(sortedRanks(record.ranks)) ||
         JSON.stringify(current.agents) !== JSON.stringify(record.agents) ||
         JSON.stringify(current.agentModels ?? {}) !== JSON.stringify(record.agentModels ?? {}) ||
+        // T6: a harness-wide default is executable state too (it decides what every
+        // un-overridden member runs), so an injected factory that no longer carries the
+        // saved value is a different harness rather than a harmless omission.
+        current.defaultModel !== record.defaultModel ||
         // T3: a saved instruction override is part of the executable
         // definition. An injected preset that no longer carries it would
         // silently restore a different prompt, so the mismatch is an error.
@@ -1523,7 +1587,10 @@ export const presetFromRecord = (
             // rebuilt factory seeds the history the record states rather than the one the current
             // registry entry happens to hold.
             record.agentPrefixes ?? {},
-            toolbox
+            toolbox,
+            // T6: the frozen default travels back into the rebuilt closure, so a restored
+            // session keeps the baseline it was created with.
+            record.defaultModel
         );
         resultCreation = profiledCreation(toolbox);
     } else if (record.template === 'live' && fallback?.creation?.factory === 'advanced') {
@@ -1542,7 +1609,9 @@ export const presetFromRecord = (
             record.agentColors ?? {},
             record.customAgents ?? {},
             record.agentPrefixes ?? {},
-            toolbox
+            toolbox,
+            // T6: see the 'flaky' branch above.
+            record.defaultModel
         );
         resultCreation = profiledCreation(toolbox);
     } else {
@@ -1575,6 +1644,10 @@ export const presetFromRecord = (
         ...(record.agentModels === undefined
             ? {}
             : { agentModels: { ...record.agentModels } }),
+        // T6: absent stays absent, so a record saved before the harness default existed
+        // rebuilds a preset with no key and therefore keeps the historical
+        // `settings.model` fallback.
+        ...(record.defaultModel === undefined ? {} : { defaultModel: record.defaultModel }),
         ...(record.agentInstructions === undefined
             ? {}
             : { agentInstructions: { ...record.agentInstructions } }),
@@ -1654,6 +1727,10 @@ export const isLegacyShippedDefinition = (
         (record.template ?? 'live') === (definition.template ?? 'live') &&
         // A per-agent model map is a customisation, even when the team matches.
         Object.keys(record.agentModels ?? {}).length === 0 &&
+        // T6: a harness-wide default is a real executable choice too. No shipped template
+        // declares one, and the refresh below replays prose only, so a row that states a
+        // default must be replayed rather than refreshed away.
+        record.defaultModel === undefined &&
         // T3: so is a saved instruction override — it is executable text, not prose.
         Object.keys(record.agentInstructions ?? {}).length === 0 &&
         // R2: and so is a saved color. Shipped templates carry none, and a refresh would
@@ -1725,6 +1802,10 @@ export const restoreHarnessRegistry = (
                 entry: record.entry,
                 ranks: { ...record.ranks },
                 ...(record.agentModels === undefined ? {} : { agentModels: { ...record.agentModels } }),
+                // T6: replay the saved harness-wide default, or state none. `undefined` would
+                // leave create's own "no default" answer, which is the same outcome, but the
+                // spread keeps a record without the field byte-identical in intent.
+                ...(record.defaultModel === undefined ? {} : { defaultModel: record.defaultModel }),
                 ...(record.agentInstructions === undefined
                     ? {}
                     : { agentInstructions: { ...record.agentInstructions } }),
@@ -1785,6 +1866,11 @@ export const restoreHarnessRegistry = (
                       entry: record.entry,
                       ranks: { ...record.ranks },
                       agentModels: { ...record.agentModels },
+                      // T6: the saved row is the definition, so its default is replayed with
+                      // it. `null` when the row had none is the explicit clear of a default a
+                      // newer shipped template might declare (shipped templates declare none
+                      // today); an omitted field would keep that newer value.
+                      defaultModel: record.defaultModel ?? null,
                       // T3: instruction overrides are executable state, so a saved
                       // row replays them through the same patch that rebuilds the
                       // factory. `{}` is correct when the row has none: it clears
@@ -1996,6 +2082,11 @@ export const createHarnessRegistry = (
                 ? {}
                 : normalizeAgentModels(registration.agentModels, agents);
 
+        // T6: the harness-wide default. `undefined`/null/blank on create all mean "no
+        // default", and the value is stored only when set, so an unset default never
+        // writes an empty string (or any key at all) into the durable record.
+        const defaultModel = normalizeDefaultModel(registration.defaultModel);
+
         // Instruction overrides (T3) are validated against the same final member
         // set: an override for an unselected agent could never apply.
         const agentInstructions =
@@ -2069,6 +2160,9 @@ export const createHarnessRegistry = (
             // Absent vs `{}` are the same thing: no overrides. Stored as a plain
             // object so update() has one shape to reason about.
             agentModels,
+            // T6: absent means "no harness default" (the pre-T6 behaviour); a stated
+            // value is the inherited baseline for every member without an override.
+            ...(defaultModel === undefined ? {} : { defaultModel }),
             // T3: same absent-vs-empty equivalence as `agentModels`. The factory
             // closure captures it, so an existing session keeps the instruction its
             // agents were built with.
@@ -2105,7 +2199,10 @@ export const createHarnessRegistry = (
                 // U6: the created card's factory seeds the bands the request stated, captured in
                 // the same closure as the models, instructions, and colors.
                 agentPrefixes,
-                profileToolbox
+                profileToolbox,
+                // T6: a created card's default is captured by the same closure, so this
+                // session's agents all start on it.
+                defaultModel
             )
         };
 
@@ -2225,6 +2322,15 @@ export const createHarnessRegistry = (
                 ? retainedModels
                 : normalizeAgentModels(patch.agentModels, agents);
 
+        // T6: the harness-wide default is a SCALAR, so its three states are stated by the
+        // value itself: absent (`undefined`) keeps the current default, `null`/blank clears
+        // it, and a non-blank id sets it. `normalizeDefaultModel` trims and validates the
+        // set case; clearing never stores an empty string.
+        const defaultModel =
+            patch.defaultModel === undefined
+                ? current.defaultModel
+                : normalizeDefaultModel(patch.defaultModel);
+
         // Instruction overrides (T3) follow the identical rule, for the identical
         // reason: an override for an agent this patch removed can never apply, so it
         // is dropped, and a stated map REPLACES the stored one (`{}` clears it).
@@ -2288,6 +2394,9 @@ export const createHarnessRegistry = (
             patch.ranks !== undefined ||
             patch.agents !== undefined ||
             patch.agentModels !== undefined ||
+            // T6: a default change is executable in the same sense — the value is captured
+            // by the factory closure that builds every un-overridden member.
+            patch.defaultModel !== undefined ||
             patch.agentInstructions !== undefined ||
             // R2: a color is display-only, but it is still EXECUTABLE in this sense: the
             // map is captured by the factory closure and reaches every `Agent` built from
@@ -2344,7 +2453,10 @@ export const createHarnessRegistry = (
                   // ones it did not touch) — passing nothing here would silently drop every
                   // preset history the card had.
                   agentPrefixes,
-                  rebuildToolbox
+                  rebuildToolbox,
+                  // T6: the rebuilt closure freezes the (possibly cleared) default so the
+                  // NEXT session starts on the operator's current choice.
+                  defaultModel
               )
             : current.create;
 
@@ -2364,9 +2476,14 @@ export const createHarnessRegistry = (
 
         // A new object: an existing session keeps the preset it captured, so it
         // continues to run (and report) the old configuration — including the old
-        // per-agent models. This is the frozen-session guarantee.
+        // per-agent models and harness default. This is the frozen-session guarantee.
+        //
+        // T6: `defaultModel` is pulled OUT of the spread so a clear (`null`/blank) really
+        // removes the key instead of leaving `defaultModel: undefined` behind, and the
+        // conditional spread below re-adds it only when set.
+        const { defaultModel: _previousDefaultModel, ...currentWithoutDefaultModel } = current;
         const preset: HarnessPreset = {
-            ...current,
+            ...currentWithoutDefaultModel,
             title:
                 patch.title === undefined ? upgradedTitle : normalizeTitle(patch.title),
             description:
@@ -2377,6 +2494,9 @@ export const createHarnessRegistry = (
             ranks,
             agents,
             agentModels,
+            // T6: the scalar default is stated the same way: `...current` was stripped of
+            // it above, so this conditional is the ONLY place the new value can enter.
+            ...(defaultModel === undefined ? {} : { defaultModel }),
             // T3: stated explicitly (not inherited from `...current`) so a patch that
             // replaces or clears the map is what the new entry carries.
             agentInstructions,

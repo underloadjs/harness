@@ -2275,8 +2275,11 @@ export type RecordFieldType = 'text' | 'boolean' | 'integer' | 'enum' | 'strings
 export type RecordFieldDefinition = {
     key: string;
     type: RecordFieldType;
-    // True when an ADD must supply it (non-empty). A patch may still omit any
-    // field, which leaves the stored value unchanged.
+    // True when an ADD must supply it (non-empty) UNLESS `default` is declared: the
+    // default is what an omitted field stores, so requiredness is already satisfied
+    // (`readEntryInput`, core/records.ts — R3/D3; the snapshot reader materializes the
+    // same default for a missing required key). A patch may still omit any field,
+    // which leaves the stored value unchanged.
     required?: boolean;
     // `text` / `strings` element cap. Enforced engine-side so `records` and every
     // wrapper write are bounded, and mirrored in the wrapper's JSON Schema so a
@@ -2290,11 +2293,15 @@ export type RecordFieldDefinition = {
     // `integer`: the inclusive upper bound. Absent means "any safe integer".
     max?: number;
     // The value an ADD stores when the caller omits the field. Absent means the
-    // field is optional and simply missing until written (chapters' `order`).
+    // field is optional and simply missing until written (chapters' `order`). It also
+    // SATISFIES `required` (see above), and an explicit value still overrides it.
     default?: unknown;
-    // True when the field is only ever returned by a single-entry `get`
-    // (chapters' `content`): lists, pages and mutation results carry a
-    // projection without it, so a long body cannot flood the context window.
+    // True only on a `text`/`strings` field (any other type carrying it is refused at
+    // `define`). The field is withheld from lists, pages and EVERY mutation result
+    // (including the record a write echo returns) and from a conflict refusal's
+    // `current:` payload, so a long body cannot flood the context window — R5/D5.
+    // It is returned by a read that NAMES ids: `ids` answers per record, so one id
+    // (`entry`, e.g. chapters' `content`) and several ids (`entries`) alike carry it.
     getOnly?: boolean;
     // `integer`: an ascending sort key for the collection's list order.
     sortable?: boolean;
@@ -2309,6 +2316,10 @@ export type RecordFieldDefinition = {
     //     an optional field. tasks' `completed` + `pending` is the defaulted control;
     //   - `enum` with `count: true` → one count per declared value
     //     (chapters' `planned`/`draft`/`complete`).
+    // `key`/`complement` are the STRINGS that become keys of `counts` (output facet names,
+    // never booleans) and both are non-empty. The model-facing schema types the option as
+    // exactly `true | { key, complement? }` (oneOf, closed object) so a bad shape is refused
+    // before the call — R4/D4.
     count?: { key: string; complement?: string } | true;
 };
 
@@ -2612,16 +2623,22 @@ export type RecordsResult = {
     // all. Present only when a write that really stored dropped something: a no-op patch
     // contributes nothing, because it stored nothing.
     droppedEntries?: Record<string, number>;
-    // 0011 — the floor of THIS collection's retained change window: the oldest revision
-    // `changes` can still show. It rides the feed, so it appears when `since` asked for
-    // changes (and on a plain read of one collection, which reports its own window).
-    // `changesTruncated`/`changesHasMore` tell a poller it lost events; this tells it
-    // where it can resume.
+    // 0011 — the RESUME POINT of THIS collection's retained change window: the oldest
+    // revision `changes` can still show, or — when the window is EMPTY — `storeRev`, the
+    // revision a caller sends back as `since` to get an ordinary empty feed (R2/D2). A
+    // never-written collection therefore answers `0`, not `1`. It rides the feed, so it
+    // appears when `since` asked for changes (and on a plain read of one collection, which
+    // reports its own window). `changesTruncated`/`changesHasMore` tell a poller it lost
+    // events; this tells it where it can resume.
     oldestAvailableRev?: number;
-    // 0012 — HOW MANY events between `since` and `oldestAvailableRev` are gone for good
-    // (`max(0, oldestAvailableRev - since - 1)`), so a reader can report "100 events
-    // behind, resuming at 101" without knowing the 200-event window out of band. Present
-    // ONLY beside `changes` — outside a feed there is no gap to size — and it is the
+    // 0012 — HOW MANY recorded events above `since` are gone for good, so a reader can
+    // report "100 events behind, resuming at 101" without knowing the 200-event window out
+    // of band. For a non-empty window it is `max(0, oldestAvailableRev - since - 1)` (the
+    // events strictly below the oldest retained one); for an EMPTY window it is
+    // `max(0, storeRev - since)`, because `oldestAvailableRev` is then the resume point and
+    // every event up to and including `storeRev` is gone (R2/D2 — the old
+    // `storeRev + 1` floor made the two cases one formula, at the cost of an unusable
+    // cursor). Present ONLY beside `changes` — outside a feed there is no gap to size — and it is the
     // disclosure that stands in for a separate truncation field: `droppedEvents` plus
     // `oldestAvailableRev` answers both halves of "what did I lose, and where do I pick
     // up". Note `changesHasMore` is a different flag (the page was cut by the entry cap

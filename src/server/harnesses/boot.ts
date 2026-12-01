@@ -135,6 +135,11 @@ export type HarnessBootPresetConfiguration = {
     agentModels?: Readonly<Record<string, string>>;
     agentInstructions?: Readonly<Record<string, string>>;
     agentColors?: Readonly<Record<string, string>>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). The model every member without an explicit
+    // `agentModels` entry inherits; omitted/blank means "no card default", so the agents
+    // fall through to `settings.model`. It is part of the canonical boot signature below,
+    // because two replicas that disagree about it would construct different agents.
+    defaultModel?: string | null;
     // THE CARD'S DECLARED TOOL NAMES. Omitted => derived from this preset's effective
     // toolbox (`declaredToolboxNames`, which includes the shared set and the card's own
     // extra tools/sources), which is what keeps a zero-toolbox boot from shipping a card
@@ -834,6 +839,11 @@ const compilePreset = (
             ...(source.agentModels === undefined
                 ? {}
                 : { agentModels: source.agentModels as Readonly<Record<string, string>> }),
+            // T6: the registry validates the id (trim, bound, control characters) and
+            // normalizes null/blank to "no default".
+            ...(source.defaultModel === undefined
+                ? {}
+                : { defaultModel: source.defaultModel as string | null }),
             ...(source.agentInstructions === undefined
                 ? {}
                 : { agentInstructions: source.agentInstructions as Readonly<Record<string, string>> }),
@@ -875,7 +885,10 @@ const compilePreset = (
                   // `agentColors` only, so a boot card states prose, and a band enters a template
                   // through a registry write or a restored row — see ./harnesses/registry.ts).
                   base.agentPrefixes ?? {},
-                  declaration.toolbox
+                  declaration.toolbox,
+                  // T6: the validated card default travels into the factory, so the boot
+                  // declaration and the agents it builds cannot disagree.
+                  base.defaultModel
               )
             : (source.create as HarnessPreset['create']);
 
@@ -907,6 +920,8 @@ const compilePreset = (
         ...(base.agentModels === undefined || Object.keys(base.agentModels).length === 0
             ? {}
             : { agentModels: { ...base.agentModels } }),
+        // T6: absent when the card named none, so a pre-T6 boot card keeps its exact shape.
+        ...(base.defaultModel === undefined ? {} : { defaultModel: base.defaultModel }),
         ...(base.agentInstructions === undefined || Object.keys(base.agentInstructions).length === 0
             ? {}
             : { agentInstructions: { ...base.agentInstructions } }),
@@ -1204,6 +1219,20 @@ const canonicalCanvasOf = (value: boolean | CanvasToolConfiguration | undefined)
     return isPlainObject(posture) && Object.keys(posture).length === 0 ? true : posture;
 };
 
+// THE HARNESS-WIDE DEFAULT MODEL in canonical form (T6). The registry/compiler TRIMS
+// `normalizeDefaultModel`, so the signature must hash the SAME string: `'  a  '` and `'a'`
+// are one configuration, and a blank is the absent tag (`null`). A non-string value is
+// passed through unchanged — the compiler rejects it with a named error, and the signature
+// only has to be stable until that error is raised.
+const canonicalDefaultModelOf = (value: unknown): unknown => {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string') return canonical(value);
+
+    const model = value.trim();
+
+    return model.length === 0 ? null : model;
+};
+
 // One canonical toolbox: the ZERO-FLOOR-normalized form. `resolveToolbox` is the same
 // function the resolver uses, so a spelling it accepts and normalizes hashes identically.
 const canonicalToolboxOf = (toolbox: HarnessToolboxDefaults): Record<string, unknown> => {
@@ -1251,6 +1280,10 @@ const canonicalPresetDeclarationOf = (
         entry: source.entry === undefined ? null : canonical(source.entry),
         ranks: canonical(source.ranks ?? {}),
         agentModels: canonical(source.agentModels ?? {}),
+        // T6: `null` is the absent tag, and the value is TRIMMED with the exact same rule
+        // the registry applies, so `'  a  '` and `'a'` hash as one executable configuration
+        // while two genuinely different ids still differ.
+        defaultModel: canonicalDefaultModelOf(source.defaultModel),
         agentInstructions: canonical(source.agentInstructions ?? {}),
         agentColors: canonical(source.agentColors ?? {}),
         tools: [...declaration.tools],

@@ -829,11 +829,22 @@ const brain = (stream: HarnessStream) => agent({ model: 'merge/ds4-flash', strea
 // 61,253 B, and 60,722 + 141 + 183 + 207 = 61,253 agrees to the byte); the estimator moved not one
 // line. F1 (2026-11-30) added +731 B to the declared `tasks` row (the R1 `where` clause and the
 // R2 `ids`/`afterId` clauses), measured at 61,984 B; C1's inclusive R2 wording then shrank those
-// same two clauses by 6 B, so the catalogue is 61,978 B today. Request side:
+// same two clauses by 6 B, so the catalogue was 61,978 B at that pass. Request side:
 // ceil((61,978 + 2) / 4) = 15,495 for the `go` request; `CROSSING`'s 400 transcript bytes give
 // ceil((61,978 + 400) / 4) = 15,595 = `CATALOGUE + 100` (the catalogue is 2 mod 4 again, so the
 // 100-byte term rounds up as it did before F1).
-const CATALOGUE = 15_495;
+// T18 (2026-12-01, the `tasks` RESUME FLOOR docs) — 61,978 -> 62,546 serialized bytes = 15,636.5
+// -> 15,637 tokens, and the move is +568 B / +142 tokens EXACTLY. The `tasks` row is DECLARED on
+// this roster, so the whole growth rides every `turn.before` estimate: the entry description now
+// names the resume floor (+126 B) and its `since` parameter text spells it out (+442 B once
+// serialized — 440 raw, two JSON-escaped quotes), 126 + 442 = 568. The `records` row grew +2,297 B
+// in the same wave but is SEARCHABLE, so it rides no declared roster here and prices nothing in
+// this file. The catalogue is STILL 2 mod 4 (62,546 = 4 x 15,636 + 2), so every `CATALOGUE + n`
+// below keeps its `n`: ceil((62,546 + 2) / 4) = 15,637 for the `go` request and
+// ceil((62,546 + 400) / 4) = 15,737 = `CATALOGUE + 100` for `CROSSING`. Re-measured on a live
+// writer-roster request in this tree (11 declared rows, probe `Temp/t18/probe-roster.ts` shape A:
+// 62,546 B / 15,637): the estimator moved not one line, so only this constant moved.
+const CATALOGUE = 15_637;
 
 // The settings an operator would type in the Plugins pane, as a stored document. Every key
 // this plugin reads may appear; anything it does NOT store falls back to its DECLARED
@@ -4345,11 +4356,22 @@ describe('context-compaction summarize flow (T9)', () => {
     // F1 (2026-11-30, R1/R2/R3 description edits) — the delegating roster moved by the SAME
     // +731 serialized bytes: the `tasks` row is declared here too. Probe shape B read
     // 70,855 B = 17,713.75 -> 17,714 at that pass; C1's inclusive R2 wording took 6 B back,
-    // so today's measurement is 70,849 B = 17,712.25 -> 17,713. The cap moves by the same
-    // +182 tokens from 17,065 (C1: 17,247), so the 466-token offset stays untouched
-    // (17,713 − 17,247 = 466) and `DELEGATE_FLOOR + 520` = 17,767 still clears the floor by
+    // so the measurement at that pass was 70,849 B = 17,712.25 -> 17,713. The cap moved by the same
+    // +182 tokens from 17,065 (C1: 17,247), so the 466-token offset stayed untouched
+    // (17,713 − 17,247 = 466) and `DELEGATE_FLOOR + 520` = 17,767 cleared the floor by
     // the same 54 tokens.
-    const DELEGATE_FLOOR = 17_247;
+    // T18 (2026-12-01, the `tasks` RESUME FLOOR docs) — the delegating roster declares `tasks` too,
+    // so it moves by the SAME +568 B / +142 tokens: 70,849 -> 71,417 serialized bytes = 17,854.25
+    // -> 17,855 request floor, re-measured on a live request in this tree (12 declared rows, probe
+    // `Temp/t18/probe-roster.ts` shape B; shape A reads 62,546 B on the same run). The cap
+    // therefore moves by the measured +142 tokens (17,247 -> 17,389), leaving the 466-token offset
+    // this block sizes itself against untouched (17,855 − 17,389 = 466) and
+    // `DELEGATE_FLOOR + 520` = 17,909 clearing the floor by the same 54 tokens. Left stale, the
+    // dead-run guard bites exactly as the paragraphs above rehearsed: the ceiling (17,767) drops
+    // under the request floor (17,855), the pass refuses to park, and the shipped-park delegate
+    // case fails as `Thread "thread-1" never reached "paused" (last: running)` — the presentation
+    // this closed on 2026-12-01.
+    const DELEGATE_FLOOR = 17_389;
 
     // Scripted transport with a window INTO the request: `on` runs while the model turn is
     // in flight, which is the only moment a case can observe the roster status mid-pass, the
@@ -4944,9 +4966,10 @@ describe('context-compaction summarize flow (T9)', () => {
         // figure the comment above derives>` — the header's rule — so the F6 description growth
         // moved these with the constant instead of stranding it as a magic number.
         // T6 (2026-11-28) moved these three offsets by one against the constant that time
-        // because the catalogue was 1 mod 4; F1/C1 leave it 2 mod 4 (61,978 B), so the plan's
-        // rounding of the same billed bytes agrees with the `turn.before` ceil path again:
-        // `floorTokens` = CATALOGUE, `from` 91,374 and `to` 16,128, i.e. `CATALOGUE + 75,879`
+        // because the catalogue was 1 mod 4; F1/C1 left it 2 mod 4 (61,978 B), and T18's
+        // +568 B keeps that remainder (62,546 B = 4 x 15,636 + 2), so the plan's rounding of
+        // the same billed bytes agrees with the `turn.before` ceil path again:
+        // `floorTokens` = CATALOGUE, `from` 91,516 and `to` 16,270, i.e. `CATALOGUE + 75,879`
         // and `CATALOGUE + 633` with the transcript figures unmoved.
         expect(shrinkReport?.data).toEqual({
             mode: 'summarize',
@@ -5175,9 +5198,10 @@ describe('context-compaction summarize flow (T9)', () => {
             ]);
 
             // T6 (2026-11-28) recorded the −1 offset split at 1-mod-4 catalogue bytes; F1/C1
-            // leave 61,978 B (2 mod 4), so the plan's rounding agrees with the `turn.before`
-            // ceil path again: `floorTokens` = CATALOGUE, `from` = CATALOGUE + 75,879,
-            // `to` = CATALOGUE + 633 (CATALOGUE header).
+            // left it 2 mod 4 (61,978 B) and T18 keeps that remainder (62,546 B = 4 x 15,636
+            // + 2), so the plan's rounding agrees with the `turn.before` ceil path again:
+            // `floorTokens` = CATALOGUE, `from` = CATALOGUE + 75,879, `to` = CATALOGUE + 633
+            // (CATALOGUE header).
             expect(
                 diagnostics.find((report) => (report.data as { stage?: string })?.stage === 'shrink')
                     ?.data
@@ -5500,7 +5524,7 @@ describe('context-compaction summarize flow (T9)', () => {
         expect(noInstruction(seen[0])).toBe(true);
 
         // The same conversation with a 5-character prompt (420 + 5 = 425 payload bytes = 107
-        // transcript tokens), still 95 tokens under the CATALOGUE + 200 floor, still refused. A
+        // transcript tokens), still 94 tokens under the CATALOGUE + 200 floor, still refused. A
         // RECORDED cooldown would have suppressed this turn on the margin alone, and the next
         // turn proves nothing was recorded at all.
         writer.setThreadMessages(thread.id, [{ role: 'user', content: 'x'.repeat(420) }]);
@@ -5511,8 +5535,9 @@ describe('context-compaction summarize flow (T9)', () => {
 
         // The floor goes to 0 — the same live re-read every other setting gets — and the very
         // next turn compacts. The size does not move past the margin (420 + 5 and 424 + 3 both
-        // measure 107 transcript tokens, and the regrowth margin at this ceiling is
-        // `max(1, floor(13,382 × 0.05)) = 669`), so a cooldown recorded by either refusal would
+        // measure 107 transcript tokens, and the regrowth margin at this fixture's effective
+        // limit (the CATALOGUE + 100 ceiling less the declared 15% headroom buffer: 7,869) is
+        // `max(1, floor(7,869 × 0.05)) = 393`), so a cooldown recorded by either refusal would
         // have held this turn back.
         stored.minTokens = 0;
         writer.setThreadMessages(thread.id, [{ role: 'user', content: 'x'.repeat(424) }]);

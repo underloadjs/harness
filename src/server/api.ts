@@ -2382,6 +2382,7 @@ export const createHarnessApi = ({
             'entry',
             'ranks',
             'agent_models',
+            'default_model',
             'agent_instructions',
             'agent_prefixes',
             'agent_colors'
@@ -2415,6 +2416,9 @@ export const createHarnessApi = ({
                 ...(body.ranks === undefined ? {} : { ranks: body.ranks }),
                 // snake_case at the edge, camelCase in the domain (see NAMING above).
                 ...(body.agent_models === undefined ? {} : { agentModels: body.agent_models }),
+                // T6: the harness-wide default. The registry trims/validates it and treats
+                // null/blank as "no default" on create.
+                ...(body.default_model === undefined ? {} : { defaultModel: body.default_model }),
                 ...(body.agent_instructions === undefined ? {} : { agentInstructions: body.agent_instructions }),
                 // U6: the per-agent PRESET-HISTORY map rides the same edge, unvalidated here on
                 // purpose — membership, band shape, roles, and the turn/character bounds are the
@@ -2454,6 +2458,7 @@ export const createHarnessApi = ({
             'entry',
             'ranks',
             'agent_models',
+            'default_model',
             'agent_instructions',
             'agent_prefixes',
             'agent_colors'
@@ -2466,6 +2471,8 @@ export const createHarnessApi = ({
             body.entry === undefined &&
             body.ranks === undefined &&
             body.agent_models === undefined &&
+            // T6: presence alone counts, so `null` (clear) is a real change.
+            body.default_model === undefined &&
             body.agent_instructions === undefined &&
             // U6: an explicit `{}` or `{"member": []}` is a real change, so the field counts on
             // presence alone — the same rule the other three maps use.
@@ -2497,6 +2504,8 @@ export const createHarnessApi = ({
                 ...(body.ranks === undefined ? {} : { ranks: body.ranks }),
                 // Present = REPLACE the map; `{}` is the explicit clear.
                 ...(body.agent_models === undefined ? {} : { agentModels: body.agent_models }),
+                // T6: present = change the scalar; `null`/blank clears, a non-blank id sets.
+                ...(body.default_model === undefined ? {} : { defaultModel: body.default_model }),
                 ...(body.agent_instructions === undefined ? {} : { agentInstructions: body.agent_instructions }),
                 // U6: `agent_prefixes` REPLACES the map exactly like the three above — `{}` clears
                 // every band, every key must name a member of the resulting roster, and an override
@@ -4152,7 +4161,19 @@ export const createHarnessApi = ({
             return json(200, response, revision);
         }
 
-        const merged = { ...agentModelsOf(record), [agentId]: body.model === null ? record.settings.model : String(body.model) };
+        const merged = {
+            ...agentModelsOf(record),
+            // T6: a `null` model restores the FROZEN inherited baseline — a creation-time
+            // per-agent override when one exists, otherwise the harness default, otherwise
+            // the session model. That is the same value `sessionAgentRowsOf` reports as
+            // `inherited_model`, so a client can show a null patch's effect before sending it.
+            [agentId]:
+                body.model === null
+                    ? (record.definition.agentModels?.[agentId] ??
+                      record.definition.defaultModel ??
+                      record.settings.model)
+                    : String(body.model)
+        };
 
         await store.setAgentModels(record.id, merged);
 

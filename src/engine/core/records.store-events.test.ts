@@ -432,23 +432,25 @@ describe('the reset rule — an honest reader says when a cursor is no longer an
         // reset; `since: 5` is a watermark this store never had, so it is.
         //
         // 0011 — every delta now carries `oldestAvailableRev`, the floor of the retained
-        // store-wide window. An EMPTY window reports `storeRev + 1`: nothing at or below the
-        // head survives, so the reader is current only at exactly `storeRev`. The harness REST
-        // projection (../server/api-reads.ts `recordsDeltaOf`) maps its row keys by name, so
-        // this stays engine-side until that pass chooses to surface it.
+        // store-wide window. R2 (D2): an EMPTY window reports `storeRev` — the RESUME cursor,
+        // so a caller that feeds the reported floor back lands on `since === storeRev` and
+        // gets an ordinary empty delta, not a reset. (The old sentinel was `storeRev + 1`, a
+        // revision the store never had.) The harness REST projection
+        // (../server/api-reads.ts `recordsDeltaOf`) maps its row keys by name, so this stays
+        // engine-side until that pass chooses to surface it.
         expect(engine.changesSince(0)).toEqual({
             storeRev: 0,
             collectionsRev: 1,
             changes: [],
             reset: false,
-            oldestAvailableRev: 1
+            oldestAvailableRev: 0
         } satisfies RecordStoreDelta & RecordStoreWindow);
         expect(engine.changesSince(5)).toEqual({
             storeRev: 0,
             collectionsRev: 1,
             changes: [],
             reset: true,
-            oldestAvailableRev: 1
+            oldestAvailableRev: 0
         } satisfies RecordStoreDelta & RecordStoreWindow);
     });
 
@@ -476,21 +478,22 @@ describe('the reset rule — an honest reader says when a cursor is no longer an
         });
         expect(engine.view()).toMatchObject({ storeRev: 1, collectionsRev: 2, changes: [] });
         // 0011 — the restored store has a watermark of 1 and an EMPTY feed (a restore starts
-        // a fresh epoch), so its floor is 2: a cursor at 1 is current, anything below it has
-        // been dropped and says so via `reset`.
+        // a fresh epoch). R2 (D2): the floor of that empty window is the watermark itself
+        // (`1`), so a cursor at 1 is current AND the reported floor is a cursor a client can
+        // actually send back; anything below it has been dropped and says so via `reset`.
         expect(engine.changesSince(1)).toEqual({
             storeRev: 1,
             collectionsRev: 2,
             changes: [],
             reset: false,
-            oldestAvailableRev: 2
+            oldestAvailableRev: 1
         });
         expect(engine.changesSince(0)).toEqual({
             storeRev: 1,
             collectionsRev: 2,
             changes: [],
             reset: true,
-            oldestAvailableRev: 2
+            oldestAvailableRev: 1
         });
     });
 

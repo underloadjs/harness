@@ -38,6 +38,12 @@ import { MODEL_TOOL_RESULT_BUDGET_BYTES } from './result-budget';
 // fit the delivery" assertion below uses this one (./payload-bytes.ts "WHY THIS EXISTS").
 import { modelPayloadBytes } from './payload-bytes';
 import type { RecordChange, RecordEntry, RecordsResult } from '../types';
+// The model-facing schema and its runtime gate: R4/D4's `count` shape is a SCHEMA fact (the
+// engine already refused a bad shape, only after the call), so the test drives the same door a
+// model does. `RECORDS_METADATA` is the compatibility aggregation over the generated manifest,
+// i.e. exactly the bytes the model is shown.
+import { RECORDS_METADATA } from './metadata';
+import { resolveToolParameters } from './schema-validation';
 
 // One caller identity. `by` is what makes a write guarded and attributed; omit it for the
 // identity-less direct/driver call that may still write blind.
@@ -3069,7 +3075,7 @@ describe('records engine — a batch names every id it touched, whatever the cou
         );
 
         expect(fiveOntoEmpty.message).toBe(
-            'store-full: tiny12 would hold 5 tiny12; the maximum is 3. Remove 2 more before adding.'
+            'store-full: tiny12 would hold 5 records; the maximum is 3. Remove 2 more before adding.'
         );
 
         // At the cap already, five more adds means five have to go — the count the issue
@@ -3082,7 +3088,7 @@ describe('records engine — a batch names every id it touched, whatever the cou
         );
 
         expect(fiveOntoCap.message).toBe(
-            'store-full: tiny12 would hold 8 tiny12; the maximum is 3. Remove 5 more before adding.'
+            'store-full: tiny12 would hold 8 records; the maximum is 3. Remove 5 more before adding.'
         );
 
         // Singular stays singular, and keeps the wording the single-add refusal is pinned to.
@@ -3092,7 +3098,7 @@ describe('records engine — a batch names every id it touched, whatever the cou
         );
 
         expect(single.message).toBe(
-            'store-full: tiny12 would hold 4 tiny12; the maximum is 3. Remove one before adding.'
+            'store-full: tiny12 would hold 4 records; the maximum is 3. Remove one before adding.'
         );
 
         // The removals in the same call ARE netted off: 3 held - 1 removed + 5 added = 7,
@@ -3113,7 +3119,7 @@ describe('records engine — a batch names every id it touched, whatever the cou
         );
 
         expect(netted.message).toBe(
-            'store-full: tiny12 would hold 7 tiny12; the maximum is 3. Remove 4 more before adding.'
+            'store-full: tiny12 would hold 7 records; the maximum is 3. Remove 4 more before adding.'
         );
     });
 });
@@ -3180,18 +3186,20 @@ describe('records engine — the change feed names its floor (0011)', () => {
         expect((atFloor.changes as RecordChange[])[0].rev).toBe(101);
     });
 
-    it('0011: a fresh collection answers with the floor at 1, feed or no feed', async () => {
+    it('0011: a fresh collection answers with the floor at 0, feed or no feed', async () => {
         const engine = createRecordEngine();
 
         const fresh = await tasks(engine, { since: 0, limit: 1 });
 
         // The empty feed is the case the key exists for: it is now distinguishable from a
-        // lost head without arithmetic — floor 1 beside storeRev 0 means "caught up".
+        // lost head without arithmetic — floor 0 beside storeRev 0 means "caught up". R2
+        // (D2): the floor is the RESUME cursor, so a never-written collection answers 0
+        // (the old `storeRev + 1` sentinel answered 1, which a caller could not send back).
         expect(fresh.changes).toEqual([]);
         expect(fresh.changesHasMore).toBe(false);
         expect(fresh.changesTruncated).toBe(false);
         expect(fresh.storeRev).toBe(0);
-        expect(fresh.oldestAvailableRev).toBe(1);
+        expect(fresh.oldestAvailableRev).toBe(0);
 
         await tasks(engine, { tasks: [{ text: 'first' }] }, 'author');
 
@@ -3323,22 +3331,27 @@ describe('records engine — the change feed names its floor (0011)', () => {
         ]);
     });
 
-    // T12.12 (AC3) — the two empty-window shapes. Both compute the floor as `storeRev + 1`
-    // (`windowFloor`), and both therefore report zero loss: a reader at the watermark is
-    // current, and a reader below a re-`define`'s epoch floor is refused outright
-    // (`revision-epoch-reset`) rather than being handed a made-up gap.
+    // T12.12 (AC3) — the two empty-window shapes. R2 (D2): both report the floor as
+    // `storeRev`, the revision a caller hands straight back as `since`, and both therefore
+    // report zero loss: a reader at the watermark is current, and a reader below a
+    // re-`define`'s epoch floor is refused outright (`revision-epoch-reset`) rather than
+    // being handed a made-up gap.
     it('0012: an empty window reports zero loss, fresh or after a re-`define`', async () => {
         const engine = createRecordEngine();
 
         const idle = await tasks(engine, { since: 0, limit: 1 });
 
         expect(idle.changes).toEqual([]);
-        expect(idle.oldestAvailableRev).toBe(1);
+        // R2 (D2) — `0`, not `1`: the resume cursor of a never-written collection is the
+        // store's own revision, so `since: 0` is an ordinary empty feed (see the dedicated
+        // R2 tests below for the return trip).
+        expect(idle.oldestAvailableRev).toBe(0);
         expect(idle.droppedEvents).toBe(0);
 
         // 2 events, then a drop + re-`define` of a DEFINED name: the new window is empty
         // while `storeRev` carries the old epoch's high-water mark, so the floor is
-        // `storeRev + 1`. (`tasks` cannot be dropped — it is a built-in and permanent.)
+        // `storeRev` — the epoch's own first revision. (`tasks` cannot be dropped — it is a
+        // built-in and permanent.)
         const notes = createRecordEngine();
 
         await run(
@@ -3370,7 +3383,7 @@ describe('records engine — the change feed names its floor (0011)', () => {
         const epoch = await run(notes, 'records', { collection: 'epoch12', since: 3, limit: 1 });
 
         expect(epoch.changes).toEqual([]);
-        expect(epoch.oldestAvailableRev).toBe(4);
+        expect(epoch.oldestAvailableRev).toBe(3);
         expect(epoch.droppedEvents).toBe(0);
         expect(epoch.changesTruncated).toBe(false);
 
@@ -4655,7 +4668,7 @@ describe('records engine — the budget bounds every answer and every refusal na
 
         // Already-correct wording, pinned: the count is the batch total (4 stored + 2 sent),
         // so the advice matches the call the caller actually made.
-        expect(full.message).toBe('store-full: tiny10 would hold 6 tiny10; the maximum is 5. Remove one before adding.');
+        expect(full.message).toBe('store-full: tiny10 would hold 6 records; the maximum is 5. Remove one before adding.');
         expect((await run(engine, 'records', { collection: 'tiny10' })).counts).toEqual({ total: 4 });
     });
 
@@ -5158,5 +5171,842 @@ describe('records engine — `ids` + `afterId` is refused only where the cursor 
         expect(mutated.page).toEqual({ offset: 1, limit: 1, hasMore: true, afterId: '1', nextAfterId: '2' });
         expect((mutated.entry as RecordEntry).id).toBe('1');
         expect((mutated.entry as RecordEntry).body).toBe('renamed');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R1 (D1) — A COLLECTION NAME IS NOT AN ENGLISH NOUN.
+//
+// `recordLabel` answered with `definition.name` for a `define`d collection, so every
+// message built from it read as a typo: `notes has no notes with id "9"`, `add a notes`,
+// `would hold 5 notes`, `it still holds 3 notes`. The noun is now the wrapper's own
+// (`task`, `chapter`, …) or the generic `record`, and the count agrees with it. Every
+// built-in sentence stays byte-identical — those are pinned all over this file and in
+// harness.records.test.ts — so the cases below are the CUSTOM-collection forms.
+// ---------------------------------------------------------------------------
+describe('records engine — messages use the collection noun, never the collection name (R1)', () => {
+    const notes = (engine: ReturnType<typeof createRecordEngine>, maxRecords?: number) =>
+        run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'notes',
+                    fields: [{ key: 'body', type: 'text', required: true }],
+                    ...(maxRecords === undefined ? {} : { maxRecords })
+                }
+            },
+            'author'
+        );
+
+    it('names the generic noun in an unknown-record refusal', async () => {
+        const engine = createRecordEngine();
+
+        await notes(engine);
+        await run(engine, 'records', { collection: 'notes', entries: [{ body: 'one' }] }, 'author');
+
+        const failure = await expectCode(
+            run(engine, 'records', { collection: 'notes', ids: ['9'] }, 'author'),
+            RECORD_ERROR_CODES.unknownRecord
+        );
+
+        expect(failure.message).toBe('unknown-record: notes has no record with id "9".');
+        // The collection name still identifies WHICH store; it just is not the noun.
+        expect(failure.message.includes('has no notes')).toBe(false);
+    });
+
+    it('names the generic noun in a required-field add refusal', async () => {
+        const engine = createRecordEngine();
+
+        await notes(engine);
+
+        const failure = await expectCode(
+            run(engine, 'records', { collection: 'notes', entries: [{}] }, 'author'),
+            RECORD_ERROR_CODES.invalidField
+        );
+
+        // `add a notes` was the defect; the singular generic noun is `record`, and the
+        // quoted field path is unchanged.
+        expect(failure.message).toBe(
+            'invalid-field: notes "entries[0]" needs "body" to add a record, or an existing "id" to change one.'
+        );
+    });
+
+    it('counts records with singular/plural agreement in the store-full and drop refusals', async () => {
+        const engine = createRecordEngine();
+
+        await notes(engine, 2);
+
+        // Store-full: always > 1 over the cap here, so the plural noun.
+        const full = await expectCode(
+            run(engine, 'records', { collection: 'notes', entries: [{ body: 'a' }, { body: 'b' }, { body: 'c' }] }, 'author'),
+            RECORD_ERROR_CODES.storeFull
+        );
+
+        expect(full.message).toBe(
+            'store-full: notes would hold 3 records; the maximum is 2. Remove one before adding.'
+        );
+
+        await run(engine, 'records', { collection: 'notes', entries: [{ body: 'a' }] }, 'author');
+
+        // Drop refusal at ONE record: the singular noun, which is exactly the sentence the
+        // name-substitution broke twice (`1 notes`).
+        const one = await expectCode(
+            run(engine, 'records', { collection: 'notes', drop: true }, 'author'),
+            RECORD_ERROR_CODES.collectionNotEmpty
+        );
+
+        expect(one.message).toBe(
+            'collection-not-empty: records cannot drop "notes": it still holds 1 record. Remove them first — dropping a non-empty collection would delete history.'
+        );
+        expect(one.details).toEqual({ collection: 'notes', count: 1 });
+
+        await run(engine, 'records', { collection: 'notes', entries: [{ body: 'b' }] }, 'author');
+
+        const two = await expectCode(
+            run(engine, 'records', { collection: 'notes', drop: true }, 'author'),
+            RECORD_ERROR_CODES.collectionNotEmpty
+        );
+
+        expect(two.message).toBe(
+            'collection-not-empty: records cannot drop "notes": it still holds 2 records. Remove them first — dropping a non-empty collection would delete history.'
+        );
+        expect(two.details).toEqual({ collection: 'notes', count: 2 });
+    });
+
+    it('counts records in the restore cap refusal', async () => {
+        const engine = createRecordEngine();
+
+        await notes(engine, 2);
+        await run(engine, 'records', { collection: 'notes', entries: [{ body: 'a' }, { body: 'b' }] }, 'author');
+
+        // A persisted document whose items exceed its own cap: the restore is the third site
+        // that named the collection; a name is not a noun there either.
+        const snapshot = JSON.parse(JSON.stringify(engine.snapshot())) as {
+            nextId: number;
+            collections: Record<string, { definition: { maxRecords: number }; items: unknown[] }>;
+        };
+
+        // A third persisted item, with the counter moved past it so the document is otherwise
+        // valid: this refusal is about the collection's OWN cap, not the id counter.
+        snapshot.collections.notes.items.push({
+            id: '99',
+            body: 'third',
+            rev: 1,
+            updatedBy: 'author',
+            updatedAt: '2026-11-30T00:00:00.000Z'
+        });
+        snapshot.collections.notes.definition.maxRecords = 2;
+        snapshot.nextId = 100;
+
+        let refused = '';
+
+        try {
+            createRecordEngine().restore(snapshot as unknown as never);
+        } catch (error) {
+            refused = (error as { message: string }).message;
+        }
+
+        expect(refused).toBe(
+            'store-full: records state.collections.notes.items holds 3 records; the maximum is 2.'
+        );
+    });
+
+    it('preserves the built-in wrapper nouns exactly', async () => {
+        const engine = createRecordEngine();
+
+        // Two built-in messages in one place: the task noun and the chapter noun, both
+        // byte-identical to their pre-R1 pins elsewhere in this file.
+        await run(engine, 'tasks', { tasks: [{ text: 'one' }] }, 'author');
+
+        const task = await expectCode(
+            run(engine, 'tasks', { ids: ['9'] }, 'author'),
+            RECORD_ERROR_CODES.unknownRecord
+        );
+
+        expect(task.message).toBe('unknown-record: tasks has no task with id "9".');
+
+        const chapter = await expectCode(
+            run(engine, 'chapters', { action: 'add', title: 'T' }, 'author'),
+            RECORD_ERROR_CODES.invalidField
+        );
+
+        expect(chapter.message).toBe(
+            'invalid-field: chapters "entries[0]" needs "summary" to add a chapter, or an existing "id" to change one.'
+        );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R2 (D2) — THE FLOOR IS A CURSOR THE CALLER CAN SEND BACK.
+//
+// The empty-window floor used to be `storeRev + 1`: a fresh collection answered `1` beside
+// `storeRev: 0`, and handing that back as `since` was refused as AHEAD of the store. The
+// rule now is "empty window ⇒ `storeRev`", and these cases walk every window shape through
+// the round trip a poller actually makes: read the floor, then poll from it.
+// ---------------------------------------------------------------------------
+describe('records engine — the window floor is a usable resume cursor (R2)', () => {
+    it('a never-written collection answers floor 0 and `since: 0` is an ordinary empty feed', async () => {
+        const engine = createRecordEngine();
+
+        const read = await run(engine, 'records', { collection: 'tasks' }, 'author');
+
+        expect(read.storeRev).toBe(0);
+        expect(read.oldestAvailableRev).toBe(0);
+
+        const feed = await run(engine, 'records', { collection: 'tasks', since: read.oldestAvailableRev as number }, 'author');
+
+        expect(feed.changes).toEqual([]);
+        expect(feed.changesHasMore).toBe(false);
+        expect(feed.changesTruncated).toBe(false);
+        expect(feed.oldestAvailableRev).toBe(0);
+        expect(feed.droppedEvents).toBe(0);
+        expect(feed.storeRev).toBe(0);
+    });
+
+    it('a non-empty untrimmed window still reports its own oldest retained event', async () => {
+        const engine = createRecordEngine();
+
+        await run(engine, 'tasks', { tasks: [{ text: 'one' }, { text: 'two' }] }, 'author');
+
+        const read = await run(engine, 'records', { collection: 'tasks' }, 'author');
+
+        expect(read.storeRev).toBe(2);
+        expect(read.oldestAvailableRev).toBe(1);
+
+        // The floor is a legitimate `since` value on a non-empty window too: the feed starts
+        // one past it, and nothing was lost.
+        const feed = await run(engine, 'records', { collection: 'tasks', since: 1 }, 'author');
+
+        expect((feed.changes as RecordChange[]).map((change) => change.rev)).toEqual([2]);
+        expect(feed.changesTruncated).toBe(false);
+        expect(feed.droppedEvents).toBe(0);
+        expect(feed.oldestAvailableRev).toBe(1);
+    });
+
+    it('a trimmed window reports the oldest retained event, and that value is a legal cursor', async () => {
+        const engine = createRecordEngine();
+
+        // Identity-less driver calls: no `expects` churn, which is what the 300-event
+        // filler above this block does for the same reason.
+        await run(engine, 'tasks', {
+            tasks: Array.from({ length: 200 }, (_, index) => ({ text: `t${index + 1}` }))
+        });
+        // 10 more recorded events push revs 1..10 out of the 200-entry window.
+        await run(engine, 'tasks', {
+            tasks: Array.from({ length: 10 }, (_, index) => ({ id: String(index + 1), completed: true }))
+        });
+
+        const feed = await run(engine, 'tasks', { since: 0, limit: 1 }, 'author');
+
+        expect(feed.storeRev).toBe(210);
+        expect(feed.oldestAvailableRev).toBe(11);
+        expect(feed.oldestAvailableRev).toBe((feed.changes as RecordChange[])[0].rev);
+
+        // The reported floor is accepted, not refused, and continues the feed from the event
+        // after it (`since: 10` is the lossless resume: the log's first event is 11).
+        const resumed = await run(engine, 'records', { collection: 'tasks', since: 11, limit: 1 }, 'author');
+
+        expect(resumed.changesTruncated).toBe(false);
+        expect(resumed.droppedEvents).toBe(0);
+        expect((resumed.changes as RecordChange[])[0].rev).toBe(12);
+        expect(resumed.oldestAvailableRev).toBe(11);
+    });
+
+    it('an emptied window at a raised storeRev reports storeRev, sizes the loss, and resumes empty', async () => {
+        const engine = createRecordEngine();
+
+        await run(engine, 'records', { define: { name: 'notes', fields: [{ key: 'body', type: 'text' }] } }, 'author');
+        await run(engine, 'records', { collection: 'notes', entries: [{ body: 'a' }, { body: 'b' }, { body: 'c' }] }, 'author');
+
+        // A persisted collection that kept its revision but not its log: an empty window with
+        // `storeRev: 3` — the shape a restore or a wiped feed produces. `since: 0` therefore
+        // lost all three events, which a `storeRev + 1` floor would have reported as two.
+        const snapshot = JSON.parse(JSON.stringify(engine.snapshot())) as {
+            collections: Record<string, { changes: unknown[] }>;
+        };
+
+        snapshot.collections.notes.changes = [];
+
+        engine.restore(snapshot as unknown as never);
+
+        const feed = await run(engine, 'records', { collection: 'notes', since: 0, limit: 1 }, 'author');
+
+        expect(feed.storeRev).toBe(3);
+        expect(feed.changes).toEqual([]);
+        expect(feed.oldestAvailableRev).toBe(3);
+        expect(feed.droppedEvents).toBe(3);
+        expect(feed.changesTruncated).toBe(true);
+
+        // The round trip: the reported floor IS the cursor, and it answers an ordinary empty
+        // feed with nothing lost rather than "ahead of the store" or a fake gap.
+        const resumed = await run(engine, 'records', { collection: 'notes', since: 3, limit: 1 }, 'author');
+
+        expect(resumed.changes).toEqual([]);
+        expect(resumed.oldestAvailableRev).toBe(3);
+        expect(resumed.droppedEvents).toBe(0);
+        expect(resumed.changesTruncated).toBe(false);
+    });
+
+    it('a dropped and re-defined collection resumes at its epoch storeRev', async () => {
+        const engine = createRecordEngine();
+
+        await run(engine, 'records', { define: { name: 'epoch', fields: [{ key: 'body', type: 'text' }] } }, 'author');
+        await run(engine, 'records', { collection: 'epoch', entries: [{ body: 'one' }] }, 'author');
+        // Empty first: a drop only accepts an empty collection.
+        await run(
+            engine,
+            'records',
+            { collection: 'epoch', remove: ['1'], expects: [{ id: '1', rev: 1 }] },
+            'author'
+        );
+        await run(engine, 'records', { collection: 'epoch', drop: true }, 'author');
+
+        const redefined = await run(engine, 'records', { define: { name: 'epoch', fields: [{ key: 'body', type: 'text' }] } }, 'author');
+
+        // add + remove = 2 events, so the drop's high-water mark is 2 and the new epoch
+        // starts at 3 (`define`'s `priorHighWater + 1`).
+        expect(redefined.storeRev).toBe(3);
+
+        const read = await run(engine, 'records', { collection: 'epoch' }, 'author');
+
+        expect(read.oldestAvailableRev).toBe(3);
+
+        // `since: storeRev` is the epoch's own first revision, so it is neither ahead of the
+        // store nor below the epoch floor: an ordinary empty feed.
+        const feed = await run(engine, 'records', { collection: 'epoch', since: read.oldestAvailableRev as number }, 'author');
+
+        expect(feed.changes).toEqual([]);
+        expect(feed.oldestAvailableRev).toBe(3);
+        expect(feed.droppedEvents).toBe(0);
+        expect(feed.changesTruncated).toBe(false);
+
+        // ONE past the head is still the bad number it always was.
+        const ahead = await expectCode(
+            run(engine, 'records', { collection: 'epoch', since: 4 }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(ahead.message).toBe(
+            'invalid-input: epoch "since" is revision 4, ahead of the store (storeRev 3); read the list first.'
+        );
+    });
+
+    it('the store-wide delta reports the same usable floor', async () => {
+        const engine = createRecordEngine();
+
+        // Empty feed, storeRev 0: the floor is the store's own revision.
+        expect(engine.changesSince(0)).toEqual({
+            storeRev: 0,
+            collectionsRev: 0,
+            changes: [],
+            reset: false,
+            oldestAvailableRev: 0
+        });
+
+        await run(engine, 'tasks', { tasks: [{ text: 'one' }] }, 'author');
+
+        // Non-empty feed: the oldest retained seq, unchanged.
+        expect(engine.changesSince(0).oldestAvailableRev).toBe(1);
+
+        // An emptied feed at a raised storeRev (the restore shape): the floor is `storeRev`,
+        // and polling from it is a clean empty delta — no eternal `reset`.
+        const snapshot = JSON.parse(JSON.stringify(engine.snapshot())) as {
+            collections: Record<string, unknown>;
+        };
+
+        engine.reset();
+        engine.restore(snapshot as unknown as never);
+
+        const idle = engine.changesSince(engine.view().storeRev);
+
+        expect(idle.changes).toEqual([]);
+        expect(idle.reset).toBe(false);
+        expect(idle.oldestAvailableRev).toBe(1);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R3 (D3) — A `default` SATISFIES `required`.
+//
+// The add path refused a required field the caller omitted even when the field declared a
+// default, which is the one value the add would have used. The apply loop and
+// `readStoredEntry` both already behaved this way, so the check was the outlier.
+// ---------------------------------------------------------------------------
+describe('records engine — a required field with a default is satisfied by omitting it (R3)', () => {
+    it('stores the default for an omitted required boolean, and an explicit value overrides it', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'checks',
+                    fields: [
+                        { key: 'label', type: 'text' },
+                        { key: 'done', type: 'boolean', required: true, default: false }
+                    ]
+                }
+            },
+            'author'
+        );
+
+        const omitted = await run(engine, 'records', { collection: 'checks', entries: [{ label: 'a' }] }, 'author');
+        const explicit = await run(engine, 'records', { collection: 'checks', entries: [{ label: 'b', done: true }] }, 'author');
+
+        // The falsy default really stores: absent would fail this exact shape.
+        expect(omitted.entries).toEqual([
+            {
+                id: '1',
+                label: 'a',
+                done: false,
+                rev: 1,
+                updatedBy: 'author',
+                updatedAt: (omitted.entries as RecordEntry[])[0].updatedAt
+            }
+        ]);
+        // The one-record add also answers `entry`; the page's FIRST row is the earlier
+        // record, so the override is asserted on the row it describes.
+        expect((explicit.entry as RecordEntry).done).toBe(true);
+        expect((explicit.entries as RecordEntry[]).map((entry) => entry.done)).toEqual([false, true]);
+    });
+
+    it('stores a text default for an omitted required text field', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'tickets',
+                    fields: [
+                        { key: 'title', type: 'text', required: true },
+                        { key: 'status', type: 'text', required: true, default: 'open' }
+                    ]
+                }
+            },
+            'author'
+        );
+
+        const added = await run(engine, 'records', { collection: 'tickets', entries: [{ title: 'T' }] }, 'author');
+
+        expect((added.entries as RecordEntry[])[0].status).toBe('open');
+
+        // The field WITHOUT a default still has to be sent: `required` keeps its meaning.
+        const missing = await expectCode(
+            run(engine, 'records', { collection: 'tickets', entries: [{}] }, 'author'),
+            RECORD_ERROR_CODES.invalidField
+        );
+
+        expect(missing.message).toBe(
+            'invalid-field: tickets "entries[0]" needs "title" to add a record, or an existing "id" to change one.'
+        );
+    });
+
+    it('agrees with snapshot restore, which materializes the same default for a missing key', async () => {
+        const engine = createRecordEngine();
+
+        await run(
+            engine,
+            'records',
+            {
+                define: {
+                    name: 'checks',
+                    fields: [{ key: 'done', type: 'boolean', required: true, default: false }]
+                }
+            },
+            'author'
+        );
+        await run(engine, 'records', { collection: 'checks', entries: [{}] }, 'author');
+
+        // A persisted entry that predates this rule (or was hand-edited) omits the required
+        // key; the restore reader has always filled the default, and it still does.
+        const snapshot = JSON.parse(JSON.stringify(engine.snapshot())) as {
+            collections: Record<string, { items: Array<Record<string, unknown>> }>;
+        };
+
+        delete snapshot.collections.checks.items[0].done;
+
+        const restored = createRecordEngine();
+
+        restored.restore(snapshot as unknown as never);
+
+        const read = await run(restored, 'records', { collection: 'checks' }, 'author');
+
+        expect((read.entries as RecordEntry[])[0]).toEqual({
+            id: '1',
+            done: false,
+            rev: 1,
+            updatedBy: 'author',
+            updatedAt: (read.entries as RecordEntry[])[0].updatedAt
+        });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R4 (D4) — THE COUNT OPTION IS FACET NAMES, AND THE WIRE SCHEMA SAYS SO.
+//
+// The engine has always taken `true` (enum) or `{ key, complement }` (boolean) and refused
+// anything else; the model-facing schema declared no type at all, so a model could send
+// `{ key: true }` and learn the truth only from a failed call. The schema is now an
+// unambiguous `oneOf` whose branches are disjoint by JSON type.
+// ---------------------------------------------------------------------------
+describe('records engine — the `count` define option is typed as facet names (R4)', () => {
+    const schema = RECORDS_METADATA.parameters as Record<string, unknown>;
+    const defineCall = (count: unknown) => ({
+        define: {
+            name: 'faceted',
+            fields: [{ key: 'flag', type: 'boolean', ...(count === undefined ? {} : { count }) }]
+        }
+    });
+    const gate = (count: unknown) => () =>
+        resolveToolParameters(schema, defineCall(count), 'model');
+
+    it('accepts the literal `true` on an enum and an object of string names on a boolean', () => {
+        const enumCount = {
+            define: {
+                name: 'faceted',
+                fields: [{ key: 'state', type: 'enum', values: ['open', 'done'], count: true }]
+            }
+        };
+
+        expect(resolveToolParameters(schema, enumCount, 'model')).toEqual(enumCount);
+        expect(resolveToolParameters(schema, defineCall({ key: 'yes', complement: 'no' }), 'model')).toEqual(
+            defineCall({ key: 'yes', complement: 'no' })
+        );
+        // `complement` is optional; `key` is not.
+        expect(resolveToolParameters(schema, defineCall({ key: 'yes' }), 'model')).toEqual(
+            defineCall({ key: 'yes' })
+        );
+    });
+
+    it('rejects a boolean where a facet NAME belongs', () => {
+        // `{ key: true }` was the report's case: the old schema had no type, so only the engine
+        // caught it — after the call. Both branches fail, so `oneOf` reports zero matches.
+        expect(gate({ key: true })).toThrow(
+            '$.define.fields[0].count must match exactly one of the allowed shapes (matched 0).'
+        );
+    });
+
+    it('rejects a non-string complement, an empty name and an unknown property', () => {
+        expect(gate({ key: 'yes', complement: 5 })).toThrow(
+            '$.define.fields[0].count must match exactly one of the allowed shapes (matched 0).'
+        );
+        expect(gate({ key: '' })).toThrow(
+            '$.define.fields[0].count must match exactly one of the allowed shapes (matched 0).'
+        );
+        expect(gate({ key: 'yes', extra: 'no' })).toThrow(
+            '$.define.fields[0].count must match exactly one of the allowed shapes (matched 0).'
+        );
+        // `false` is not the enum facet either: the enum branch admits exactly `true`.
+        expect(gate(false)).toThrow(
+            '$.define.fields[0].count must match exactly one of the allowed shapes (matched 0).'
+        );
+    });
+
+    it('the declaration itself is the documented oneOf', () => {
+        const define = (schema.properties as Record<string, Record<string, unknown>>).define;
+        const fields = define.properties as Record<string, Record<string, unknown>>;
+        const items = fields.fields.items as Record<string, Record<string, unknown>>;
+        const count = (items.properties as Record<string, Record<string, unknown>>).count;
+
+        expect(Object.keys(count).sort()).toEqual(['description', 'oneOf']);
+        expect(count.oneOf).toEqual([
+            {
+                type: 'boolean',
+                enum: [true],
+                description: 'Enum facet: one count per declared value.'
+            },
+            {
+                type: 'object',
+                properties: {
+                    key: {
+                        type: 'string',
+                        minLength: 1,
+                        description: 'The `counts` key for records whose stored value is `true`.'
+                    },
+                    complement: {
+                        type: 'string',
+                        minLength: 1,
+                        description: 'Optional `counts` key for `total` minus the `key` count.'
+                    }
+                },
+                required: ['key'],
+                additionalProperties: false,
+                description: 'Boolean facet: { key, complement? } naming the two output keys.'
+            }
+        ]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R5 (D5) — A WRITE REFUSAL NEVER DISCLOSES A `getOnly` FIELD.
+//
+// `stalePayloadOf` returned the FULL entry whenever it fitted the 8 KiB budget, so a small
+// chapter body (or any `define`d body) rode the refusal that only asked for a retry token.
+// Both refusal families share the helper, so both are covered here, and the legitimate read
+// that is ALLOWED to return the field is pinned beside them.
+// ---------------------------------------------------------------------------
+describe('records engine — a conflict refusal withholds `getOnly` fields (R5)', () => {
+    const seedChapter = async (engine: ReturnType<typeof createRecordEngine>) => {
+        const added = await run(
+            engine,
+            'chapters',
+            { action: 'add', title: 'Opening', summary: 'Cold open', content: 'THE-SECRET-BODY' },
+            'author'
+        );
+
+        return (added.chapter as RecordEntry).id as string;
+    };
+
+    it('guarded-write: the message, the structured entry and the note all exclude the body', async () => {
+        const engine = createRecordEngine();
+        const id = await seedChapter(engine);
+
+        const failure = await expectCode(
+            run(engine, 'chapters', { action: 'update', id, summary: 'Edited' }, 'author'),
+            RECORD_ERROR_CODES.guardedWrite
+        );
+        const details = failure.details as {
+            id: string;
+            projected: boolean;
+            entry: RecordEntry;
+            note: string;
+        };
+
+        // The leak case: the body is far under the 8 KiB budget, so the OLD shape returned it.
+        expect(failure.message.includes('THE-SECRET-BODY')).toBe(false);
+        expect(details.entry).toEqual({
+            id,
+            title: 'Opening',
+            summary: 'Cold open',
+            status: 'planned',
+            rev: 1,
+            updatedBy: 'author',
+            updatedAt: details.entry.updatedAt
+        });
+        expect('content' in details.entry).toBe(false);
+        // The projection is flagged and NAMED, so an absent body reads as withheld, never cleared.
+        expect(details.projected).toBe(true);
+        expect(details.note).toBe('"content"');
+        expect(failure.message).toContain('current: {"id":');
+        expect(failure.message).toContain('(projection: "content" omitted)');
+        // The retry token still rides the refusal.
+        expect(details.entry.rev).toBe(1);
+    });
+
+    it('stale-record: the same body stays out of the message and the structured entry', async () => {
+        const engine = createRecordEngine();
+        const id = await seedChapter(engine);
+
+        // Move the record past the token the caller holds, so the refusal is `stale-record`.
+        await run(engine, 'chapters', { action: 'update', id, summary: 'Moved', expects: [{ id, rev: 1 }] }, 'author');
+
+        const failure = await expectCode(
+            run(engine, 'chapters', { action: 'update', id, title: 'Late', expects: [{ id, rev: 1 }] }, 'author'),
+            RECORD_ERROR_CODES.staleRecord
+        );
+        const details = failure.details as { projected: boolean; entry: RecordEntry };
+
+        expect(failure.message.includes('THE-SECRET-BODY')).toBe(false);
+        expect('content' in details.entry).toBe(false);
+        expect(details.entry.summary).toBe('Moved');
+        expect(details.projected).toBe(true);
+        // `stale-record` has no `note` key: the withheld names are composed into the MESSAGE
+        // (the guarded-write twin is the one that keeps a pinned sentence and puts them in
+        // `details.note`), so the disclosure is asserted where this refusal states it.
+        expect('note' in details).toBe(false);
+        expect(failure.message).toContain('(projection: "content" omitted)');
+    });
+
+    it('a refusal on a collection with no `getOnly` field keeps its exact historic payload', async () => {
+        const engine = createRecordEngine();
+
+        await run(engine, 'tasks', { tasks: [{ text: 'Blind' }] }, 'author');
+
+        const failure = await expectCode(
+            run(engine, 'tasks', { tasks: [{ id: '1', completed: true }] }, 'author'),
+            RECORD_ERROR_CODES.guardedWrite
+        );
+        const details = failure.details as { projected: boolean; entry: RecordEntry };
+
+        // Nothing is withheld, so nothing is flagged: the pre-R5 sentence and entry are intact.
+        expect(details.projected).toBe(false);
+        expect('note' in details).toBe(false);
+        expect(details.entry).toEqual({
+            id: '1',
+            text: 'Blind',
+            completed: false,
+            rev: 1,
+            updatedBy: 'author',
+            updatedAt: details.entry.updatedAt
+        });
+        expect(failure.message).toContain(
+            'current: {"id":"1","text":"Blind","completed":false,"rev":1,"updatedBy":"author",'
+        );
+    });
+
+    it('`ids` still returns the body — for one id and for several', async () => {
+        const engine = createRecordEngine();
+        const first = await seedChapter(engine);
+        const second = await run(
+            engine,
+            'chapters',
+            { action: 'add', title: 'Second', summary: 's', content: 'OTHER-BODY' },
+            'author'
+        );
+
+        const one = await run(engine, 'records', { collection: 'chapters', ids: [first] }, 'author');
+        const several = await run(
+            engine,
+            'records',
+            { collection: 'chapters', ids: [first, (second.chapter as RecordEntry).id as string] },
+            'author'
+        );
+
+        expect((one.entry as RecordEntry).content).toBe('THE-SECRET-BODY');
+        expect((several.entries as RecordEntry[]).map((entry) => entry.content)).toEqual([
+            'THE-SECRET-BODY',
+            'OTHER-BODY'
+        ]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R6 (D6) — `drop` IS AN EXCLUSIVE OPERATION.
+//
+// The drop guard refused the three batch keys and silently ignored every read control, so
+// `drop: true, since: 999` dropped a storeRev-0 collection where the same `since` on any
+// other call is an `invalid-input`. The exhaustive list below is the contract; presence is
+// what counts.
+// ---------------------------------------------------------------------------
+describe('records engine — `drop` is exclusive (R6)', () => {
+    const DROP_MESSAGE =
+        'invalid-input: records "drop" removes a collection on its own; send it without "entries", "remove", "ids", "since", "offset", "limit", "afterId", "where" or "describe".';
+
+    it('refuses every write, feed, page and filter control beside `drop: true`', async () => {
+        const controls: Array<Record<string, unknown>> = [
+            { entries: [] },
+            { remove: [] },
+            { ids: [] },
+            { since: 0 },
+            { offset: 0 },
+            { limit: 1 },
+            { afterId: '0' },
+            { where: {} },
+            { describe: true }
+        ];
+
+        for (const control of controls) {
+            const engine = createRecordEngine();
+
+            await run(engine, 'records', { define: { name: 'temp', fields: [{ key: 'q', type: 'text' }] } }, 'author');
+
+            const failure = await expectCode(
+                run(engine, 'records', { collection: 'temp', drop: true, ...control }, 'author'),
+                RECORD_ERROR_CODES.invalidInput
+            );
+
+            expect(failure.message).toBe(DROP_MESSAGE);
+            // The refusal dropped nothing: the collection is still registered.
+            expect((await run(engine, 'records', {})).collections).toContain('temp');
+        }
+    });
+
+    it('presence, not truthiness: `where`, `describe` and a page control all count', async () => {
+        const engine = createRecordEngine();
+
+        await run(engine, 'records', { define: { name: 'temp', fields: [{ key: 'q', type: 'text' }] } }, 'author');
+
+        // `describe: false` is still a sent control: the drop answer has no definition to shape.
+        const described = await expectCode(
+            run(engine, 'records', { collection: 'temp', drop: true, describe: false }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(described.message).toBe(DROP_MESSAGE);
+
+        // An empty filter object is a filter.
+        const filtered = await expectCode(
+            run(engine, 'records', { collection: 'temp', drop: true, where: {} }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(filtered.message).toBe(DROP_MESSAGE);
+
+        // `offset: 0` is the default page start, and it is still a control beside a drop.
+        const paged = await expectCode(
+            run(engine, 'records', { collection: 'temp', drop: true, offset: 0 }, 'author'),
+            RECORD_ERROR_CODES.invalidInput
+        );
+
+        expect(paged.message).toBe(DROP_MESSAGE);
+
+        // And the bare call still succeeds, so the guard is not a blanket refusal of `drop`.
+        expect((await run(engine, 'records', { collection: 'temp', drop: true }, 'author')).dropped).toBe(true);
+    });
+
+    it('leaves the built-in and non-empty refusals exactly as they were', async () => {
+        const engine = createRecordEngine();
+
+        const builtin = await expectCode(
+            run(engine, 'records', { collection: 'tasks', drop: true }, 'author'),
+            RECORD_ERROR_CODES.collectionPermanent
+        );
+
+        expect(builtin.message).toBe(
+            'collection-permanent: records cannot drop "tasks": it is a built-in collection and is permanent.'
+        );
+
+        await run(engine, 'records', { define: { name: 'temp', fields: [{ key: 'q', type: 'text' }] } }, 'author');
+        await run(engine, 'records', { collection: 'temp', entries: [{ q: 'x' }] }, 'author');
+
+        const nonEmpty = await expectCode(
+            run(engine, 'records', { collection: 'temp', drop: true }, 'author'),
+            RECORD_ERROR_CODES.collectionNotEmpty
+        );
+
+        expect(nonEmpty.message).toBe(
+            'collection-not-empty: records cannot drop "temp": it still holds 1 record. Remove them first — dropping a non-empty collection would delete history.'
+        );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// R7 (D7) — `getOnly` IS VALID ONLY ON `text`/`strings`, AND A DEFINE SAYS SO.
+//
+// The runtime restriction already existed; what was silent was the DOCUMENTATION (the model
+// was told nothing about which types may carry it). The define-time refusal is pinned here so
+// the documented rule and the enforced one cannot part ways; the restore-side refusal is
+// pinned above (the `legacy` fixture).
+// ---------------------------------------------------------------------------
+describe('records engine — `getOnly` is a text/strings option (R7)', () => {
+    it('refuses `getOnly` on a boolean, an integer and an enum field', async () => {
+        const engine = createRecordEngine();
+
+        for (const field of [
+            { key: 'flag', type: 'boolean', getOnly: true },
+            { key: 'rank', type: 'integer', getOnly: true },
+            { key: 'kind', type: 'enum', values: ['a'], getOnly: true }
+        ]) {
+            const failure = await expectCode(
+                run(engine, 'records', { define: { name: 'bad', fields: [field] } }, 'author'),
+                RECORD_ERROR_CODES.definitionInvalid
+            );
+
+            expect(failure.message).toBe(
+                'definition-invalid: records "define".fields[0].getOnly is only valid on a text or strings field.'
+            );
+        }
+
+        // Nothing was registered by the refused defines.
+        expect((await run(engine, 'records', {})).collections).toEqual([
+            'chapters',
+            'locations',
+            'profiles',
+            'tasks'
+        ]);
     });
 });

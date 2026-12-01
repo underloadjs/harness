@@ -300,6 +300,12 @@ export type HarnessPresetRecord = {
     tools: string[];
     environmentTools?: string[];
     agentModels?: Record<string, string>;
+    // THE HARNESS-WIDE DEFAULT MODEL (T6). Optional and additive: a document without the
+    // field restores with no key, so every row and frozen session saved before T6 comes
+    // back byte-identically, and a harness that cleared its default writes no empty string.
+    // Executable in the same sense as `agentModels`: `presetFromRecord` hands it back to the
+    // factory, which builds every un-overridden member from it.
+    defaultModel?: string;
     // Per-agent instruction overrides (T3 editable configuration). Optional and
     // additive: a document without the field restores exactly as before.
     agentInstructions?: Record<string, string>;
@@ -838,6 +844,22 @@ const readDescriptor = (value: unknown, label: string): HarnessDescriptor => {
 
     const agentModels =
         record.agentModels === undefined ? undefined : readStringMap(record.agentModels, `${label}.agentModels`);
+
+    // T6: the harness-wide default. Optional and additive; a blank stored value is refused
+    // rather than silently treated as "no default", because the server never writes one and
+    // an inherited baseline of "" would make every un-overridden member fall through to the
+    // session model with no record of the corruption.
+    const defaultModel =
+        record.defaultModel === undefined
+            ? undefined
+            : (() => {
+                  const text = requireString(record.defaultModel, `${label}.defaultModel`).trim();
+
+                  if (text.length === 0) throw new TypeError(`${label}.defaultModel must not be blank.`);
+
+                  return text;
+              })();
+
     const agentInstructions =
         record.agentInstructions === undefined
             ? undefined
@@ -875,6 +897,9 @@ const readDescriptor = (value: unknown, label: string): HarnessDescriptor => {
             ? {}
             : { coreTools: requireStringArray(record.coreTools, `${label}.coreTools`) }),
         ...(agentModels === undefined ? {} : { agentModels }),
+        // T6: absent stays absent, so a document saved before the harness default existed
+        // round-trips byte-identically.
+        ...(defaultModel === undefined ? {} : { defaultModel }),
         ...(agentInstructions === undefined ? {} : { agentInstructions }),
         ...(agentColors === undefined ? {} : { agentColors }),
         // U6: absent stays absent, so a pre-U6 frozen definition round-trips byte-identically.
@@ -960,6 +985,20 @@ const readPresetRecord = (value: unknown, label: string): HarnessPresetRecord =>
     const agentModels =
         record.agentModels === undefined ? undefined : readStringMap(record.agentModels, `${label}.agentModels`);
 
+    // T6: replay the saved harness-wide default. Same optional/additive rule as the maps
+    // below; a blank value is refused rather than silently meaning "no default", because the
+    // server never writes one and a lost baseline would move every un-overridden agent.
+    const defaultModel =
+        record.defaultModel === undefined
+            ? undefined
+            : (() => {
+                  const text = requireString(record.defaultModel, `${label}.defaultModel`).trim();
+
+                  if (text.length === 0) throw new TypeError(`${label}.defaultModel must not be blank.`);
+
+                  return text;
+              })();
+
     // T3: a saved instruction override is part of the harness's executable state, so
     // it is restored exactly like the model map (and an older document without the
     // field restores unchanged).
@@ -1010,6 +1049,9 @@ const readPresetRecord = (value: unknown, label: string): HarnessPresetRecord =>
             ? {}
             : { environmentTools: requireStringArray(record.environmentTools, `${label}.environmentTools`) }),
         ...(agentModels === undefined ? {} : { agentModels }),
+        // T6: absent stays absent, so a document saved before the harness default existed
+        // round-trips byte-identically.
+        ...(defaultModel === undefined ? {} : { defaultModel }),
         ...(agentInstructions === undefined ? {} : { agentInstructions }),
         ...(agentColors === undefined ? {} : { agentColors }),
         ...(customAgents === undefined ? {} : { customAgents }),

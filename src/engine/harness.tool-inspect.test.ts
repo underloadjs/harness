@@ -217,7 +217,7 @@ describe('registry inspection bounds (D1/D2)', () => {
         deliverExact(details);
 
         // Shipped tools whose details row already fit stay whole too: the largest row in
-        // the whole catalogue is `records` at 24,817 payload bytes, under the 32,768-byte
+        // the whole catalogue is `records` at 27,206 payload bytes, under the 32,768-byte
         // delivery cap, and it must not grow a `parameters` marker it never needed.
         const shipped = harness({ agents: { writer: brain() } });
         const records = await shipped.executeTool('toolManage', {
@@ -229,7 +229,20 @@ describe('registry inspection bounds (D1/D2)', () => {
             shipped.runtime.manageTool(undefined, { operation: 'details', name: 'records' })
         );
         expect(records).not.toHaveProperty('fieldsWithheld');
-        expect(wireBytes(records)).toBe(24817);
+        // T5 (2026-12-01, records defects D1-D7): +1,803 — the `records` row's own entry
+        // description (+39, the `required` + `default` sentence) plus its schema leg
+        // (+1,764: the typed `count` `oneOf`, the `required`/`default` and `getOnly`
+        // wording, and `drop`'s exclusive-operation rule). 24,817 -> 26,620.
+        // T11 (2026-12-01, D2 wording review): +586 = +446 (the row's `since` PARAMETER
+        // description now defines `oldestAvailableRev` as the RESUME FLOOR — the oldest
+        // retained event, or the collection's `storeRev` when the window is EMPTY — instead
+        // of only "the oldest revision the retained window holds", and says the value is "a
+        // legal `since`" rather than "you are current": `since` is exclusive at the floor, so
+        // a non-empty window's floor resumes one event late) + 140 (the same correction in the
+        // row's own entry description, which repeats the claim). 26,620 -> 27,206, re-probed
+        // deterministically with `Temp/t11/probe-inspect.ts`. The row is still under the
+        // delivery cap, which is the property this assertion protects.
+        expect(wireBytes(records)).toBe(27206);
         deliverExact(records);
 
         // `source` is the same contract: a small captured revision is returned as-is.

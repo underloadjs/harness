@@ -66,7 +66,13 @@ export const describeAgents = (profiles: readonly AgentProfile[]): AgentDescript
 //
 // `agentModels` (R9) is emitted only when at least one agent has an override, so
 // every existing card keeps its exact descriptor shape. It is the OVERRIDE map,
-// not the effective one: an agent it omits uses the session's model.
+// not the effective one: an agent it omits uses `defaultModel` and then the
+// session's model.
+//
+// `defaultModel` (T6) is the harness-wide inherited baseline. It is emitted only when
+// SET, under the same non-empty omission rule as the maps below, so an unconfigured
+// card keeps its pre-T6 descriptor shape. It is a baseline, not an effective map: an
+// agent named by `agentModels` still runs its explicit override.
 //
 // `agentColors` (R2) follows the identical rule for the identical reason: the map of
 // explicitly configured swatches, emitted only when the harness configures at least
@@ -105,6 +111,10 @@ export const describeHarness = (
         ...(Object.keys(preset.agentModels ?? {}).length > 0
             ? { agentModels: { ...preset.agentModels } }
             : {}),
+        // T6: the harness-wide default, present only when configured. The descriptor is the
+        // frozen definition a session stores, so a restored session reads the value it was
+        // created with rather than the live registry entry.
+        ...(preset.defaultModel === undefined ? {} : { defaultModel: preset.defaultModel }),
         // T3: the instruction OVERRIDE map, emitted only when the harness actually
         // overrides something — exactly the `agentModels` rule, so a card that
         // changes nothing keeps its pre-T3 shape. It is the OVERRIDE map, not the
