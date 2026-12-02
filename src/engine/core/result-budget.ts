@@ -162,6 +162,12 @@
 // public measure (./command-builtins.ts and ./index.ts import it by name).
 import { modelPayloadBytes, utf8ByteLength } from './payload-bytes';
 
+// C5 (2026-12-02) — the batch raise below is DERIVED from the validator's own limits
+// (10 questions x 4,000 answer units), so a change to `ACTION_REQUEST_LIMITS` moves the
+// budget with it instead of silently leaving a legal batch un-deliverable. `./action.ts`
+// imports only `../util` and types, so this is a leaf dependency and cannot cycle.
+import { ACTION_REQUEST_LIMITS } from './action';
+
 export { modelPayloadBytes, utf8ByteLength };
 
 // The convention every model-facing byte budget in this package converts with. The
@@ -250,24 +256,42 @@ export const MODEL_TOOL_RESULT_BUDGET_BYTES =
 export const MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES =
     MODEL_TOOL_RESULTS_PER_TURN_BUDGET_TOKENS * MODEL_TOKEN_BYTES;
 
-// THE ONE PER-CALL RAISE (T1 2026-12-02): a batch `actionRequest` result.
+// THE ONE PER-CALL RAISE (T1 2026-12-02, re-sized C5 2026-12-02): a batch
+// `actionRequest` result.
 //
 // WHY THE DEFAULT CAP CANNOT HOLD IT. `actionRequest` may ask up to 10 questions in
-// one call, each answer custom text of up to 4,000 characters (the same per-choice
-// bound a single answer has always had), and the whole batch is delivered as ONE JSON
-// document `{ answers: [...] }`. Ten full custom answers are ~41 KB of text (~42 KB of
-// payload after JSON escaping), which the 32 KiB per-result cap would REFUSE outright:
-// a JSON document is never cut (F-CUTTER), so the model would lose every answer it
-// asked for — including the 9 short ones — precisely when its batch succeeded.
+// one call, each answer custom text of up to 4,000 UTF-16 code units (the same
+// per-choice bound a single answer has always had), and the whole batch is delivered
+// as ONE JSON document `{ answers: [...] }`. Ten full ASCII answers are ~41 KB of
+// payload — above the 32 KiB per-result cap — so the raise has to exist.
 //
-// WHY 64 KiB IS ENOUGH AND STILL SMALL. 64 KiB is ~16k tokens, i.e. 8% of the
-// shipped 200k-token window, and it is BELOW the 96 KiB per-turn aggregate, so ONE
-// full batch plus one ordinary full result still fits a turn. The raise is applied
-// ONLY to a recognised batch result (`call.name === 'actionRequest'` + a root
-// `answers` array), through `ToolResultTurnBudget.commit({ budgetBytes })`; every
-// other tool keeps the 32 KiB default, and the per-turn aggregate is unchanged and
-// still enforced.
-export const ACTION_BATCH_RESULT_BUDGET_BYTES = 64 * 1024;
+// WHY 64 KiB WAS WRONG (C5). The budget is charged in MODEL PAYLOAD BYTES: the
+// document is itself a JSON string, so its quotes and the answer text's escapes are
+// charged again (./payload-bytes.ts). A legal answer is bounded in UTF-16 CODE UNITS,
+// and the worst legal unit serializes to SEVEN bytes: a NUL (or a lone surrogate)
+// becomes `\u0000` inside the document — six characters — whose backslash is escaped
+// once more, so 1 + 5 + 1 = 7. A legal batch can therefore reach
+//   10 answers x 4,000 units x 7 bytes = 280,000 payload bytes,
+// and the reviewer's 2,000-emoji answer (exactly 4,000 legal units) already costs
+// ~81 KB, over 64 KiB. A JSON document is REFUSED rather than cut (F-CUTTER), so that
+// size error discarded EVERY answer of a batch that was legal. The constant is now
+// DERIVED from the same limits the validator enforces, plus an envelope allowance for
+// the ten `{ index, requestId, answeredBy, choice }` wrappers (measured: 1,297 bytes
+// for the worst case), so the two numbers cannot drift apart.
+//
+// CONSEQUENCE, stated rather than discovered later: a pathological-but-legal batch can
+// put ~281 KB of payload in ONE result (~70k tokens). That is the honest price of "a
+// legal batch is never refused"; the alternative loses ten valid answers to keep a
+// byte count small. The per-turn aggregate is not allowed to re-refuse it — see
+// `createToolResultTurnBudget`'s `commit`.
+const ACTION_BATCH_ANSWER_WORST_CASE_PAYLOAD_BYTES = 7;
+const ACTION_BATCH_RESULT_ENVELOPE_BYTES = 2 * 1024;
+
+export const ACTION_BATCH_RESULT_BUDGET_BYTES =
+    ACTION_REQUEST_LIMITS.questionsMax *
+        ACTION_REQUEST_LIMITS.customTextMax *
+        ACTION_BATCH_ANSWER_WORST_CASE_PAYLOAD_BYTES +
+    ACTION_BATCH_RESULT_ENVELOPE_BYTES;
 
 // The two budgets for a window the operator configured differently, sized from the
 // same shares the shipped defaults use. A host whose model has a 32k window gets
@@ -863,6 +887,13 @@ export type ToolResultTurnBudget = {
      * comes back as the refusal, and the ledger books the REFUSAL's bytes, never the
      * discarded document's. A refusal never takes an aggregate spill: the document is
      * already gone, and re-cutting the sentence that says so would bury it.
+     *
+     * A RAISED per-result cap (`options.budgetBytes` ABOVE this ledger's default) is
+     * never spilled to the turn's remaining headroom (C5, 2026-12-02). The raise is the
+     * caller's proof that the value is legally bounded, and a JSON document spilled
+     * below its legal worst case would be REFUSED whole — the aggregate would destroy a
+     * batch the per-result cap already accepted. The raised value is still booked at
+     * full size, so every LATER result of the turn sees no headroom and spills as usual.
      */
     commit(
         content: string,
@@ -914,7 +945,19 @@ export const createToolResultTurnBudget = (
                 return capped;
             }
 
-            if (aggregate === 0 || committed + size <= aggregate) {
+            // C5 (2026-12-02) — AN EXPLICIT RAISE IS NEVER SPILLED. A caller that raises
+            // the per-result cap has already proven the value is legally bounded
+            // (`ACTION_BATCH_RESULT_BUDGET_BYTES` covers any legal batch — see its
+            // comment). Spilling it to the turn's headroom would hand `boundWithReason`
+            // a budget BELOW that worst case, and a JSON document under such a budget is
+            // REFUSED: the aggregate would then discard every answer of a legal batch,
+            // the exact defect C5 fixes. The raised value is still BOOKED at its full
+            // size, so every later result in the turn sees no headroom and spills
+            // exactly as before; the aggregate stays a soft bound (limitation 3 above),
+            // exceeded by at most one raised result per turn.
+            const raised = requested > perResult;
+
+            if (aggregate === 0 || raised || committed + size <= aggregate) {
                 committed += size;
 
                 return capped;

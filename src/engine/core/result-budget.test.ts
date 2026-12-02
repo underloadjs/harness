@@ -47,7 +47,10 @@ import {
 // explicitly, and that list does not mention them yet. The follow-up (a two-line edit in
 // `src/harness.ts`, a file this worker does not own) is reported rather than made here.
 import { modelPayloadBytes } from './payload-bytes';
-import { toolResultBudgetsForContextTokens } from './result-budget';
+import {
+    ACTION_BATCH_RESULT_BUDGET_BYTES,
+    toolResultBudgetsForContextTokens
+} from './result-budget';
 
 // One envelope, parsed. The shape is a contract: a model may read it and a host may
 // render it, so the key set is asserted, not assumed.
@@ -812,5 +815,71 @@ describe('createToolResultTurnBudget', () => {
         // 986 + 411: still INSIDE the 1,400-byte window, and every call has exactly one
         // answer — the pairing rule holds with nothing dropped.
         expect(turn.committedBytes()).toBe(1_397);
+    });
+});
+
+// C5 (2026-12-02) — the batch `actionRequest` raise, re-sized from a 64 KiB literal to
+// the provable worst case of a LEGAL batch. The defect it closes: a legal answer is
+// bounded in UTF-16 CODE UNITS while this budget is charged in JSON-escaped payload
+// bytes, so ten 2,000-emoji answers (exactly 4,000 legal units each) cost ~81 KB and a
+// ten-NUL answer costs ~281 KB — both were REFUSED whole by the old cap.
+describe('the batch actionRequest raise (C5)', () => {
+    // The worst LEGAL batch in the payload currency: 10 custom answers at the 4,000
+    // UTF-16-unit ceiling, every unit a NUL. A NUL serializes to `\u0000` inside the
+    // document (six characters) and the document is itself a JSON string, so its
+    // backslash is escaped once more: SEVEN payload bytes per unit.
+    const worstCaseDocument = JSON.stringify({
+        answers: Array.from({ length: 10 }, (_, index) => ({
+            index: index + 1,
+            requestId: `request-1755000000000-${index + 1}`,
+            answeredBy: 'owner',
+            choice: { kind: 'custom', text: '\u0000'.repeat(4_000) }
+        }))
+    });
+
+    it('is derived from the batch limits and covers the worst legal document', () => {
+        // 10 questions x 4,000 units x 7 payload bytes + the 2 KiB envelope allowance.
+        expect(ACTION_BATCH_RESULT_BUDGET_BYTES).toBe(282_048);
+        expect(modelPayloadBytes(worstCaseDocument)).toBe(281_297);
+
+        expect(boundToolResult(worstCaseDocument, ACTION_BATCH_RESULT_BUDGET_BYTES)).toEqual({
+            content: worstCaseDocument,
+            truncated: false,
+            originalBytes: 241_095
+        });
+    });
+
+    it('delivers a raised result past the aggregate instead of refusing it', () => {
+        // The document is far above the 96 KiB aggregate. Without the C5 rule the ledger
+        // would spill it to the remaining headroom, and a JSON document under a smaller
+        // budget is REFUSED — so the aggregate would discard every answer of a legal
+        // batch. The aggregate-sized budget is shown to refuse it; the raised commit
+        // delivers it.
+        expect(modelPayloadBytes(worstCaseDocument)).toBeGreaterThan(
+            MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES
+        );
+        expect(
+            boundToolResult(worstCaseDocument, MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES).rejected?.reason
+        ).toBe('oversized-json');
+
+        const turn = createToolResultTurnBudget();
+        const raised = turn.commit(worstCaseDocument, {
+            budgetBytes: ACTION_BATCH_RESULT_BUDGET_BYTES
+        });
+
+        expect(raised).toEqual({
+            content: worstCaseDocument,
+            truncated: false,
+            originalBytes: 241_095
+        });
+        // Booked at its FULL size, so the turn has nothing left for later results…
+        expect(turn.committedBytes()).toBe(281_297);
+
+        // …which then spill through the ordinary 512-byte floor, exactly as before C5.
+        const after = turn.commit('t'.repeat(3_000), { source: { name: 'tail', callId: 't3' } });
+        expect(after.truncated).toBe(true);
+        expect(envelopeOf(after.content).budgetBytes).toBe(512);
+        expect(modelPayloadBytes(after.content)).toBe(501);
+        expect(turn.committedBytes()).toBe(281_798);
     });
 });

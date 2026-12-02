@@ -178,8 +178,25 @@ describe('metadata: actionRequest', () => {
 
     it('pins the description that tells the model how to batch', () => {
         expect(ACTION_REQUEST_METADATA.description).toBe(
-            'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself.'
+            'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run\'s question may be answered automatically by an owner fork (an LLM reading that owner\'s history); such an answer is real, and `answeredBy: "auto"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then.'
         );
+
+        // D2 — the model must be told that an automatic owner fork is a real answer and
+        // how the result identifies it.
+        expect(ACTION_REQUEST_METADATA.description).toContain(
+            'answered automatically by an owner fork (an LLM reading that owner\'s history)'
+        );
+        expect(ACTION_REQUEST_METADATA.description).toContain('`answeredBy: "auto"`');
+
+        // D4 — no clock, no promised expiry: the settlement doors are named instead.
+        // (`deadline`, not `timeout`: the description must not contain "time", or a
+        // {"tags":["time"]} discovery query would enable actionRequest — see
+        // src/server/api.test.ts's recorded toolRequest case.)
+        expect(ACTION_REQUEST_METADATA.description).toContain('no deadline and no clock');
+        expect(ACTION_REQUEST_METADATA.description).toContain(
+            'settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown'
+        );
+        expect(ACTION_REQUEST_METADATA.description).toContain('the run stays paused until then');
 
         const questions = (ACTION_REQUEST_METADATA.parameters as Schema).properties!
             .questions!;

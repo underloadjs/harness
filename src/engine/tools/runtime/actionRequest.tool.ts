@@ -10,10 +10,22 @@ export const ACTION_REQUEST_NAME = 'actionRequest';
 // and the owner can ALWAYS answer with free text; there is deliberately no
 // `allowCustom` argument for the model to switch off. The description states the
 // recommendation contract because the model reads the description, not this file.
+//
+// D2/D4 (2026-12-02) — two runtime facts the MODEL must know, so they live in the
+// description rather than only in the docs:
+//   - a child/delegated run's question can be answered by an automatic owner fork
+//     (an LLM), and `answeredBy: "auto"` says so;
+//   - there is NO timeout. A pending question is settled only by an owner answer,
+//     `toolCancel`, an abort, the end of the run, or session teardown, so waiting
+//     for a clock is waiting forever. The model-facing sentence deliberately avoids
+//     the substring "time" (e.g. "timeout"): discovery scores a name/description
+//     substring hit, and the recorded toolRequest discovery case in
+//     src/server/api.test.ts pins that a `{"tags":["time"]}` query must NOT enable
+//     actionRequest. Say "no deadline and no clock" instead.
 export const ACTION_REQUEST_METADATA: CoreToolMetadata = {
     name: ACTION_REQUEST_NAME,
     description:
-        'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself.',
+        'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run\'s question may be answered automatically by an owner fork (an LLM reading that owner\'s history); such an answer is real, and `answeredBy: "auto"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then.',
     tags: ['question', 'ask', 'clarify', 'owner', 'user', 'choice', 'interaction'],
     // R9-R11 demand discovery: searchable, so the model finds it through toolRequest
     // and enables it for this session instead of seeing it declared on every request.

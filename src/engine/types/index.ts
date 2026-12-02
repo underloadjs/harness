@@ -2039,8 +2039,11 @@ export type HarnessActionQuestion = {
 // ONE compact answer inside a batch result. Same identity and answer fields as
 // HarnessActionResult, WITHOUT the option description: a batch of 10 answers is
 // delivered as ONE tool result, and repeating 10 descriptions would spend the
-// model's result budget on prose the model never acted on.
+// model's result budget on prose the model never acted on. `index` is 1-based and
+// matches the directive's `Question <n>` numbers, so the answer maps to
+// `questions[index - 1]` even if a provider ever reorders the array.
 export type HarnessActionBatchAnswer = {
+    index: number;
     requestId: string;
     answeredBy: 'owner' | 'auto';
     choice:
@@ -2049,7 +2052,8 @@ export type HarnessActionBatchAnswer = {
 };
 
 // The tool result of a BATCH `actionRequest` call: one answer per input question,
-// in the SAME ORDER as `questions[]`, with no question text and no descriptions.
+// in the SAME ORDER as `questions[]`, each with its 1-based `index`, with no
+// question text and no descriptions.
 export type HarnessActionBatchResult = {
     answers: HarnessActionBatchAnswer[];
 };

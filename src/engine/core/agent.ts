@@ -1944,8 +1944,9 @@ const createAgent = (
             // own creating call is seeded with the self-describing marker rather than the non-success
             // placeholder. For an autoanswer branch this id belongs to the REQUESTER's transcript, not to
             // the owner transcript materialized here, so it matches nothing and every pending call keeps
-            // its placeholder — the runtime replaces this seed with `incorporateBranchHistory` anyway,
-            // which names no self call at all. A plain `Agent.fork()` names no id and is unchanged.
+            // its placeholder — the runtime replaces this seed with an owner-only
+            // `materializeBranchHistory` (D2 2026-12-02), which names no self call at all. A plain
+            // `Agent.fork()` names no id and is unchanged.
             ...(options.callId !== undefined ? { selfCallId: options.callId } : {})
         });
 

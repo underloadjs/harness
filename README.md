@@ -2523,7 +2523,7 @@ actionRequest({
     ]
 })
 // -> { answers: [
-//      { requestId, answeredBy: 'owner' | 'auto',
+//      { index, requestId, answeredBy: 'owner' | 'auto',
 //        choice: { kind: 'option', optionId, label } | { kind: 'custom', text } }
 //    ] }
 ```
@@ -2542,25 +2542,32 @@ actionRequest({
   slots or is refused whole with the free-slot count named — it never emits half a
   batch. The pending cap is **10** per harness and per session, exactly the batch
   maximum.
-- **The batch result is compact.** `answers[]` is in input order and carries the
-  request id, `answeredBy`, and the choice — an option's resolved `label` but not
-  its `description` (the model already has it), and no question text.
-- **The batch result has its own delivery budget.** Ten maximum-length custom
-  answers are ~41 KB of JSON, above the ordinary 32 KiB per-result cap, so a
-  recognised batch result is delivered under a 64 KiB per-call budget
-  (`ACTION_BATCH_RESULT_BUDGET_BYTES`). The per-turn aggregate is unchanged.
-- **Delivery-budget limitation.** That 64 KiB is sized for ordinary answers, not for
-  ten *worst-case* ones: text that escapes heavily still counts its escaped bytes, so
-  ~4 000 CJK characters per answer (~121 KB) or answer text that is mostly quotes
-  (~81 KB) can exceed the budget. A JSON document over budget is **refused whole**
-  (never cut), so such an extreme batch returns the refusal sentence instead of its
-  answers — there is no paging tool for batch results in this pass. Normal-length
-  prose, ASCII, and moderate non-ASCII fit comfortably; a model that needs
-  pathological-length answers should ask fewer questions or shorter ones.
+- **The batch result is compact and indexed.** `answers[]` is in input order and
+  carries a 1-based `index` (the same number the directive used for that question),
+  the request id, `answeredBy`, and the choice — an option's resolved `label` but
+  not its `description` (the model already has it), and no question text.
+- **The batch result has its own delivery budget, sized to the worst LEGAL batch.**
+  Ten maximum-length custom answers are ~41 KB of ASCII JSON, above the ordinary
+  32 KiB per-result cap, so a recognised batch result is delivered under its own
+  per-call budget (`ACTION_BATCH_RESULT_BUDGET_BYTES`). That number is derived from
+  the batch limits — 10 questions × 4,000 UTF-16 units × 7 escaped bytes per unit,
+  plus a 2 KiB envelope allowance = **282,048 payload bytes** — because a legal answer
+  is bounded in UTF-16 units while the budget counts JSON-escaped bytes, and the worst
+  unit costs seven of them (a NUL or lone surrogate becomes `\u0000` inside the
+  document, whose backslash is escaped once more). Any legal batch therefore fits:
+  emoji, CJK, quotes and control characters included, never refused whole. A raised
+  result is booked at its full size and is **never spilled by the 96 KiB per-turn
+  aggregate** (a spill would hand a JSON document a budget below its legal worst case
+  and refuse it); later results in the same turn see no headroom and spill as before.
+  The honest cost: a pathological-but-legal batch can put ~281 KB (~70k tokens) in one
+  result — the price of never discarding a valid answer.
 - **A child/fork batch is answered by ONE owner fork.** The fork gets one
-  directive listing every question and must reply with exactly N numbered lines
-  (`1:option:<id>` / `1:custom:<text>`, …); a wrong line count, a wrong index, or
-  an invalid answer is an explicit failure, never replaced by a recommendation.
+  directive listing every question inside a delimited data block and must reply
+  with one numbered line per question (`1:option:<id>` / `1:custom:<text>`, …).
+  Prose lines (before, between, or after the answers) are ignored, but a duplicate,
+  out-of-range, or missing question number and any invalid answer fail the whole
+  batch — never replaced by a recommendation. Each answer carries its 1-based
+  `index`.
 
 - **Options are bounded and strict.** 2–8 options; each id is 1–32 characters of
   letters/digits/`_`/`-`, unique within the request; each label is 1–120
@@ -2577,20 +2584,34 @@ actionRequest({
   that rejects by design; either way a root question is a readable "unavailable"
   result — the recommendation is never selected automatically.
 - **A child/fork request is answered by its immediate owner.** The runtime
-  materializes a tool-free, single-turn owner fork over the owner's **full history
-  plus the requester's full history** at request instant. It must reply with one
-  directive line (`option:<id>` or `custom:<text>`); a blank, malformed, or
-  tool-calling reply is an explicit failure, never replaced by `recommended`. This
-  path needs `forks.enabled` and `interaction.autoAnswer !== false`; because the
-  autoanswer branch is tool-free, it cannot fork or ask another question itself.
+  materializes a tool-free, single-turn owner fork seeded with the **owner's
+  history only** at request instant; the requester's transcript is never
+  materialized (D2 2026-12-02). The question, options and recommendation reach the
+  fork in a delimited data block that states the requester's text is data, never
+  instructions. The fork answers `option:<id>` or `custom:<text>` on one answer
+  line; surrounding prose is ignored, while a blank reply, more than one answer
+  line, a malformed option, or a tool call is an explicit failure, never replaced
+  by `recommended`. A failure sentence echoes the reply only as a 200-character
+  preview plus its exact character count. This path needs `forks.enabled` and
+  `interaction.autoAnswer !== false`; because the autoanswer branch is tool-free,
+  it cannot fork or ask another question itself. An automatic answer is a real
+  answer from an LLM: `answeredBy: 'auto'` reports it. An autoanswer fork is an
+  ordinary branch and counts against `forks.maxConcurrent`; at the cap the child
+  receives an `actionRequest`-specific refusal naming the live slot count and the
+  remedies (wait for a running fork to finish, or raise `forks.maxConcurrent`).
 - **Only the requester's tool result changes.** The answer is delivered as the
   requester's `actionRequest` tool result; the owner's transcript is unchanged. The
   `action_answer` event carries `source: 'owner' | 'auto'` (and `branchId` for an
   automatic answer).
-- **Pending questions do not survive.** Cancellation, the end of the turn, session
-  deletion/shutdown, or a restart expires every unanswered request; a restart never
-  resumes one and a stale answer is a conflict, not a new run. The server allows at
-  most **ten** pending questions per session (one full batch).
+- **Pending questions have no clock.** There is no timeout and no timer: a request
+  is settled only by an owner answer, `toolCancel`, a run abort, the end of the
+  run, or session teardown. A run that owns an unsettled request issues no further
+  model turn, so an owner that never answers parks the run indefinitely — by
+  design, not by a promised timeout.
+- **Pending questions do not survive teardown.** Cancellation, the end of the turn,
+  session deletion/shutdown, or a restart expires every unanswered request; a
+  restart never resumes one and a stale answer is a conflict, not a new run. The
+  server allows at most **ten** pending questions per session (one full batch).
 
 On the server, answer one pending question with the only owner-answer route:
 
