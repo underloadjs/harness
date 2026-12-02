@@ -4,6 +4,9 @@
 //   - wire names are `actionRequest` and `threadFork`;
 //   - actionRequest advertises 2-8 unique options, a recommended id, and NO
 //     allowCustom model argument;
+//   - actionRequest also advertises the BATCH form: a `questions` array of 1-10
+//     entries, each shaped exactly like the single form, with a top-level `anyOf`
+//     and NO top-level `required` (neither form may be forced);
 //   - threadFork requires a non-empty input, an optional 120-char label, and an
 //     optional caller-set branch clock (no schema default — "omit it" means no limit);
 //   - both are CONDITIONAL core tools, so coreToolMetadata() (the
@@ -21,6 +24,8 @@ import { ACTION_REQUEST_LIMITS } from './action';
 
 type Schema = {
     type?: string;
+    description?: string;
+    anyOf?: unknown[];
     properties?: Record<string, Schema>;
     required?: string[];
     additionalProperties?: boolean;
@@ -48,14 +53,26 @@ describe('metadata: actionRequest', () => {
         ]);
     });
 
-    it('advertises the bounded question/options/recommended schema and no allowCustom', () => {
+    it('advertises both forms: the single question/options/recommended keys and a 1-10 questions batch', () => {
         const schema = ACTION_REQUEST_METADATA.parameters as Schema;
         const properties = schema.properties!;
 
         expect(schema.type).toBe('object');
-        expect(schema.required).toEqual(['question', 'recommended', 'options']);
+        // NEITHER form may be forced: `required` is absent and the exactly-one-form
+        // rule is the top-level `anyOf`. The runtime parser (core/action.ts) is the
+        // authority; this keyword is what a schema-aware provider reads.
+        expect('required' in schema).toBe(false);
+        expect((schema as Record<string, unknown>).anyOf).toEqual([
+            { required: ['questions'] },
+            { required: ['question', 'recommended', 'options'] }
+        ]);
         expect(schema.additionalProperties).toBe(false);
-        expect(Object.keys(properties)).toEqual(['question', 'recommended', 'options']);
+        expect(Object.keys(properties)).toEqual([
+            'question',
+            'recommended',
+            'options',
+            'questions'
+        ]);
 
         expect(properties.question).toMatchObject({
             type: 'string',
@@ -93,8 +110,82 @@ describe('metadata: actionRequest', () => {
             maxLength: ACTION_REQUEST_LIMITS.optionDescriptionMax
         });
 
-        // There is no model-facing switch for free text.
+        // THE BATCH FORM: 1-10 entries, each the SAME object shape as the single form
+        // (its own required set and closed property list).
+        expect(properties.questions).toMatchObject({
+            type: 'array',
+            minItems: ACTION_REQUEST_LIMITS.questionsMin,
+            maxItems: ACTION_REQUEST_LIMITS.questionsMax
+        });
+
+        const entry = properties.questions.items!;
+        expect(entry.type).toBe('object');
+        expect(entry.required).toEqual(['question', 'recommended', 'options']);
+        expect(entry.additionalProperties).toBe(false);
+        expect(Object.keys(entry.properties!)).toEqual([
+            'question',
+            'recommended',
+            'options'
+        ]);
+        expect(entry.properties!.question).toMatchObject({
+            type: 'string',
+            minLength: 1,
+            maxLength: ACTION_REQUEST_LIMITS.question
+        });
+        expect(entry.properties!.recommended).toMatchObject({
+            type: 'string',
+            minLength: ACTION_REQUEST_LIMITS.optionIdMin,
+            maxLength: ACTION_REQUEST_LIMITS.optionIdMax,
+            pattern: '^[A-Za-z0-9_-]+$'
+        });
+        expect(entry.properties!.options).toMatchObject({
+            type: 'array',
+            minItems: ACTION_REQUEST_LIMITS.optionsMin,
+            maxItems: ACTION_REQUEST_LIMITS.optionsMax
+        });
+        // The nested option object repeats the SAME shape (required set, closed
+        // properties, bounds), with the batch wording scoped to "this question":
+        // uniqueness is per entry, not per call.
+        const batchOption = entry.properties!.options.items!;
+        expect(batchOption.required).toEqual(['id', 'label']);
+        expect(batchOption.additionalProperties).toBe(false);
+        expect(Object.keys(batchOption.properties!)).toEqual(
+            Object.keys(option.properties!)
+        );
+        expect(batchOption.properties!.id).toMatchObject({
+            type: 'string',
+            minLength: ACTION_REQUEST_LIMITS.optionIdMin,
+            maxLength: ACTION_REQUEST_LIMITS.optionIdMax,
+            pattern: '^[A-Za-z0-9_-]+$'
+        });
+        expect(batchOption.properties!.id.description).toBe(
+            'Stable id, 1-32 characters of letters, digits, "_" or "-". Unique within this question.'
+        );
+        expect(batchOption.properties!.label).toMatchObject({
+            type: 'string',
+            minLength: ACTION_REQUEST_LIMITS.optionLabelMin,
+            maxLength: ACTION_REQUEST_LIMITS.optionLabelMax
+        });
+        expect(batchOption.properties!.description).toMatchObject({
+            type: 'string',
+            maxLength: ACTION_REQUEST_LIMITS.optionDescriptionMax
+        });
+
+        // There is no model-facing switch for free text, in either form.
         expect('allowCustom' in properties).toBe(false);
+        expect('allowCustom' in entry.properties!).toBe(false);
+    });
+
+    it('pins the description that tells the model how to batch', () => {
+        expect(ACTION_REQUEST_METADATA.description).toBe(
+            'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself.'
+        );
+
+        const questions = (ACTION_REQUEST_METADATA.parameters as Schema).properties!
+            .questions!;
+        expect(questions.description).toBe(
+            'Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key.'
+        );
     });
 });
 

@@ -2852,9 +2852,15 @@ describe('task submit and recorded history', () => {
             // The scripted discovery round queries `{"tags":["time"]}` (see the recorded
             // call at the top of this case), and `sleep` carries that tag, so it is enabled
             // alongside `timeNow`: src/tools/runtime/sleep.tool.ts.
+            //
+            // `actionRequest` USED to appear here by accident: tag scoring also gives one
+            // point for a name/description substring hit (core/discovery.ts `scoreTool`),
+            // and the old question description contained the word "time" ("one focused
+            // question at a time"). The batch rewrite removed that incidental word, so the
+            // question tool is no longer enabled by a clock query — which is the correct
+            // behaviour this list now records.
             'sleep',
             'timeNow',
-            'actionRequest',
             'knowledge',
             'threadFork',
             'toolManage',

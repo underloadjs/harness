@@ -313,6 +313,9 @@ import {
     // head/tail envelope) and then the aggregate per-turn budget.
     createToolResultTurnBudget,
     type ToolResultTurnBudget,
+    // T1 2026-12-02 — the ONE per-call raise: a batch `actionRequest` result may carry
+    // up to ten 4,000-character answers as one JSON document (core/result-budget.ts).
+    ACTION_BATCH_RESULT_BUDGET_BYTES,
     DEFAULT_CREATED_TOOLS_LIMIT,
     // T2/R2: the documented turn-policy default ('sync'). The registry and the
     // discovery rows both leave an undeclared tool WITHOUT a mode, so this constant is
@@ -396,8 +399,13 @@ import {
     normalizeBranchLabel,
     pruneBranchRecords,
     reserveBranchSequence,
+    ACTION_REQUEST_LIMITS,
     validateActionChoice,
     validateActionRequestParameters,
+    // The batch result of `actionRequest` is the ONE tool result allowed a larger
+    // per-call delivery budget (see `actionBatchResultBudget` below); the name comes
+    // from the generated descriptor so a rename cannot silently drop that recognition.
+    ACTION_REQUEST_NAME,
     // M5 (2026-11-27) — the two seed wordings, read from their module so the backfill's "is this row a
     // seeded placeholder?" test can never drift from what ./core/branch.ts actually writes.
     BRANCH_PENDING_PLACEHOLDER,
@@ -414,6 +422,9 @@ import {
     assertNestedRunPolicy,
     nestedRunUnsupportedError
 } from './core';
+// The parser's discriminated result (`single` | `batch`). A type-only import beside
+// the value helpers above: the runtime dispatches on `kind`, nothing else.
+import type { ActionRequestParameters } from './core';
 import type { AgentBranchMetadata } from './core';
 import type { DiscoveredTool } from './core';
 import type { ThreadAddressCandidate } from './core';
@@ -570,7 +581,11 @@ import type {
     AgentConfiguration,
     Harness,
     HarnessActionAnswer,
+    HarnessActionBatchAnswer,
+    HarnessActionBatchResult,
     HarnessActionChoice,
+    HarnessActionHandler,
+    HarnessActionQuestion,
     HarnessActionRequest,
     HarnessActionRequestContext,
     HarnessActionResult,
@@ -1088,11 +1103,15 @@ const resolveForks = (value: HarnessForkConfiguration | undefined): Required<Har
     };
 };
 
-// At most four actionRequests may be awaiting an owner at once. Beyond that a
-// model is not asking a focused question; it is fanning out and should retry
-// after an answer. Enforced synchronously at launch, so the bound also covers a
-// host handler that never resolves.
-const MAX_PENDING_ACTION_REQUESTS = 4;
+// At most ten actionRequests may be awaiting an owner at once. The value is DERIVED
+// from `ACTION_REQUEST_LIMITS.questionsMax` (core/action.ts), the same literal the
+// server's `MAX_PENDING_ACTIONS` uses, on purpose: one batch call may ask up to ten
+// questions and must be able to reserve all ten slots atomically before it emits any
+// frame, so a legal full batch can never be refused by the cap it fills exactly.
+// Beyond it a model is not asking focused questions; it is fanning out and should
+// retry after answers land. Enforced synchronously at launch, so the bound also
+// covers a host handler that never resolves.
+const MAX_PENDING_ACTION_REQUESTS = ACTION_REQUEST_LIMITS.questionsMax;
 
 // A branch is an ephemeral side transcript. Its agent must NOT share the source's
 // queue/actor keys, or a fork could deadlock behind the run it was forked from.
@@ -12159,11 +12178,35 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     const boundDelivery = (
         run: RunState,
         call: HarnessToolCall,
-        content: string
+        content: string,
+        // T1 2026-12-02 — the ONE per-call raise, and only where a caller can prove
+        // the value is a batch `actionRequest` result (see `actionBatchResultBudget`).
+        // Everything else leaves this undefined and keeps the ledger's 32 KiB default.
+        budgetBytes?: number
     ): { content: string; rejected: boolean } => {
-        const bounded = run.turnResultBudget.commit(content, { source: { name: call.name, callId: call.id } });
+        const bounded = run.turnResultBudget.commit(content, {
+            source: { name: call.name, callId: call.id },
+            ...(budgetBytes === undefined ? {} : { budgetBytes })
+        });
 
         return { content: bounded.content, rejected: bounded.rejected !== undefined };
+    };
+
+    // WHICH DELIVERY MAY RAISE ITS PER-RESULT BUDGET (T1 2026-12-02). Exactly one: an
+    // `actionRequest` BATCH result, recognised by the tool name AND the root `answers`
+    // array of the value the tool actually returned (never by parsing the serialized
+    // text, so a custom answer that happens to contain JSON cannot widen another
+    // tool's cap). A single action result is `{requestId, answeredBy, choice}` and
+    // keeps the default. The raise is 64 KiB — enough for ten 4,000-character custom
+    // answers (~42 KB of payload) and still under the unchanged 96 KiB per-turn
+    // aggregate, so one full batch plus one ordinary full result still fits one turn.
+    const actionBatchResultBudget = (call: HarnessToolCall, value: unknown): number | undefined => {
+        if (call.name !== ACTION_REQUEST_NAME) return undefined;
+        if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+
+        return Array.isArray((value as { answers?: unknown }).answers)
+            ? ACTION_BATCH_RESULT_BUDGET_BYTES
+            : undefined;
     };
 
     // T6 (D-3, 2026-11-17) — REQUEST-ONLY RELIEF FOR THE WEIGHT A RUN RECEIVED BETWEEN REQUESTS.
@@ -12494,7 +12537,14 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 // `tool.after` all carry. The human half survives: `toolUi` panels and
                 // `toolMedia` bytes travel on their own bounded channels, never as capped
                 // text, so a refusal costs the model a document and costs the UI nothing.
-                const delivered = boundDelivery(run, call, unwrapped.text ?? serialize(unwrapped.content));
+                const delivered = boundDelivery(
+                    run,
+                    call,
+                    unwrapped.text ?? serialize(unwrapped.content),
+                    // Only a recognised batch `actionRequest` result may exceed the
+                    // per-result cap; every other tool passes `undefined` and keeps it.
+                    actionBatchResultBudget(call, unwrapped.content)
+                );
 
                 content = delivered.content;
                 panels = unwrapped.panels;
@@ -13779,11 +13829,17 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // their requester is abandoned (the scheduler does not notify for that path).
     const actionRequestScopes = new Map<string, string>();
 
-    // requestId -> `callTraceKey(requester scope, callId)`. The hold this map exists for
-    // is keyed on the RUN, but the release doors (`toolCancel`) are keyed on the CALL, so
-    // the two sides need one address shared between them. Same composite key the fork
-    // bookkeeping already uses (`callTraceKey`), so no second naming scheme appears.
-    const actionRequestCalls = new Map<string, string>();
+    // `callTraceKey(requester scope, callId)` -> EVERY requestId that call minted. The
+    // hold this map exists for is keyed on the RUN, but the release doors (`toolCancel`)
+    // are keyed on the CALL, so the two sides need one address shared between them. Same
+    // composite key the fork bookkeeping already uses (`callTraceKey`), so no second
+    // naming scheme appears.
+    //
+    // A SET, not one id (T1 2026-12-02): one `actionRequest` call may be a batch that
+    // fans out into N single-question requests, and `toolCancel` on that call must
+    // release all N holds at once. The set is pruned as each id is forgotten, and the
+    // key disappears with its last id.
+    const actionRequestCalls = new Map<string, Set<string>>();
 
     // Drop the pending bookkeeping for one request id. Idempotent: the request task's own
     // `finally` runs this same removal when its owner answer (or its failure) lands, and a
@@ -13794,12 +13850,29 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         actionRequestScopes.delete(requestId);
 
         // The call-address side goes with the request. This map is bounded by the pending
-        // cap (every entry belongs to a request that is still awaiting an owner), so the
-        // scan is bounded too, and dropping the entry HERE means no release door can leave
-        // a stale `call -> id` that a later `toolCancel` would mis-release.
+        // cap (every membership belongs to a request that is still awaiting an owner), so
+        // the scan is bounded too, and dropping the entry HERE means no release door can
+        // leave a stale `call -> id` that a later `toolCancel` would mis-release. The key
+        // is deleted only when its LAST id is gone, so a batch's early-settled questions
+        // cannot unaddress its still-pending siblings.
         for (const [key, mapped] of [...actionRequestCalls.entries()]) {
-            if (mapped === requestId) actionRequestCalls.delete(key);
+            if (!mapped.delete(requestId)) continue;
+            if (mapped.size === 0) actionRequestCalls.delete(key);
         }
+    };
+
+    // Record one request id under its call address (one call may own several). Kept
+    // beside `forgetActionRequest` so every add/remove of this map lives in one place.
+    const rememberActionRequestCall = (scope: string, callId: string, requestId: string): void => {
+        const key = callTraceKey(scope, callId);
+        const mapped = actionRequestCalls.get(key);
+
+        if (mapped === undefined) {
+            actionRequestCalls.set(key, new Set([requestId]));
+            return;
+        }
+
+        mapped.add(requestId);
     };
 
     const releaseActionRequestsForScope = (scope: string): void => {
@@ -13824,11 +13897,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // The task's `finally` still runs its own removal later, and removal is idempotent, so
     // an abandoned handler that resolves after the cancellation cannot resurrect the entry.
     const releaseActionRequestForCall = (scope: string, callId: string): void => {
-        const requestId = actionRequestCalls.get(callTraceKey(scope, callId));
-        if (requestId === undefined) return;
+        const requestIds = actionRequestCalls.get(callTraceKey(scope, callId));
+        if (requestIds === undefined) return;
 
-        // `forgetActionRequest` drops the call-address side along with the rest.
-        forgetActionRequest(requestId);
+        // A batch call owns N ids: release EVERY one (a cancellation of the call must
+        // drop the whole hold), and `forgetActionRequest` prunes the call-address side
+        // as each id goes.
+        for (const requestId of [...requestIds]) forgetActionRequest(requestId);
     };
 
     // R1 — "does THIS run own at least one unsettled question?" Derived from the same
@@ -13884,6 +13959,34 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         };
     };
 
+    // The COMPACT entry a batch result carries (T1 2026-12-02). Same identity and
+    // answer fields as `actionResultOf`, with the option DESCRIPTION omitted: a batch
+    // of ten answers is delivered as ONE tool result, the description was only ever
+    // supporting detail for the model's own option list, and ten descriptions would
+    // spend the result budget on prose nobody acted on. The batch JSON is exactly
+    // `{ answers: [ { requestId, answeredBy, choice } ] }` in input order.
+    const actionBatchAnswerOf = (
+        request: HarnessActionRequest,
+        choice: HarnessActionChoice,
+        answeredBy: 'owner' | 'auto'
+    ): HarnessActionBatchAnswer => {
+        const result = actionResultOf(request, choice, answeredBy);
+
+        if (result.choice.kind === 'custom') {
+            return { requestId: result.requestId, answeredBy, choice: result.choice };
+        }
+
+        return {
+            requestId: result.requestId,
+            answeredBy,
+            choice: {
+                kind: 'option',
+                optionId: result.choice.optionId,
+                label: result.choice.label
+            }
+        };
+    };
+
     // The strict autoanswer directive. This is a USER message appended to the
     // owner+child transcript, never a new system instruction: child system text
     // was already demoted to quoted user data by incorporateBranchHistory.
@@ -13934,6 +14037,103 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         throw new HarnessError(
             `The owner fork did not answer with exactly "option:<id>" or "custom:<text>"; received "${text}".`
         );
+    };
+
+    // The BATCH autoanswer directive (T1 2026-12-02). ONE owner fork answers the whole
+    // batch: forking N times would spend N of the fork-concurrency slots (default 4) on
+    // what is one interaction, and the owner already has the whole history. The reply
+    // must carry exactly N numbered lines so every answer is addressed unambiguously —
+    // a positional list would silently mis-pair when the model drops one.
+    const actionBatchDirective = (requests: readonly HarnessActionRequest[]): string =>
+        [
+            'You are the OWNER of the actionRequest batch below. No tools are available and you get exactly one reply.',
+            '',
+            ...requests.flatMap((request, index) => [
+                `Question ${index + 1}: ${request.question}`,
+                '',
+                'Options:',
+                ...request.options.map(
+                    (option) =>
+                        `- ${option.id}: ${option.label}${
+                            option.description === undefined ? '' : ` — ${option.description}`
+                        }`
+                ),
+                '',
+                `Advisory recommendation (never applied automatically): ${request.recommended}`,
+                ''
+            ]),
+            `Answer EVERY question. Reply with EXACTLY ${requests.length} lines and nothing else, one line per question in order, each line prefixed with its 1-based question number:`,
+            '<n>:option:<id>  — one of that question\'s option ids, or',
+            '<n>:custom:<text> — your own answer to that question.'
+        ].join('\n');
+
+    // One numbered batch answer line: `<n>:option:<id>` or `<n>:custom:<text>`. The
+    // custom capture is greedy, so a colon inside the answer text stays in the text.
+    const BATCH_ANSWER_LINE = /^(\d+):(option|custom):(.*)$/;
+
+    // Parse the batch autoanswer. EXACTLY N non-empty numbered lines, in order 1..N;
+    // each is then validated against ITS OWN request by the same
+    // `validateActionChoice` the single form uses (so an unknown option id, empty
+    // custom text, or oversized text is the same explicit failure). Never replaced by
+    // any question's `recommended`.
+    const parseBatchDirectiveAnswer = (
+        content: string,
+        requests: readonly HarnessActionRequest[]
+    ): HarnessActionChoice[] => {
+        const text = content.trim();
+
+        if (text.length === 0) {
+            throw new HarnessError('The owner fork returned a blank action answer.');
+        }
+
+        const lines = text
+            .split('\n')
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+
+        if (lines.length !== requests.length) {
+            throw new HarnessError(
+                `The owner fork must answer exactly ${requests.length} questions with one numbered line each; received ${lines.length}.`
+            );
+        }
+
+        const choices: HarnessActionChoice[] = [];
+
+        for (let index = 0; index < requests.length; index += 1) {
+            const line = lines[index];
+            const match = BATCH_ANSWER_LINE.exec(line);
+
+            if (match === null) {
+                throw new HarnessError(
+                    `The owner fork line ${index + 1} must read "<n>:option:<id>" or "<n>:custom:<text>"; received "${line}".`
+                );
+            }
+
+            const named = Number(match[1]);
+
+            // Numbered lines are what makes a missing answer visible; an out-of-order
+            // line is rejected rather than re-sorted, because re-sorting would accept a
+            // reply that answered the wrong question.
+            if (named !== index + 1) {
+                throw new HarnessError(
+                    `The owner fork must answer questions 1-${requests.length} in order; line ${index + 1} names question ${named}.`
+                );
+            }
+
+            try {
+                choices.push(
+                    match[2] === 'option'
+                        ? validateActionChoice({ kind: 'option', optionId: match[3] }, requests[index])
+                        : validateActionChoice({ kind: 'custom', text: match[3] }, requests[index])
+                );
+            } catch (error) {
+                throw new HarnessError(
+                    `The owner fork's answer for question ${index + 1} was invalid: ${toErrorInfo(error).message}`
+                );
+            }
+        }
+
+        return choices;
     };
 
     // threadFork: clone the calling agent at request instant, run it as an
@@ -14288,6 +14488,163 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         });
     };
 
+    // ROOT BATCH OWNER FAN-OUT (T1 2026-12-02). One `actionRequest` call may ask up to
+    // ten independent questions, and the run resumes only after EVERY one is answered.
+    // The host handler is invoked once per question, and ALL invocations are started
+    // before any is awaited, so each registers its pending card/promise with the host
+    // instead of the second question waiting for the first answer.
+    //
+    // EACH ANSWER IS REPORTED AS IT SETTLES (T1 fix, partial-batch replay). The first
+    // implementation waited for `Promise.allSettled` and emitted all N `action_answer`
+    // frames together, so a turn cancelled/expired between Q1's answer and Q2's persisted
+    // Q1's `action_request` with NO `action_answer`; replay then marked Q1 expired and the
+    // compiled group said "0 of N answered" for a question the owner had answered. A
+    // settled answer is validated against its own request and reported IMMEDIATELY, while
+    // the call itself still resolves only after all N settle. Reports are serialized
+    // (`reportChain`) because two answers can settle in one microtask turn and the
+    // progress channel must never see two concurrent frames.
+    //
+    // THE SIGNAL IS PER BATCH. Every handler receives ONE AbortController linked to the
+    // scheduler task signal: a run abort (or a `toolCancel`, which cancels the CALL and
+    // therefore this task) forwards into all N host promises, so no handler is left
+    // waiting on a question that can no longer be answered. Without the link a batch
+    // would leave N-1 promises parked forever whenever one question's answer failed.
+    //
+    // A synchronous throw from a handler becomes a rejection through
+    // `Promise.resolve().then(() => handler(...))`, so a handler that throws before its
+    // first await is an ordinary failed question rather than an exception that leaves
+    // half the batch unregistered. The FIRST rejection aborts the batch (the remaining
+    // handlers observe the signal and settle), which is what lets `allSettled` complete
+    // promptly instead of waiting on abandoned promises.
+    //
+    // A REPORTER failure is not a question failure: it is wrapped and re-thrown unwrapped,
+    // because a harness that cannot report its own frame fails the RUN (the single path's
+    // rule), never with `actionRequest owner handler failed: …`.
+    class ActionAnswerReporterFailure {
+        constructor(readonly cause: unknown) {}
+    }
+
+    const awaitBatchOwnerAnswers = async (
+        handler: HarnessActionHandler,
+        batchContexts: readonly HarnessActionRequestContext[],
+        batchRequests: readonly HarnessActionRequest[],
+        signal: AbortSignal,
+        reportAnswer: (index: number, choice: HarnessActionChoice) => Promise<void>
+    ): Promise<HarnessActionChoice[]> => {
+        const controller = new AbortController();
+        const forwardAbort = (): void => controller.abort(signal.reason);
+
+        if (signal.aborted) forwardAbort();
+        else signal.addEventListener('abort', forwardAbort, { once: true });
+
+        // Answer frames go out ONE AT A TIME, in settlement order. The chain swallows a
+        // rejection for sequencing only; the failing question still receives its own
+        // rejection from `report` below, and `reporterFailure` is what the batch reports.
+        let reportChain: Promise<void> = Promise.resolve();
+        let reporterFailed = false;
+        let reporterFailure: unknown;
+
+        const report = (index: number, choice: HarnessActionChoice): Promise<void> => {
+            const frame = reportChain.then(() => reportAnswer(index, choice));
+            reportChain = frame.catch(() => undefined);
+
+            return frame;
+        };
+
+        try {
+            // The FIRST rejection BY TIME, not by array position: when one handler fails
+            // the others are aborted, so their rejections are consequences of that first
+            // failure and naming one of them would report the wrong question.
+            let firstFailure: { index: number; reason: unknown } | undefined;
+
+            const started = batchContexts.map((context, index) =>
+                Promise.resolve()
+                    .then(() => handler(context, controller.signal))
+                    .then(async (value) => {
+                        let choice: HarnessActionChoice;
+
+                        try {
+                            // Same validator as the single form, against THIS question's
+                            // request, and BEFORE the report: an invalid answer is that
+                            // question's failure, never a frame the client must retract.
+                            choice = validateActionChoice(value, batchRequests[index]);
+                        } catch (error) {
+                            throw new HarnessError(
+                                batchContexts.length === 1
+                                    ? toErrorInfo(error).message
+                                    : `actionRequest answer for question ${index + 1} was invalid: ${toErrorInfo(error).message}`
+                            );
+                        }
+
+                        // A late answer after the run aborted is discarded, exactly as the
+                        // single path discards it: never a fake answer for a cancelled run.
+                        if (signal.aborted) throw signal.reason;
+
+                        try {
+                            await report(index, choice);
+                        } catch (error) {
+                            throw new ActionAnswerReporterFailure(error);
+                        }
+
+                        return choice;
+                    })
+                    .catch((reason: unknown) => {
+                        if (reason instanceof ActionAnswerReporterFailure) {
+                            if (!reporterFailed) {
+                                reporterFailed = true;
+                                reporterFailure = reason.cause;
+                            }
+
+                            throw reason.cause;
+                        }
+
+                        if (firstFailure === undefined) {
+                            firstFailure = { index, reason };
+                            // Abort the rest of the batch: their handlers observe the
+                            // signal and settle, which is what lets `allSettled` finish
+                            // instead of waiting on promises nothing will resolve.
+                            controller.abort(reason);
+                        }
+
+                        throw reason;
+                    })
+            );
+
+            const settled = await Promise.allSettled(started);
+
+            // A reporter failure is fatal whoever else failed: the harness could not
+            // report its own control frame, and the single path treats that as a run
+            // failure too (the raw error, never a handler-failure sentence).
+            if (reporterFailed) throw reporterFailure;
+
+            // The RUN's abort is the outcome the caller must see, never a handler's
+            // cancellation rejection that was caused by it.
+            if (signal.aborted) throw signal.reason;
+
+            if (firstFailure !== undefined) {
+                const { index, reason } = firstFailure as { index: number; reason: unknown };
+                const message = toErrorInfo(reason).message;
+
+                // The single form says exactly `actionRequest owner handler failed: X`;
+                // a multi-question batch names WHICH question failed so the model knows
+                // which card it must re-ask.
+                throw new HarnessError(
+                    batchContexts.length === 1
+                        ? `actionRequest owner handler failed: ${message}`
+                        : `actionRequest owner handler failed for question ${index + 1} of ${batchContexts.length}: ${message}`
+                );
+            }
+
+            // Every fulfilled entry was validated before its report, so this array is the
+            // canonical answers IN INPUT ORDER (the batch result keeps that order).
+            return settled.map(
+                (entry) => (entry as PromiseFulfilledResult<HarnessActionChoice>).value
+            );
+        } finally {
+            signal.removeEventListener('abort', forwardAbort);
+        }
+    };
+
     // actionRequest: the owner question. A ROOT run is answered only by the host
     // handler (no automatic selection, no owner to fork). A CHILD/FORK run is
     // answered by an autoanswer fork of its immediate owner run, with the owner's
@@ -14320,14 +14677,35 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             return;
         }
 
-        let body: { question: string; recommended: string; options: HarnessActionRequest['options'] };
+        let parsed: ActionRequestParameters;
 
         try {
-            body = validateActionRequestParameters(parameters);
+            parsed = validateActionRequestParameters(parameters);
         } catch (error) {
             await failBranchTool(run, call, toErrorInfo(error).message);
             return;
         }
+
+        // THE TWO FORMS (T1 2026-12-02). A single call is one question; a batch call is
+        // 1-10 questions that the runtime fans out into N ordinary SINGLE-QUESTION
+        // requests (one requestId, one `action_request` frame, one card, one answer
+        // route call each). `isBatchForm` decides the RESULT SHAPE (single result vs
+        // `{ answers: [...] }`); `batchFanOut` decides whether the orchestration needs
+        // the multi-question paths (an owner fork is created ONCE for the batch, and a
+        // one-question batch still uses the historical directive/parser).
+        const isBatchForm = parsed.kind === 'batch';
+        const questions: readonly HarnessActionQuestion[] =
+            parsed.kind === 'batch'
+                ? parsed.questions
+                : [
+                      {
+                          question: parsed.question,
+                          recommended: parsed.recommended,
+                          options: parsed.options
+                      }
+                  ];
+        const questionCount = questions.length;
+        const batchFanOut = questionCount > 1;
 
         const ownerRun = run.parent;
 
@@ -14362,11 +14740,19 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             }
         }
 
-        if (pendingActionRequests.size >= MAX_PENDING_ACTION_REQUESTS) {
+        // THE CAP, PER QUESTION. A batch reserves ALL N slots ATOMICALLY here, before
+        // anything is minted or emitted: a batch that does not fit is refused whole, so
+        // a client never sees half of a batch whose remaining cards were rejected. The
+        // free count is named so the model can retry with a smaller batch (or after
+        // answers land). `MAX_PENDING_ACTION_REQUESTS` is 10 — the batch maximum — so a
+        // legal full batch always fits when nothing else is open.
+        const freeSlots = MAX_PENDING_ACTION_REQUESTS - pendingActionRequests.size;
+
+        if (questionCount > freeSlots) {
             await failBranchTool(
                 run,
                 call,
-                `actionRequest cannot start: ${MAX_PENDING_ACTION_REQUESTS} requests are already awaiting an owner.`
+                `actionRequest cannot start: it asks ${questionCount} question${questionCount === 1 ? '' : 's'} but only ${freeSlots} of the ${MAX_PENDING_ACTION_REQUESTS} pending owner-question slots are free. Answer an open question first.`
             );
             return;
         }
@@ -14382,26 +14768,43 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // `<time36>-<random>`, so a full id reads `request-lz4k3x9m-6f2h1k8d3-1`). Nothing
         // parses the number — the id is opaque to the server routes and to the Rust mirror,
         // which re-validates it against the recorded options only.
-        const requestId = `request-${HARNESS_PROCESS_EPOCH}-${String(++actionRequestSequence)}`;
-        const request: HarnessActionRequest = {
-            requestId,
-            question: body.question,
-            recommended: body.recommended,
-            options: body.options,
-            allowCustom: true
-        };
-
-        // Context identifies the requester exactly. `branchId` is the requester's
-        // own branch (absent for a root run), not the owner's.
+        //
+        // ONE ID PER QUESTION: a batch mints N ids from the same epoch+sequence the single
+        // form always used, so every card stays an ordinary single-question request.
+        const requests: HarnessActionRequest[] = [];
+        const contexts: HarnessActionRequestContext[] = [];
         const requesterBranch = agentBranchOf(run.agent);
-        const context: HarnessActionRequestContext = {
-            requestId,
-            agent: run.agent.name,
-            ...(requesterBranch !== undefined ? { branchId: requesterBranch.branchId } : {}),
-            ...(run.thread !== undefined ? { threadId: run.thread.id } : {}),
-            callId: call.id,
-            request
-        };
+
+        for (const question of questions) {
+            const requestId = `request-${HARNESS_PROCESS_EPOCH}-${String(++actionRequestSequence)}`;
+            const request: HarnessActionRequest = {
+                requestId,
+                question: question.question,
+                recommended: question.recommended,
+                options: question.options,
+                allowCustom: true
+            };
+
+            requests.push(request);
+            // Context identifies the requester exactly. `branchId` is the requester's
+            // own branch (absent for a root run), not the owner's. Every question of a
+            // batch shares this one `callId`: they were asked by the same tool call.
+            contexts.push({
+                requestId,
+                agent: run.agent.name,
+                ...(requesterBranch !== undefined ? { branchId: requesterBranch.branchId } : {}),
+                ...(run.thread !== undefined ? { threadId: run.thread.id } : {}),
+                callId: call.id,
+                request
+            });
+        }
+
+        const requestIds = requests.map((entry) => entry.requestId);
+
+        // The single form's own aliases, so every historical single-path expression below
+        // reads exactly as it did before batches existed.
+        const request = requests[0];
+        const context = contexts[0];
 
         // CHILD/FORK: snapshot BOTH full transcripts and create the owner fork now,
         // synchronously, before any await. Nothing later can enter the branch.
@@ -14420,12 +14823,19 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             }
 
             try {
+                // ONE owner fork for the whole batch (T1 2026-12-02). Forking per question
+                // would spend N of the fork-concurrency slots (default `maxConcurrent` 4)
+                // on ONE interaction, so a legal 10-question batch could not be answered at
+                // all. The fork already reads the full owner+requester history and answers
+                // every question in one reply, so `requestId` on the branch record names
+                // the FIRST question (the record's single-request field predates batches
+                // and is not part of the wire contract the answers use).
                 autoBranch = forkAgent(ownerRun.agent, {
                     kind: 'autoanswer',
                     ...(ownerBranch !== undefined ? { sourceBranchId: ownerBranch.branchId } : {}),
                     ...(ownerRun.thread !== undefined ? { sourceThreadId: ownerRun.thread.id } : {}),
                     callId: call.id,
-                    requestId,
+                    requestId: requestIds[0],
                     reason: 'actionRequest',
                     maxHistoryBytes: forks.maxHistoryBytes
                 });
@@ -14475,7 +14885,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     // deleting that conversation removes this record too.
                     ...(ownerRun.threadId === undefined ? {} : { threadId: ownerRun.threadId }),
                     callId: call.id,
-                    requestId,
+                    requestId: requestIds[0],
                     forkDepth: created.forkDepth,
                     model: created.model,
                     tools: []
@@ -14509,39 +14919,60 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             }
         }
 
-        // The owner fork's audit frame, before the request is announced. Its
-        // `thread` is the REQUESTER's identity; the branch run's own frames carry
-        // the autoanswer thread (kind/branchId).
-        if (autoSummary !== undefined) {
-            await progress({
-                type: 'branch_start',
-                agent: autoSummary.agent,
-                branch: autoSummary,
-                thread: branchThreadOf(autoSummary.branchId, 'autoanswer', run, call.id)
-            });
-            branchStarted.add(autoSummary.branchId);
+        // Reserve EVERY question's slot and call address BEFORE the next yield and before
+        // the first frame goes out. The cap check and this reservation are one atomic
+        // critical section: JavaScript cannot preempt between them, but an `await` can,
+        // and the child path's `branch_start` audit frame below IS an await. With the
+        // reservation after it, two concurrent child batches could both pass the cap
+        // check, each believing the slots were free, and jointly overfill the budget.
+        // A batch is all-or-nothing here (the cap above already proved it fits), so a
+        // client never receives a card the runtime did not book.
+        for (const requestId of requestIds) {
+            pendingActionRequests.add(requestId);
+            actionRequestScopes.set(requestId, run.scope);
+            // The call-address side of the same entry, so `toolCancel` (which resolves a
+            // CALL) can release the RUN's hold. See `releaseActionRequestForCall`.
+            rememberActionRequestCall(run.scope, call.id, requestId);
         }
 
-        pendingActionRequests.add(requestId);
-        actionRequestScopes.set(requestId, run.scope);
-        // The call-address side of the same entry, so `toolCancel` (which resolves a CALL)
-        // can release the RUN's hold. See `releaseActionRequestForCall`.
-        actionRequestCalls.set(callTraceKey(run.scope, call.id), requestId);
+        // The owner fork's audit frame, before the request is announced. Its
+        // `thread` is the REQUESTER's identity; the branch run's own frames carry
+        // the autoanswer thread (kind/branchId). A reporter failure here is a run
+        // failure like any other frame, so the reservation it precedes is released.
+        if (autoSummary !== undefined) {
+            try {
+                await progress({
+                    type: 'branch_start',
+                    agent: autoSummary.agent,
+                    branch: autoSummary,
+                    thread: branchThreadOf(autoSummary.branchId, 'autoanswer', run, call.id)
+                });
+                branchStarted.add(autoSummary.branchId);
+            } catch (error) {
+                for (const requestId of requestIds) forgetActionRequest(requestId);
+                throw error;
+            }
+        }
 
-        // The request frame is reported BEFORE the host (or owner fork) is invoked,
-        // so a client can render the pending card while it awaits.
+        // The request frames are reported BEFORE the host (or owner fork) is invoked, so
+        // a client can render every pending card while it awaits. A batch emits N frames
+        // in input order, all carrying the SAME callId and a distinct request.
         try {
-            await emit(run, {
-                type: 'action_request',
-                agent: run.agent.name,
-                callId: call.id,
-                request
-            });
+            for (const frame of requests) {
+                await emit(run, {
+                    type: 'action_request',
+                    agent: run.agent.name,
+                    callId: call.id,
+                    request: frame
+                });
+            }
         } catch (error) {
             // The action_request could not be reported: fail the run (a reporter
-            // failure is a run failure). The branch, if created, is released by
-            // the requester run's finally, which marks it cancelled.
-            forgetActionRequest(requestId);
+            // failure is a run failure). EVERY minted id is forgotten, so no card that
+            // did reach a client can keep a slot the runtime no longer honours. The
+            // branch, if created, is released by the requester run's finally, which
+            // marks it cancelled.
+            for (const requestId of requestIds) forgetActionRequest(requestId);
             throw error;
         }
 
@@ -14573,8 +15004,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             parent: run.signal,
             run: async (signal) => {
                 try {
-                    let choice: HarnessActionChoice;
+                    // EVERY question's answer, in input order. A single call has one.
+                    let choices: HarnessActionChoice[];
                     let source: 'owner' | 'auto';
+                    // TRUE only for a ROOT batch, whose `action_answer` frames are emitted
+                    // one by one as each host answer settles (partial-batch replay): the
+                    // trailing loop then has nothing left to report.
+                    let answersReportedOneByOne = false;
 
                     if (autoBranch === undefined || autoMetadata === undefined) {
                         // ROOT: await the host. The handler receives the run's
@@ -14588,25 +15024,61 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                             );
                         }
 
-                        try {
-                            choice = await handler(context, signal);
-                        } catch (error) {
-                            throw new HarnessError(
-                                `actionRequest owner handler failed: ${toErrorInfo(error).message}`
-                            );
-                        }
+                        if (!batchFanOut) {
+                            // SINGLE — including a one-question `questions` batch, which is
+                            // the same interaction on the wire. This is the historical path
+                            // byte for byte: one handler call, the run's own signal, then
+                            // the one choice validated against the one request.
+                            let choice: HarnessActionChoice;
 
-                        if (signal.aborted) throw signal.reason;
-                        choice = validateActionChoice(choice, request);
+                            try {
+                                choice = await handler(context, signal);
+                            } catch (error) {
+                                throw new HarnessError(
+                                    `actionRequest owner handler failed: ${toErrorInfo(error).message}`
+                                );
+                            }
+
+                            if (signal.aborted) throw signal.reason;
+                            choices = [validateActionChoice(choice, request)];
+                        } else {
+                            // BATCH: every handler starts before any is awaited, and the
+                            // whole fan-out is bound to one linked AbortController so a
+                            // run abort/cancel settles all N host promises. Each answer is
+                            // reported AS IT SETTLES, so a turn that dies between two
+                            // answers persists the ones it already got.
+                            choices = await awaitBatchOwnerAnswers(
+                                handler,
+                                contexts,
+                                requests,
+                                signal,
+                                async (index, choice) => {
+                                    const answer: HarnessActionAnswer = {
+                                        requestId: requests[index].requestId,
+                                        choice,
+                                        source: 'owner'
+                                    };
+
+                                    await emit(run, {
+                                        type: 'action_answer',
+                                        agent: run.agent.name,
+                                        requestId: requests[index].requestId,
+                                        answer
+                                    });
+                                }
+                            );
+                            answersReportedOneByOne = true;
+                        }
                         source = 'owner';
                     } else {
-                        // CHILD/FORK: a tool-free, single-iteration owner read.
+                        // CHILD/FORK: a tool-free, single-iteration owner read. ONE fork
+                        // answers the whole batch (it was created once, above).
                         let message: HarnessAssistantMessage;
 
                         try {
                             message = await runAgent(
                                 autoBranch,
-                                actionDirective(request),
+                                batchFanOut ? actionBatchDirective(requests) : actionDirective(request),
                                 signal,
                                 run,
                                 call.id,
@@ -14638,7 +15110,9 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                         if (signal.aborted) throw signal.reason;
 
                         try {
-                            choice = parseDirectiveAnswer(message.content, request);
+                            choices = batchFanOut
+                                ? parseBatchDirectiveAnswer(message.content, requests)
+                                : [parseDirectiveAnswer(message.content, request)];
                         } catch (error) {
                             const info = toErrorInfo(error);
                             if (
@@ -14676,28 +15150,51 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                         source = 'auto';
                     }
 
-                    // Report the answer BEFORE the tool result is delivered (the
-                    // delivery happens in onSettled, after this task settles).
-                    const answer: HarnessActionAnswer = {
-                        requestId,
-                        choice,
-                        source,
-                        ...(source === 'auto' && autoMetadata !== undefined
-                            ? { branchId: autoMetadata.branchId }
-                            : {})
+                    // Report EVERY answer BEFORE the tool result is delivered (the
+                    // delivery happens in onSettled, after this task settles). A ROOT batch
+                    // already reported each answer as it settled (`answersReportedOneByOne`);
+                    // every other shape reports the set here, in input order, with the same
+                    // source and (for an automatic answer) the same branchId.
+                    if (!answersReportedOneByOne) {
+                        for (let index = 0; index < requests.length; index += 1) {
+                            const answer: HarnessActionAnswer = {
+                                requestId: requests[index].requestId,
+                                choice: choices[index],
+                                source,
+                                ...(source === 'auto' && autoMetadata !== undefined
+                                    ? { branchId: autoMetadata.branchId }
+                                    : {})
+                            };
+
+                            await emit(run, {
+                                type: 'action_answer',
+                                agent: run.agent.name,
+                                requestId: requests[index].requestId,
+                                answer
+                            });
+                        }
+                    }
+
+                    // A single call keeps its historical RESULT object byte for byte
+                    // (option choices still carry the resolved label AND description).
+                    if (!isBatchForm) return actionResultOf(request, choices[0], source);
+
+                    // THE BATCH RESULT (R3): ONE compact JSON document, answers in input
+                    // order, no question text and no option descriptions (see
+                    // `actionBatchAnswerOf`). Typed explicitly so a shape drift fails here.
+                    const batchResult: HarnessActionBatchResult = {
+                        answers: requests.map((entry, index) =>
+                            actionBatchAnswerOf(entry, choices[index], source)
+                        )
                     };
 
-                    await emit(run, {
-                        type: 'action_answer',
-                        agent: run.agent.name,
-                        requestId,
-                        answer
-                    });
-
-                    return actionResultOf(request, choice, source);
+                    return batchResult;
                 } finally {
-                    forgetActionRequest(requestId);
-                    actionRequestCalls.delete(callTraceKey(run.scope, call.id));
+                    // EVERY minted id is released here, so a batch's hold ends with its one
+                    // task. `forgetActionRequest` prunes the call address as its last id
+                    // goes; a `toolCancel` may have released the whole set earlier, and
+                    // both doors are idempotent.
+                    for (const requestId of requestIds) forgetActionRequest(requestId);
                     if (autoMetadata !== undefined) {
                         activeBranches.delete(autoMetadata.branchId);
                         branchScopes.delete(autoMetadata.branchId);

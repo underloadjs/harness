@@ -250,6 +250,25 @@ export const MODEL_TOOL_RESULT_BUDGET_BYTES =
 export const MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES =
     MODEL_TOOL_RESULTS_PER_TURN_BUDGET_TOKENS * MODEL_TOKEN_BYTES;
 
+// THE ONE PER-CALL RAISE (T1 2026-12-02): a batch `actionRequest` result.
+//
+// WHY THE DEFAULT CAP CANNOT HOLD IT. `actionRequest` may ask up to 10 questions in
+// one call, each answer custom text of up to 4,000 characters (the same per-choice
+// bound a single answer has always had), and the whole batch is delivered as ONE JSON
+// document `{ answers: [...] }`. Ten full custom answers are ~41 KB of text (~42 KB of
+// payload after JSON escaping), which the 32 KiB per-result cap would REFUSE outright:
+// a JSON document is never cut (F-CUTTER), so the model would lose every answer it
+// asked for — including the 9 short ones — precisely when its batch succeeded.
+//
+// WHY 64 KiB IS ENOUGH AND STILL SMALL. 64 KiB is ~16k tokens, i.e. 8% of the
+// shipped 200k-token window, and it is BELOW the 96 KiB per-turn aggregate, so ONE
+// full batch plus one ordinary full result still fits a turn. The raise is applied
+// ONLY to a recognised batch result (`call.name === 'actionRequest'` + a root
+// `answers` array), through `ToolResultTurnBudget.commit({ budgetBytes })`; every
+// other tool keeps the 32 KiB default, and the per-turn aggregate is unchanged and
+// still enforced.
+export const ACTION_BATCH_RESULT_BUDGET_BYTES = 64 * 1024;
+
 // The two budgets for a window the operator configured differently, sized from the
 // same shares the shipped defaults use. A host whose model has a 32k window gets
 // 1.3k/3.9k-token budgets instead of inheriting a number sized for 200k, and a host

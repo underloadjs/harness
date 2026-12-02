@@ -13,13 +13,20 @@ export const ACTION_REQUEST_NAME = 'actionRequest';
 export const ACTION_REQUEST_METADATA: CoreToolMetadata = {
     name: ACTION_REQUEST_NAME,
     description:
-        'Ask the owner a bounded question when the request is genuinely ambiguous and guessing would be unsafe or wasteful. Supply ONE question, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. The owner may still answer with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Ask at most one focused question at a time, and never use this for a decision you can make safely yourself.',
+        'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself.',
     tags: ['question', 'ask', 'clarify', 'owner', 'user', 'choice', 'interaction'],
     // R9-R11 demand discovery: searchable, so the model finds it through toolRequest
     // and enables it for this session instead of seeing it declared on every request.
     // Registration itself is unchanged (the entry still joins the harness registry),
     // so toolRequest always has something to surface.
     visibility: 'searchable',
+    // TWO FORMS, ONE WIRE SHAPE (T1 2026-12-02). Every single-form property is the
+    // historical declaration byte for byte; `questions` is the batch spelling, and a
+    // top-level `anyOf` states that exactly one form is expected. NO top-level
+    // `required`: neither form may be forced on the other. The runtime validator
+    // (core/schema-validation.ts) treats `anyOf` as an unknown keyword, so the
+    // authoritative form check is core/action.ts `validateActionRequestParameters`,
+    // which rejects a mixed or empty call and every per-question rule.
     parameters: {
         type: 'object',
         properties: {
@@ -71,9 +78,78 @@ export const ACTION_REQUEST_METADATA: CoreToolMetadata = {
                     required: ['id', 'label'],
                     additionalProperties: false
                 }
+            },
+            questions: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 10,
+                description:
+                    'Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key.',
+                items: {
+                    type: 'object',
+                    properties: {
+                        question: {
+                            type: 'string',
+                            minLength: 1,
+                            maxLength: 4000,
+                            description:
+                                'One question of the batch. Be specific about the decision and why it matters. Maximum 4000 characters.'
+                        },
+                        recommended: {
+                            type: 'string',
+                            minLength: 1,
+                            maxLength: 32,
+                            pattern: '^[A-Za-z0-9_-]+$',
+                            description:
+                                'Id of the option you recommend for THIS question. MUST exactly match one of this entry\'s option ids; an unknown id is rejected.'
+                        },
+                        options: {
+                            type: 'array',
+                            minItems: 2,
+                            maxItems: 8,
+                            description:
+                                'Alternative answers for THIS question, 2-8 entries with unique ids inside the entry. The owner can still reply with free text.',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    id: {
+                                        type: 'string',
+                                        minLength: 1,
+                                        maxLength: 32,
+                                        pattern: '^[A-Za-z0-9_-]+$',
+                                        description:
+                                            'Stable id, 1-32 characters of letters, digits, "_" or "-". Unique within this question.'
+                                    },
+                                    label: {
+                                        type: 'string',
+                                        minLength: 1,
+                                        maxLength: 120,
+                                        description: 'Short human-visible label, 1-120 characters.'
+                                    },
+                                    description: {
+                                        type: 'string',
+                                        maxLength: 500,
+                                        description:
+                                            'Optional supporting detail, at most 500 characters.'
+                                    }
+                                },
+                                required: ['id', 'label'],
+                                additionalProperties: false
+                            }
+                        }
+                    },
+                    required: ['question', 'recommended', 'options'],
+                    additionalProperties: false
+                }
             }
         },
-        required: ['question', 'recommended', 'options'],
+        // Exactly one form: the batch key, or the complete single form. A call
+        // that sends both (or neither) is rejected by the parser with a sentence
+        // naming both forms; this keyword tells a schema-aware provider the same.
+        anyOf: [
+            { required: ['questions'] },
+            { required: ['question', 'recommended', 'options'] }
+        ],
         additionalProperties: false
     }
 };

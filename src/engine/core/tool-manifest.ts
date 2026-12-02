@@ -1756,7 +1756,7 @@ export const BUILTIN_TOOL_DESCRIPTORS: readonly BuiltinToolDescriptor[] = [
     name: "actionRequest",
     metadata: {
         name: "actionRequest",
-        description: "Ask the owner a bounded question when the request is genuinely ambiguous and guessing would be unsafe or wasteful. Supply ONE question, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. The owner may still answer with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Ask at most one focused question at a time, and never use this for a decision you can make safely yourself.",
+        description: "Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself.",
         tags: [
             "question",
             "ask",
@@ -1815,12 +1815,85 @@ export const BUILTIN_TOOL_DESCRIPTORS: readonly BuiltinToolDescriptor[] = [
                         ],
                         additionalProperties: false
                     }
+                },
+                questions: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 10,
+                    description: "Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key.",
+                    items: {
+                        type: "object",
+                        properties: {
+                            question: {
+                                type: "string",
+                                minLength: 1,
+                                maxLength: 4000,
+                                description: "One question of the batch. Be specific about the decision and why it matters. Maximum 4000 characters."
+                            },
+                            recommended: {
+                                type: "string",
+                                minLength: 1,
+                                maxLength: 32,
+                                pattern: "^[A-Za-z0-9_-]+$",
+                                description: "Id of the option you recommend for THIS question. MUST exactly match one of this entry's option ids; an unknown id is rejected."
+                            },
+                            options: {
+                                type: "array",
+                                minItems: 2,
+                                maxItems: 8,
+                                description: "Alternative answers for THIS question, 2-8 entries with unique ids inside the entry. The owner can still reply with free text.",
+                                items: {
+                                    type: "object",
+                                    properties: {
+                                        id: {
+                                            type: "string",
+                                            minLength: 1,
+                                            maxLength: 32,
+                                            pattern: "^[A-Za-z0-9_-]+$",
+                                            description: "Stable id, 1-32 characters of letters, digits, \"_\" or \"-\". Unique within this question."
+                                        },
+                                        label: {
+                                            type: "string",
+                                            minLength: 1,
+                                            maxLength: 120,
+                                            description: "Short human-visible label, 1-120 characters."
+                                        },
+                                        description: {
+                                            type: "string",
+                                            maxLength: 500,
+                                            description: "Optional supporting detail, at most 500 characters."
+                                        }
+                                    },
+                                    required: [
+                                        "id",
+                                        "label"
+                                    ],
+                                    additionalProperties: false
+                                }
+                            }
+                        },
+                        required: [
+                            "question",
+                            "recommended",
+                            "options"
+                        ],
+                        additionalProperties: false
+                    }
                 }
             },
-            required: [
-                "question",
-                "recommended",
-                "options"
+            anyOf: [
+                {
+                    required: [
+                        "questions"
+                    ]
+                },
+                {
+                    required: [
+                        "question",
+                        "recommended",
+                        "options"
+                    ]
+                }
             ],
             additionalProperties: false
         },

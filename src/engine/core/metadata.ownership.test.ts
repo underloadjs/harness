@@ -1074,6 +1074,46 @@ describe('runtime entry metadata ownership', () => {
         expect(actionRequest.properties.options.items.properties.description).toMatchObject({
             maxLength: ACTION_REQUEST_LIMITS.optionDescriptionMax
         });
+
+        // THE BATCH FORM (T1 2026-12-02): the 1-10 bound is the literal that must equal
+        // `ACTION_REQUEST_LIMITS.questionsMax` — the same number the runtime cap uses, so
+        // one full batch always reserves every slot. The per-entry shape is the single
+        // form's, and the top-level `anyOf` is what states "exactly one form".
+        expect(actionRequest.properties.questions).toMatchObject({
+            type: 'array',
+            minItems: ACTION_REQUEST_LIMITS.questionsMin,
+            maxItems: ACTION_REQUEST_LIMITS.questionsMax
+        });
+        expect(actionRequest.properties.questions.items.required).toEqual([
+            'question',
+            'recommended',
+            'options'
+        ]);
+        expect(actionRequest.properties.questions.items.additionalProperties).toBe(false);
+        expect(Object.keys(actionRequest.properties.questions.items.properties)).toEqual([
+            'question',
+            'recommended',
+            'options'
+        ]);
+        expect(actionRequest.properties.questions.items.properties.question).toMatchObject({
+            minLength: 1,
+            maxLength: ACTION_REQUEST_LIMITS.question
+        });
+        expect(actionRequest.properties.questions.items.properties.recommended).toMatchObject({
+            minLength: ACTION_REQUEST_LIMITS.optionIdMin,
+            maxLength: ACTION_REQUEST_LIMITS.optionIdMax
+        });
+        expect(actionRequest.properties.questions.items.properties.options).toMatchObject({
+            minItems: ACTION_REQUEST_LIMITS.optionsMin,
+            maxItems: ACTION_REQUEST_LIMITS.optionsMax
+        });
+        expect(actionRequest.anyOf).toEqual([
+            { required: ['questions'] },
+            { required: ['question', 'recommended', 'options'] }
+        ]);
+        // Neither form is forced by a top-level `required`.
+        expect('required' in actionRequest).toBe(false);
+
         expect(threadFork.properties.label).toMatchObject({
             minLength: 1,
             maxLength: ACTION_REQUEST_LIMITS.forkLabelMax

@@ -11,7 +11,11 @@
 //   - `action_request` is emitted before the host, `action_answer` before
 //     `tool_result`; a cancellation/late host answer never becomes a fake answer;
 //   - an invalid/blank owner answer is an explicit tool error, never a fallback to
-//     the recommendation; at most four requests may await an owner;
+//     the recommendation; at most ten requests may await an owner;
+//   - ONE `questions[]` batch call fans out into N ordinary single-question requests
+//     (N cards, N answer frames, ONE compact result in input order), reserves all N
+//     pending slots atomically, waits for EVERY answer, and is delivered under the
+//     larger batch result budget (ten 4,000-character answers arrive intact);
 //   - executeTool refuses actionRequest because a manual call has no owner run.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +24,13 @@ import { agent, harness } from './index';
 // src/harness.snapshot.test.ts uses), so the quoted-instruction wording cannot
 // drift between the helper and the assertion.
 import { quotedBranchSystemInstruction } from './core/branch';
+// The REPLAY half of the partial-batch regression: the server folds a recorded turn
+// with the same projector a reload uses, and derives the expired set the same way
+// (`completed` minus `answered`; server/sessions.ts `expiredActionRequestIds`).
+import { projectTurn } from '../server/turn-projector';
+import { expiredActionRequestIds } from '../server/sessions';
+import type { SessionTurn } from '../server/protocol';
+import type { DisplayProjectContext } from '../shared/turn-display';
 import type {
     Agent,
     HarnessActionChoice,
@@ -176,6 +187,22 @@ const REQUEST_ARGS = JSON.stringify({
         { id: 'slow', label: 'Slow path' }
     ]
 });
+
+// One canonical BATCH entry (T1 2026-12-02): the same {question, recommended,
+// options} shape as the single form, with ids unique INSIDE the entry only.
+const questionArgs = (index: number) => ({
+    question: `Question ${index}?`,
+    recommended: 'yes',
+    options: [
+        { id: 'yes', label: `Yes ${index}`, description: `why yes ${index}` },
+        { id: 'no', label: `No ${index}` }
+    ]
+});
+
+// The batch argument object. 1-10 entries; the runtime fans it out into that many
+// ordinary single-question requests.
+const batchArgs = (...entries: Array<ReturnType<typeof questionArgs>>): string =>
+    JSON.stringify({ questions: entries });
 
 // A request id is `<prefix><process epoch>-<sequence>` (src/harness.ts
 // `launchActionRequest`): the epoch is minted once per process (`core/agent-limits.ts`
@@ -828,61 +855,80 @@ describe('actionRequest runtime', () => {
         ).toHaveLength(1);
     });
 
-    it('bounds concurrent pending requests at four and refuses manual execution', async () => {
-        const five = calls(
-            ...Array.from({ length: 5 }, (_, index) => ({
-                id: `q${index + 1}`,
-                name: 'actionRequest',
-                arguments: JSON.stringify({
-                    question: `Question ${index + 1}`,
-                    recommended: 'yes',
-                    options: [
-                        { id: 'yes', label: 'Yes' },
-                        { id: 'no', label: 'No' }
-                    ]
-                })
-            }))
-        );
+    it('bounds concurrent pending requests at ten and refuses the eleventh question', async () => {
+        // ELEVEN single questions in one message, with every handler GATED so none can
+        // settle while the turn is still dispatching. Ten are announced and await an
+        // owner; the eleventh is refused by the cap with its exact free-slot sentence.
+        // The cap is 10, not 4 (T1 2026-12-02), because one batch call may ask ten
+        // questions and must be able to reserve them all.
+        const events: HarnessEvent[] = [];
+        const gates: Array<{ resolve: (choice: HarnessActionChoice) => void }> = [];
 
-        const helper = brain(
+        const entry = brain(
             routed((request) => {
                 const results = realToolContents(request);
-                if (results.length >= 5) return answer('child done');
-                if (!request.messages.some((message) => message.role === 'assistant')) return five;
-                return answer('waiting');
-            })
-        );
-
-        const owner = brain(
-            routed((request) => {
-                if (isDirective(request)) return answer('option:yes');
-                const results = realToolContents(request);
-                if (results.length > 0) return answer('owner done');
+                if (results.length >= 10) return answer('all answered');
                 if (!request.messages.some((message) => message.role === 'assistant')) {
-                    return call('d1', 'delegate', '{"agent":"helper","input":"go"}');
+                    return calls(
+                        ...Array.from({ length: 11 }, (_, index) => ({
+                            id: `q${index + 1}`,
+                            name: 'actionRequest',
+                            arguments: JSON.stringify({
+                                question: `Question ${index + 1}?`,
+                                recommended: 'yes',
+                                options: [
+                                    { id: 'yes', label: 'Yes' },
+                                    { id: 'no', label: 'No' }
+                                ]
+                            })
+                        }))
+                    );
                 }
                 return answer('waiting');
             })
         );
 
         const writer = harness({
-            agents: { writer: owner, helper },
-            entry: 'writer',
+            agents: { writer: entry },
             presets: false,
-            interaction: { actionRequest: async () => ({ kind: 'option', optionId: 'yes' }) }
+            interaction: {
+                actionRequest: () =>
+                    new Promise<HarnessActionChoice>((resolve) => {
+                        gates.push({ resolve });
+                    })
+            },
+            report: { progress: (event) => void events.push(event) }
         });
 
-        await writer('go');
+        const running = writer('go');
         await flush();
 
-        const results = helper.messages.filter(
+        // Exactly ten host promises and ten cards; the eleventh never started.
+        expect(gates).toHaveLength(10);
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(10);
+
+        const refused = entry.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' &&
+                message.name === 'actionRequest' &&
+                message.content.includes('cannot start')
+        );
+        expect(refused?.content).toBe(
+            'actionRequest cannot start: it asks 1 question but only 0 of the 10 pending owner-question slots are free. Answer an open question first.'
+        );
+        expect((refused as { outcome?: string } | undefined)?.outcome).toBe('rejected');
+
+        // Release the ten so the run can take its next turn and finish.
+        for (const gate of gates) gate.resolve({ kind: 'option', optionId: 'yes' });
+        await running;
+        await flush();
+
+        const results = entry.messages.filter(
             (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
                 message.role === 'tool' && message.name === 'actionRequest'
         );
-        expect(results).toHaveLength(5);
-        expect(results.filter((message) => message.content.includes('already awaiting an owner'))).toHaveLength(1);
-        expect(results.filter((message) => message.content.includes('"answeredBy":"auto"'))).toHaveLength(4);
-        expect(writer.branches()).toHaveLength(4);
+        expect(results).toHaveLength(11);
+        expect(results.filter((message) => message.content.includes('"answeredBy":"owner"'))).toHaveLength(10);
 
         await expect(writer.executeTool('actionRequest', JSON.parse(REQUEST_ARGS))).rejects.toThrow(
             'Tool "actionRequest" is not available through executeTool: it requires the harness run that owns the conversation.'
@@ -939,5 +985,565 @@ describe('actionRequest runtime', () => {
             expect(result?.content).toContain('cannot be answered');
             expect(result?.content).not.toContain('"answeredBy"');
         }
+    });
+
+    // ------------------------------------------------------------------
+    // T1 2026-12-02 — the BATCH form (one call, 1-10 questions)
+    // ------------------------------------------------------------------
+
+    it('fans a root batch out into one request per question and returns ONE compact result', async () => {
+        const events: HarnessEvent[] = [];
+        const contexts: HarnessActionRequestContext[] = [];
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.some((content) => content.includes('"answers"'))) return answer('root done');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call('q1', 'actionRequest', batchArgs(questionArgs(1), questionArgs(2)));
+                }
+                return answer('waiting');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: async (context) => {
+                    contexts.push(context);
+                    // First question: an option (its resolved label must be carried, its
+                    // description must NOT be); second: free text, trimmed.
+                    return context.request.question === 'Question 1?'
+                        ? { kind: 'option', optionId: 'no' }
+                        : { kind: 'custom', text: '  the second answer  ' };
+                }
+            },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        await writer('go');
+        await flush();
+
+        const frames = events.filter(
+            (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                event.type === 'action_request'
+        );
+
+        // N frames, SAME callId, distinct request ids, in input order.
+        expect(frames.map((frame) => frame.callId)).toEqual(['q1', 'q1']);
+        expect(frames.map((frame) => frame.request.question)).toEqual([
+            'Question 1?',
+            'Question 2?'
+        ]);
+        const requestIds = frames.map((frame) => frame.request.requestId);
+        expect(requestIds[0]).toMatch(REQUEST_ID);
+        expect(requestIds[1]).toMatch(REQUEST_ID);
+        expect(requestIds[0]).not.toBe(requestIds[1]);
+
+        // The host saw one context per question, same call, in the same order.
+        expect(contexts.map((context) => context.callId)).toEqual(['q1', 'q1']);
+        expect(contexts.map((context) => context.requestId)).toEqual(requestIds);
+
+        // Both cards are announced before BOTH answers are reported, and the result
+        // lands after every answer.
+        expect(
+            events
+                .filter((event) =>
+                    ['action_request', 'action_answer', 'tool_result'].includes(event.type)
+                )
+                .map((event) => (event.type === 'tool_result' ? `${event.type}:${event.name}` : event.type))
+        ).toEqual([
+            'action_request',
+            'action_request',
+            'action_answer',
+            'action_answer',
+            'tool_result:actionRequest'
+        ]);
+
+        expect(
+            events
+                .filter(
+                    (event): event is Extract<HarnessEvent, { type: 'action_answer' }> =>
+                        event.type === 'action_answer'
+                )
+                .map((event) => event.answer)
+        ).toEqual([
+            { requestId: requestIds[0], choice: { kind: 'option', optionId: 'no' }, source: 'owner' },
+            {
+                requestId: requestIds[1],
+                choice: { kind: 'custom', text: 'the second answer' },
+                source: 'owner'
+            }
+        ]);
+
+        const results = entry.messages.filter(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' && message.name === 'actionRequest'
+        );
+        expect(results).toHaveLength(1);
+        expect(JSON.parse(results[0].content)).toEqual({
+            answers: [
+                {
+                    requestId: requestIds[0],
+                    answeredBy: 'owner',
+                    choice: { kind: 'option', optionId: 'no', label: 'No 1' }
+                },
+                {
+                    requestId: requestIds[1],
+                    answeredBy: 'owner',
+                    choice: { kind: 'custom', text: 'the second answer' }
+                }
+            ]
+        });
+        // Compact means compact: the option description the model already sent is not
+        // repeated in a batch answer.
+        expect(results[0].content).not.toContain('No 1 —');
+    });
+
+    it('delivers ten 4,000-character custom answers intact (R5 result budget)', async () => {
+        // The largest legal batch: ten custom answers at the per-choice ceiling. The
+        // JSON document is ~41 KB, ABOVE the 32 KiB per-result cap, so this is the
+        // regression that proves the per-call `ACTION_BATCH_RESULT_BUDGET_BYTES` raise is
+        // real: a JSON document over budget is REFUSED, never cut, so a missing raise
+        // would deliver the refusal sentence instead of these answers.
+        const events: HarnessEvent[] = [];
+        const seen: HarnessStreamRequest[] = [];
+        const total = 10;
+        // EXACTLY 4,000 characters for every index: two index characters + 3,998.
+        const longAnswer = (index: number): string =>
+            `${String(index).padStart(2, '0')}${'x'.repeat(3998)}`;
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.some((content) => content.includes('"answers"'))) return answer('root done');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call(
+                        'q1',
+                        'actionRequest',
+                        batchArgs(...Array.from({ length: total }, (_, index) => questionArgs(index + 1)))
+                    );
+                }
+                return answer('waiting');
+            }, seen)
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: async (context) => {
+                    const index = Number(/\d+/.exec(context.request.question)?.[0] ?? '0');
+                    return { kind: 'custom', text: longAnswer(index) };
+                }
+            },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        await writer('go');
+        await flush();
+
+        const requestIds = events
+            .filter(
+                (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                    event.type === 'action_request'
+            )
+            .map((frame) => frame.request.requestId);
+        expect(requestIds).toHaveLength(total);
+
+        const result = entry.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' && message.name === 'actionRequest'
+        );
+
+        // Byte size above the 32 KiB default cap and below the 64 KiB batch budget.
+        expect(Buffer.byteLength(String(result?.content), 'utf8')).toBeGreaterThan(32_768);
+        expect((result as { outcome?: string } | undefined)?.outcome).toBeUndefined();
+
+        // EVERY answer, exactly, in input order — not a refusal sentence, not a cut.
+        expect(JSON.parse(String(result?.content))).toEqual({
+            answers: requestIds.map((requestId, index) => ({
+                requestId,
+                answeredBy: 'owner' as const,
+                choice: { kind: 'custom' as const, text: longAnswer(index + 1) }
+            }))
+        });
+        for (let index = 1; index <= total; index += 1) {
+            expect(String(result?.content)).toContain(longAnswer(index));
+        }
+
+        // AND it is what the NEXT provider request actually carries: the projection and
+        // the committed message are byte-identical (the whole point of a delivery budget).
+        expect(seen).toHaveLength(2);
+        const deliveredToModel = toolMessages(seen[1])
+            .map((message) => message.content)
+            .find((content) => content.includes('"answers"'));
+        expect(deliveredToModel).toBe(String(result?.content));
+    });
+
+    it('refuses an eleven-question batch before emitting any frame', async () => {
+        const events: HarnessEvent[] = [];
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.length > 0) return answer('recovered');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call(
+                        'q1',
+                        'actionRequest',
+                        batchArgs(...Array.from({ length: 11 }, (_, index) => questionArgs(index + 1)))
+                    );
+                }
+                return answer('waiting');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: { actionRequest: async () => ({ kind: 'option', optionId: 'yes' }) },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const message = await writer('go');
+        await flush();
+
+        expect(message.content).toBe('recovered');
+        // The schema bounds `questions` at 10, so the call never reaches the runtime:
+        // no card exists for a question the cap would have to refuse.
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(0);
+
+        const result = entry.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' && message.name === 'actionRequest'
+        );
+        expect(result?.content).toContain('$.questions must contain at most 10 items.');
+        expect((result as { outcome?: string } | undefined)?.outcome).toBe('rejected');
+    });
+
+    it('refuses a batch whole when only some of its slots are free', async () => {
+        // Nine single questions are still OPEN when the two-question batch is
+        // dispatched (the handler gates them, so they cannot drain mid-turn). The batch
+        // must reserve BOTH slots atomically: it is refused whole, and neither of its
+        // cards is emitted, so a client never sees half a batch.
+        const events: HarnessEvent[] = [];
+        const gates: Array<{ resolve: (choice: HarnessActionChoice) => void }> = [];
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.length >= 9) return answer('all answered');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return calls(
+                        ...Array.from({ length: 9 }, (_, index) => ({
+                            id: `s${index + 1}`,
+                            name: 'actionRequest',
+                            arguments: JSON.stringify(questionArgs(index + 1))
+                        })),
+                        {
+                            id: 'q1',
+                            name: 'actionRequest',
+                            arguments: batchArgs(questionArgs(10), questionArgs(11))
+                        }
+                    );
+                }
+                return answer('waiting');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: () =>
+                    new Promise<HarnessActionChoice>((resolve) => {
+                        gates.push({ resolve });
+                    })
+            },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const running = writer('go');
+        await flush();
+
+        // Nine host promises exist; the batch never called the handler at all.
+        expect(gates).toHaveLength(9);
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(9);
+
+        const refused = entry.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' &&
+                message.name === 'actionRequest' &&
+                message.content.includes('cannot start')
+        );
+        expect(refused?.content).toBe(
+            'actionRequest cannot start: it asks 2 questions but only 1 of the 10 pending owner-question slots are free. Answer an open question first.'
+        );
+        expect((refused as { outcome?: string } | undefined)?.outcome).toBe('rejected');
+
+        // Let the nine answered questions release the run so the test can finish.
+        for (const gate of gates) gate.resolve({ kind: 'option', optionId: 'yes' });
+        await running;
+        await flush();
+
+        const results = entry.messages.filter(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' && message.name === 'actionRequest'
+        );
+        expect(results).toHaveLength(10);
+        expect(results.filter((message) => message.content.includes('"answeredBy"'))).toHaveLength(9);
+    });
+
+    it('fails a batch with the failing question named and aborts every sibling handler', async () => {
+        const aborted: string[] = [];
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.length > 0) return answer('recovered');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call('q1', 'actionRequest', batchArgs(questionArgs(1), questionArgs(2), questionArgs(3)));
+                }
+                return answer('waiting');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: (context, signal) => {
+                    if (context.request.question === 'Question 2?') {
+                        return Promise.reject(new Error('owner said no'));
+                    }
+
+                    return new Promise<HarnessActionChoice>((_resolve, reject) => {
+                        signal.addEventListener('abort', () => {
+                            aborted.push(context.request.question);
+                            reject(new Error('aborted by the failed sibling'));
+                        });
+                    });
+                }
+            }
+        });
+
+        await writer('go');
+        await flush();
+
+        const result = entry.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' && message.name === 'actionRequest'
+        );
+        // The FIRST failure by time is named — not the sibling it aborted (a cascade
+        // rejection would otherwise be reported as the cause).
+        expect(result?.content).toBe(
+            'Tool "actionRequest" failed: actionRequest owner handler failed for question 2 of 3: owner said no'
+        );
+        expect((result as { outcome?: string } | undefined)?.outcome).toBe('failed');
+        expect(aborted).toEqual(['Question 1?', 'Question 3?']);
+    });
+
+    it('cancels a whole batch through toolCancel and settles every host promise', async () => {
+        const events: HarnessEvent[] = [];
+        const aborted: string[] = [];
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.some((content) => content.includes('was cancelled before it completed'))) {
+                    return answer('cancelled done');
+                }
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return calls(
+                        {
+                            id: 'q1',
+                            name: 'actionRequest',
+                            arguments: batchArgs(questionArgs(1), questionArgs(2), questionArgs(3))
+                        },
+                        { id: 'k2', name: 'toolCancel', arguments: '{"callId":"q1"}' }
+                    );
+                }
+                return answer('placeholder turn');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: (context, signal) =>
+                    new Promise<HarnessActionChoice>((_resolve, reject) => {
+                        signal.addEventListener('abort', () => {
+                            aborted.push(context.request.question);
+                            reject(new Error('aborted'));
+                        });
+                    })
+            },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const message = await writer('go');
+        await flush();
+
+        expect(message.content).toBe('cancelled done');
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(3);
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(0);
+        // The ONE linked batch controller aborts EVERY handler, in registration order.
+        expect(aborted).toEqual(['Question 1?', 'Question 2?', 'Question 3?']);
+        // The call settled exactly once, as the cancelled control outcome.
+        expect(
+            entry.messages.filter(
+                (entryMessage) =>
+                    entryMessage.role === 'tool' && entryMessage.name === 'actionRequest'
+            )
+        ).toHaveLength(1);
+        // No hold is left behind, so the run took its next turn.
+        expect(events.filter((event) => event.type === 'action_answer')).toEqual([]);
+    });
+
+    // REGRESSION (T1 partial-batch replay). The first batch implementation emitted every
+    // `action_answer` only after ALL N settled, so answering Q1 and then losing the run
+    // before Q2 left the recorded turn with both `action_request` frames and NO answer
+    // frame for Q1; a reload re-projected BOTH cards as expired and the compiled group
+    // said "0 of 2 answered". Answers are now reported per question as they settle.
+    it('keeps a partial batch answer when the run dies before the last question', async () => {
+        const events: HarnessEvent[] = [];
+        const gates = Array.from({ length: 2 }, () => deferred<HarnessActionChoice>());
+        let started = 0;
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.some((content) => content.includes('"answers"'))) return answer('after batch');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call('q1', 'actionRequest', batchArgs(questionArgs(1), questionArgs(2)));
+                }
+                return answer('waiting');
+            })
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: { actionRequest: () => gates[started++].promise },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const controller = new AbortController();
+        const running = writer('go', { signal: controller.signal });
+        await flush();
+
+        const requestIds = events
+            .filter(
+                (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                    event.type === 'action_request'
+            )
+            .map((frame) => frame.request.requestId);
+        expect(requestIds).toHaveLength(2);
+        expect(started).toBe(2);
+
+        // Answer ONLY Q1 and let its own frame land (the fix: it is reported now, not
+        // after Q2).
+        gates[0].resolve({ kind: 'option', optionId: 'yes' });
+        await flush();
+
+        expect(
+            events
+                .filter((event) => event.type === 'action_answer')
+                .map((event) => event.requestId)
+        ).toEqual([requestIds[0]]);
+
+        // The turn is cancelled/expired before Q2 is answered.
+        controller.abort(new Error('turn cancelled after the first answer'));
+        await expect(running).rejects.toThrow('turn cancelled after the first answer');
+        await flush();
+
+        // PERSISTED: exactly one answer frame, for Q1; both questions were announced.
+        expect(
+            events
+                .filter((event) => event.type === 'action_answer')
+                .map((event) => event.requestId)
+        ).toEqual([requestIds[0]]);
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(2);
+
+        // REPLAY through the SAME projector a reload uses. The expired set is the
+        // server's derivation (sessions.ts:1505): recorded/completed ids minus answered.
+        const answerIndex = events.findIndex((event) => event.type === 'action_answer');
+        const record = {
+            id: 'turn-1',
+            index: 0,
+            prompt: 'ask both',
+            status: 'cancelled',
+            startedAt: 1,
+            updatedAt: 2,
+            events,
+            eventTimes: events.map((_event, index) => index + 1)
+        } as unknown as SessionTurn;
+
+        const display = projectTurn(record, {
+            entry: 'writer',
+            expiredRequestIds: expiredActionRequestIds(requestIds, [requestIds[0]])
+        } as DisplayProjectContext).display;
+
+        type ActionNode = {
+            state: string;
+            action?: {
+                requestId?: string;
+                answered?: { choice: unknown; source: string; at: number };
+                expired?: boolean;
+            };
+        };
+        const steps = display.sections.flatMap((section) =>
+            section.nodes.filter((node) => node.kind === 'action')
+        ) as ActionNode[];
+
+        expect(
+            steps.map((step) => ({
+                requestId: step.action?.requestId,
+                state: step.state,
+                answered: step.action?.answered,
+                expired: step.action?.expired
+            }))
+        ).toEqual([
+            {
+                requestId: requestIds[0],
+                state: 'ok',
+                answered: {
+                    choice: { kind: 'option', optionId: 'yes' },
+                    source: 'owner',
+                    at: answerIndex + 1
+                },
+                expired: false
+            },
+            {
+                requestId: requestIds[1],
+                state: 'cancelled',
+                answered: undefined,
+                expired: true
+            }
+        ]);
+
+        // GROUP PROGRESS is derived from those card states
+        // (packages/loadscript/harness/src/frontend/ui/turns.ts:7938-7959, mirrored here
+        // byte for byte): one answered + one expired, never "0 of 2 answered".
+        const answered = steps.filter(
+            (step) => step.state === 'ok' && step.action?.answered !== undefined
+        ).length;
+        const expired = steps.filter((step) => step.action?.expired === true).length;
+        const total = steps.length;
+        const progress =
+            answered === total
+                ? `All ${total} questions answered`
+                : expired > 0
+                  ? `${answered} of ${total} answered — some questions expired before they were answered`
+                  : answered === 0
+                    ? `0 of ${total} answered — answer all to continue`
+                    : `${answered} of ${total} answered — ${total - answered - expired} remaining`;
+
+        expect({ answered, expired, total }).toEqual({ answered: 1, expired: 1, total: 2 });
+        expect(progress).toBe('1 of 2 answered — some questions expired before they were answered');
+        expect(progress).not.toBe('0 of 2 answered — answer all to continue');
     });
 });

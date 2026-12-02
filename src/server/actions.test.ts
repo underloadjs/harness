@@ -477,40 +477,43 @@ describe('SessionStore owner interaction', () => {
         expect(unknownSession.message).toBe('Unknown session "missing-session".');
     });
 
-    it('bounds a session at four unanswered questions and settles all four', async () => {
+    it('bounds a session at ten unanswered questions, admits one full batch, and settles all ten', async () => {
         const preset = capturePreset();
         const store = new SessionStore(DEFAULTS, createHarnessRegistry([preset]));
         const created = await store.create('worker');
 
-        const first = preset.captured.handler!(contextOf('req-a'), new AbortController().signal);
-        const second = preset.captured.handler!(contextOf('req-b'), new AbortController().signal);
-        const third = preset.captured.handler!(contextOf('req-c'), new AbortController().signal);
-        const fourth = preset.captured.handler!(contextOf('req-d'), new AbortController().signal);
+        // ONE batch call, as the runtime hands it to the host: ten questions share the
+        // call and differ only by request id / request. T1 2026-12-02 raised the cap from
+        // 4 to 10 precisely so a full batch reserves every slot and is never splintered
+        // by this independent server guard.
+        const batch = Array.from({ length: 10 }, (_, index) =>
+            preset.captured.handler!(
+                contextOf(`req-${index + 1}`),
+                new AbortController().signal
+            )
+        );
 
-        const fifth = preset.captured.handler!(contextOf('req-e'), new AbortController().signal);
-        await expect(fifth).rejects.toThrow(
-            'This session already has 4 unanswered action requests; answer one before asking another.'
+        const eleventh = preset.captured.handler!(contextOf('req-11'), new AbortController().signal);
+        await expect(eleventh).rejects.toThrow(
+            'This session already has 10 unanswered action requests; answer one before asking another.'
         );
 
         // The refused request was still announced by the runtime, so its card is
         // expired (409), not unknown (404).
         const refused = await sessionErrorOf(() =>
-            store.answerAction(created.id, 'req-e', { kind: 'option', optionId: 'a' })
+            store.answerAction(created.id, 'req-11', { kind: 'option', optionId: 'a' })
         );
         expect(refused.status).toBe(409);
-        expect(refused.message).toBe('Action request "req-e" was already answered or has expired.');
+        expect(refused.message).toBe('Action request "req-11" was already answered or has expired.');
 
-        store.answerAction(created.id, 'req-a', { kind: 'option', optionId: 'a' });
-        store.answerAction(created.id, 'req-b', { kind: 'option', optionId: 'a' });
-        store.answerAction(created.id, 'req-c', { kind: 'option', optionId: 'a' });
-        store.answerAction(created.id, 'req-d', { kind: 'option', optionId: 'a' });
+        // All ten are registered and answerable, and each settles its own promise.
+        for (let index = 0; index < 10; index += 1) {
+            store.answerAction(created.id, `req-${index + 1}`, { kind: 'option', optionId: 'a' });
+        }
 
-        await expect(Promise.all([first, second, third, fourth])).resolves.toEqual([
-            { kind: 'option', optionId: 'a' },
-            { kind: 'option', optionId: 'a' },
-            { kind: 'option', optionId: 'a' },
-            { kind: 'option', optionId: 'a' }
-        ]);
+        await expect(Promise.all(batch)).resolves.toEqual(
+            Array.from({ length: 10 }, () => ({ kind: 'option', optionId: 'a' }))
+        );
     });
 
     it('expires the pending answer when the run signal aborts, settling once', async () => {

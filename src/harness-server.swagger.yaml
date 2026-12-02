@@ -287,7 +287,7 @@ paths:
                   attachment_bytes: 4194304
                   total_attachment_bytes: 8388608
                   result_references: 16
-                  pending_actions: 4
+                  pending_actions: 10
                   steer_records: 64
                   created_tools: 32
                   # The default-window figure: 8192 tokens x 4 bytes of the built-in
@@ -1644,7 +1644,8 @@ paths:
       operationId: listSessionActions
       summary: List the owner questions still waiting for an answer
       description: >-
-        Live pending requests only, in the order they were opened, at most 4 per session. Each entry is
+        Live pending requests only, in the order they were opened, at most 10 per session (a batch call
+        asks up to 10 questions and each is its own pending request). Each entry is
         the verbatim `HarnessActionRequest` the model produced plus the routing context a reconnecting
         client needs to answer the right one: the turn whose run is parked, the conversation it came
         from, and the agent that asked. A request restored from disk is expired and is NOT listed,
@@ -4410,7 +4411,9 @@ components:
         pending_actions:
           type: integer
           minimum: 0
-          description: Live owner questions open per session.
+          description: >-
+            Live owner questions open per session. One `actionRequest` call may ask up to 10 questions in a
+            batch, and each question is its own pending request, so this bound admits one full batch.
         steer_records:
           type: integer
           minimum: 1
@@ -7768,8 +7771,8 @@ components:
       type: object
       description: >-
         Envelope of the owner questions still waiting. Live requests only, in the order they were opened, at
-        most 4. A request restored from disk is expired and is NOT listed, because its promise no longer
-        exists.
+        most 10 (one `actionRequest` call may ask up to 10 questions, and each becomes its own pending request).
+        A request restored from disk is expired and is NOT listed, because its promise no longer exists.
       required: [session_id, actions, revision]
       additionalProperties: false
       properties:
@@ -7777,7 +7780,7 @@ components:
           type: string
         actions:
           type: array
-          maxItems: 4
+          maxItems: 10
           items:
             $ref: '#/components/schemas/PendingAction'
         revision:

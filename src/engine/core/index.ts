@@ -187,6 +187,8 @@ export {
     MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES,
     MODEL_TOOL_RESULTS_PER_TURN_BUDGET_SHARE,
     MODEL_TOOL_RESULTS_PER_TURN_BUDGET_TOKENS,
+    // T1 2026-12-02 — the one per-call raise (a batch `actionRequest` result).
+    ACTION_BATCH_RESULT_BUDGET_BYTES,
     boundToolResult,
     createToolResultTurnBudget,
     toolResultBudgetsForContextTokens,
@@ -463,6 +465,7 @@ export {
     validateActionChoice,
     validateActionRequestParameters
 } from './action';
+export type { ActionRequestParameters, HarnessActionRequestQuestion } from './action';
 // N3 branch foundation. `agentBranchOf` is the INTERNAL accessor that keeps a
 // branch id out of the public Agent type; the rest are the runtime's contracts
 // for creating branches, materializing/incorporating history and enforcing the

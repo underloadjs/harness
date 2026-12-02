@@ -2026,6 +2026,34 @@ export type HarnessActionResult = {
         | { kind: 'custom'; text: string };
 };
 
+// ONE question of a BATCH `actionRequest` call (the `questions[]` form). It is
+// shaped exactly like the single form's model arguments; the runtime mints one
+// requestId per entry and fans the batch out into N ordinary single-question
+// requests, so no wire type changes.
+export type HarnessActionQuestion = {
+    question: string;
+    recommended: string;
+    options: HarnessActionOption[];
+};
+
+// ONE compact answer inside a batch result. Same identity and answer fields as
+// HarnessActionResult, WITHOUT the option description: a batch of 10 answers is
+// delivered as ONE tool result, and repeating 10 descriptions would spend the
+// model's result budget on prose the model never acted on.
+export type HarnessActionBatchAnswer = {
+    requestId: string;
+    answeredBy: 'owner' | 'auto';
+    choice:
+        | { kind: 'option'; optionId: string; label: string }
+        | { kind: 'custom'; text: string };
+};
+
+// The tool result of a BATCH `actionRequest` call: one answer per input question,
+// in the SAME ORDER as `questions[]`, with no question text and no descriptions.
+export type HarnessActionBatchResult = {
+    answers: HarnessActionBatchAnswer[];
+};
+
 // What a host action handler sees. `agent`/`branchId`/`threadId`/`callId`
 // identify the requester precisely; `request` is already parsed and validated.
 export type HarnessActionRequestContext = {

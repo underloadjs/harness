@@ -636,4 +636,95 @@ describe('actionRequest question hold (R1/R2/R3)', () => {
         expect(toolResultContents(entry.messages)[0]).not.toContain('answeredBy');
         expect(vi.getTimerCount()).toBe(0);
     });
+
+    // R2 for the BATCH form (T1 2026-12-02). One `actionRequest` call asking N questions
+    // is N cards but ONE sync-group member (the CALL), so the run spends exactly ONE model
+    // request after the LAST answer lands — never one per question. Each answer removes a
+    // pending question but only the last one drains the group.
+    it('holds a whole batch as one sync group and spends one turn after the last answer', async () => {
+        const seen: HarnessStreamRequest[] = [];
+        const events: HarnessEvent[] = [];
+        const gates = Array.from({ length: 3 }, () => deferred<HarnessActionChoice>());
+        let started = 0;
+
+        const batch = JSON.stringify({
+            questions: Array.from({ length: 3 }, (_, index) => ({
+                question: `Question ${index + 1}?`,
+                recommended: 'yes',
+                options: [
+                    { id: 'yes', label: 'Yes' },
+                    { id: 'no', label: 'No' }
+                ]
+            }))
+        });
+
+        const entry = brain(
+            routed((request) => {
+                const results = realToolContents(request);
+                if (results.some((content) => content.includes('"answers"'))) return answer('batch done');
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    return call('q1', 'actionRequest', batch);
+                }
+                // R1: no placeholder turn while the batch is open.
+                return answer('placeholder turn');
+            }, seen)
+        );
+
+        const writer = harness({
+            agents: { writer: entry },
+            presets: false,
+            interaction: {
+                actionRequest: () => gates[started++].promise
+            },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const state = probe(writer('go'));
+        await flush();
+
+        // All three host promises are registered from ONE call, and the run is held.
+        expect(started).toBe(3);
+        expect(events.filter((event) => event.type === 'action_request')).toHaveLength(3);
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(0);
+        expect(seen).toHaveLength(1);
+        expect(state.status).toBe('pending');
+
+        // First answer: that question's own `action_answer` is reported NOW (partial
+        // batches persist what they received) — but the CALL is not settled, so the run
+        // still takes no turn.
+        gates[0].resolve({ kind: 'option', optionId: 'yes' });
+        await flush();
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(1);
+        expect(seen).toHaveLength(1);
+        expect(state.status).toBe('pending');
+
+        // Second answer: its frame is reported too, and the run is STILL held by the
+        // one unanswered question.
+        gates[1].resolve({ kind: 'custom', text: 'middle answer' });
+        await flush();
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(2);
+        expect(seen).toHaveLength(1);
+        expect(state.status).toBe('pending');
+
+        // THE LAST ANSWER drains the whole group: exactly ONE new request, and its
+        // transcript carries the ONE compact batch result with all three answers.
+        gates[2].resolve({ kind: 'option', optionId: 'no' });
+        await flush();
+
+        expect(seen).toHaveLength(2);
+        expect(state.status).toBe('resolved');
+        expect(state.value).toMatchObject({ content: 'batch done' });
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(3);
+
+        const delivered = JSON.parse(
+            toolContents(seen[1]).find((content) => content.includes('"answers"')) ?? '{}'
+        );
+        expect(delivered.answers).toHaveLength(3);
+        expect(delivered.answers.map((entryAnswer: { choice: { kind: string } }) => entryAnswer.choice.kind)).toEqual([
+            'option',
+            'custom',
+            'option'
+        ]);
+        expect(vi.getTimerCount()).toBe(0);
+    });
 });

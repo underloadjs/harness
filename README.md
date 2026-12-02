@@ -2507,6 +2507,61 @@ actionRequest({
 //              { kind: 'custom', text } }
 ```
 
+#### Batch questions, one call
+
+The same tool accepts a **batch** of 1–10 independent questions in one call. Each
+entry has exactly the single form's shape, and the top-level union disallows
+sending both forms:
+
+```ts
+actionRequest({
+    questions: [
+        { question: 'Which target should I patch?', recommended: 'core',
+          options: [{ id: 'core', label: 'Core module' }, { id: 'ui', label: 'UI layer' }] },
+        { question: 'Should I update the tests first?', recommended: 'yes',
+          options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }] }
+    ]
+})
+// -> { answers: [
+//      { requestId, answeredBy: 'owner' | 'auto',
+//        choice: { kind: 'option', optionId, label } | { kind: 'custom', text } }
+//    ] }
+```
+
+- **A batch is N ordinary questions on the wire.** The runtime fans the call out
+  into one single-question request per entry: **one `requestId`, one
+  `action_request` frame and one card each**, all sharing the call's `callId`, and
+  the server's answer route is called once per question. `HarnessActionRequest` /
+  `Choice` / `Answer` stay single-question types.
+- **Every question must be answered.** The call holds the run until the LAST
+  answer lands; the provider is not prompted between questions, so a batch costs
+  exactly one turn after the last answer (the same sync-group rule as one
+  question). `action_answer` frames are reported for every question before the
+  single tool result is delivered.
+- **All slots are reserved atomically.** A batch either reserves all N pending
+  slots or is refused whole with the free-slot count named — it never emits half a
+  batch. The pending cap is **10** per harness and per session, exactly the batch
+  maximum.
+- **The batch result is compact.** `answers[]` is in input order and carries the
+  request id, `answeredBy`, and the choice — an option's resolved `label` but not
+  its `description` (the model already has it), and no question text.
+- **The batch result has its own delivery budget.** Ten maximum-length custom
+  answers are ~41 KB of JSON, above the ordinary 32 KiB per-result cap, so a
+  recognised batch result is delivered under a 64 KiB per-call budget
+  (`ACTION_BATCH_RESULT_BUDGET_BYTES`). The per-turn aggregate is unchanged.
+- **Delivery-budget limitation.** That 64 KiB is sized for ordinary answers, not for
+  ten *worst-case* ones: text that escapes heavily still counts its escaped bytes, so
+  ~4 000 CJK characters per answer (~121 KB) or answer text that is mostly quotes
+  (~81 KB) can exceed the budget. A JSON document over budget is **refused whole**
+  (never cut), so such an extreme batch returns the refusal sentence instead of its
+  answers — there is no paging tool for batch results in this pass. Normal-length
+  prose, ASCII, and moderate non-ASCII fit comfortably; a model that needs
+  pathological-length answers should ask fewer questions or shorter ones.
+- **A child/fork batch is answered by ONE owner fork.** The fork gets one
+  directive listing every question and must reply with exactly N numbered lines
+  (`1:option:<id>` / `1:custom:<text>`, …); a wrong line count, a wrong index, or
+  an invalid answer is an explicit failure, never replaced by a recommendation.
+
 - **Options are bounded and strict.** 2–8 options; each id is 1–32 characters of
   letters/digits/`_`/`-`, unique within the request; each label is 1–120
   characters; `description` is optional and ≤500. Unknown properties are rejected.
@@ -2535,7 +2590,7 @@ actionRequest({
 - **Pending questions do not survive.** Cancellation, the end of the turn, session
   deletion/shutdown, or a restart expires every unanswered request; a restart never
   resumes one and a stale answer is a conflict, not a new run. The server allows at
-  most four pending questions per session.
+  most **ten** pending questions per session (one full batch).
 
 On the server, answer one pending question with the only owner-answer route:
 
@@ -2550,7 +2605,10 @@ unknown session or request id, `409` already answered or expired. Answering is
 **allowed while the session is busy** — the active run is awaiting exactly this
 answer. The route only settles the pending promise; it never enqueues a turn.
 
-The UI renders one card per `action_request`. For a root request it lists the
+The UI renders one card per `action_request`. A batch `actionRequest` therefore
+produces N cards (all sharing the call's `callId`), so a grouped frontend can present
+them as one deck of per-question cards; each is answered through the same route, and
+the card component itself is unchanged. For a root question it lists the
 recommended option first, then the alternatives, and **always** a free-text
 "Your own answer"; nothing is submitted until the user selects an option or types a
 custom answer and presses **Answer**. A non-root (delegation/fork/autoanswer) request is a read-only card,
@@ -4853,7 +4911,7 @@ create sessions and drive tools, so use this only on a trusted network.
     "body_bytes": 1000000, "submit_body_bytes": 16777216, "input_chars": 200000,
     "pending_tasks": 100, "thread_records": 256, "attachments_per_turn": 4,
     "attachment_bytes": 4194304, "total_attachment_bytes": 8388608,
-    "result_references": 16, "pending_actions": 4, "steer_records": 64,
+    "result_references": 16, "pending_actions": 10, "steer_records": 64,
     "created_tools": 32, "tool_result_bytes": 262144,
     "page_limit_default": 25, "page_limit_max": 100
   },

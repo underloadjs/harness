@@ -149,7 +149,7 @@ agent counts, bound nesting: a chain of delegations visits strictly descending r
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `forks` | `HarnessForkConfiguration` | all defaults | N3 fork/branch bounds and the `threadFork` capability. `enabled` defaults **`true`**, so `threadFork` is registered even when `forks` is omitted; `forks: { enabled: false }` removes the tool and refuses every branch. Defaults: `maxDepth: 2`, `maxConcurrent: 4`, `maxHistoryBytes: 8 MiB`, `maxBranchRecords: 64`; each numeric bound must be a positive safe integer, validated at construction. |
-| `interaction` | `HarnessInteractionConfiguration` | absent | Owner interaction. **Presence** registers the core `actionRequest` tool. `actionRequest: (context, signal) => Promise<HarnessActionChoice>` is the host answerer; `autoAnswer` defaults `true` and only governs a child/fork request's automatic owner fork — it never selects an option by itself. At most four requests may await an owner at once. |
+| `interaction` | `HarnessInteractionConfiguration` | absent | Owner interaction. **Presence** registers the core `actionRequest` tool. `actionRequest: (context, signal) => Promise<HarnessActionChoice>` is the host answerer; `autoAnswer` defaults `true` and only governs a child/fork request's automatic owner fork — it never selects an option by itself. One call may ask ONE question or a `questions[]` batch of 1-10 (each entry becomes its own card/request, and the call waits for every answer); at most **ten** requests may await an owner at once. |
 
 ### 3.5 Reporting
 

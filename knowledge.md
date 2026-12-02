@@ -6585,12 +6585,42 @@ type HarnessActionRequest = {
 };
 ```
 
-- Strict parser (`validateActionRequestParameters`): plain object only; exactly
-  `question`/`recommended`/`options`; no `allowCustom` argument (unknown properties
-  are rejected). Bounds: question 1..4000, options 2..8, id 1..32 matching
-  `^[A-Za-z0-9_-]+$`, unique ids, label 1..120, description trimmed and ≤500
-  (blank is omitted). Ids/labels/question are trimmed by the parser. An unknown
-  `recommended` id is an error, never a fallback to `options[0]`.
+- Strict parser (`validateActionRequestParameters`): plain object only; EXACTLY ONE
+  form. The single form is exactly `question`/`recommended`/`options`; the batch form
+  is exactly `questions` (1..10 entries, each shaped like the single form); mixing
+  them or sending neither is rejected with a sentence naming both. No `allowCustom`
+  argument in either form (unknown properties are rejected). Bounds per question:
+  question 1..4000, options 2..8, id 1..32 matching `^[A-Za-z0-9_-]+$`, unique ids
+  WITHIN that question, label 1..120, description trimmed and ≤500 (blank is
+  omitted). Ids/labels/question are trimmed by the parser. An unknown `recommended`
+  id is an error, never a fallback to `options[0]`. The parser returns a
+  discriminated result `{ kind: 'single', question, recommended, options } |
+  { kind: 'batch', questions }`.
+- **The batch form (`questions[]`, T1 2026-12-02) is a fan-out, not a new wire
+  shape.** One call mints N `request-<epoch>-<n>` ids and N ordinary
+  `HarnessActionRequest`s (each with its own `action_request` frame, card and answer
+  route call; all share the call's `callId`), reserves all N pending slots
+  atomically (`pendingActionRequests.size + N > MAX_PENDING_ACTION_REQUESTS` refuses
+  the whole call before anything is minted or emitted), and the call's task waits for
+  EVERY answer. `action_answer` is emitted for each question AS ITS HOST ANSWER
+  SETTLES (validated against that question's request first), so a turn cancelled or
+  expired between two answers still records the answers it received — replay then
+  marks only the unanswered cards expired, never the whole group. The tool result is
+  ONE compact JSON document `{ answers: [ { requestId, answeredBy, choice } ] }` in
+  input order, built after all N settle, with an option's resolved `label` but NOT
+  its `description` and no question text (`HarnessActionBatchResult` /
+  `HarnessActionBatchAnswer`).
+- A recognised batch result is the ONE delivery allowed a larger per-call budget:
+  `ACTION_BATCH_RESULT_BUDGET_BYTES` (64 KiB) instead of the 32 KiB per-result cap,
+  because ten 4,000-character custom answers are ~41 KB of JSON and a JSON document
+  over budget is REFUSED rather than cut (`src/engine/core/result-budget.ts`). The
+  96 KiB per-turn aggregate is unchanged; the raise is applied only when
+  `call.name === 'actionRequest'` AND the returned value has a root `answers` array.
+  LIMITATION (stated, not fixed): the 64 KiB number is sized for ordinary answers.
+  The budget counts ESCAPED payload bytes, so ten MAXIMUM-length answers of heavily
+  escaped text (e.g. ~4,000 CJK characters each, ~121 KB, or quote-heavy text,
+  ~81 KB) exceed it and the whole batch is refused — there is no paging tool for
+  batch results in this pass. Normal-length prose/ASCII/moderate non-ASCII fits.
 - `allowCustom` is always true: an owner can always answer
   `{ kind: 'custom', text }` (trimmed, 1..4000). `validateActionChoice` accepts
   exactly `{ kind: 'option', optionId }` or `{ kind: 'custom', text }`; an option
@@ -6609,9 +6639,11 @@ type HarnessActionRequest = {
   id from an earlier process can never collide with a live one. It is minted per
   request, so a client must carry the value from the frame that reports it rather than
   construct it.
-- Pending limit: at most 4 unresolved requests per harness (`src/harness.ts`) and
-  per session (`MAX_PENDING_ACTIONS` in `src/server/sessions.ts`). A fifth is
-  rejected for the model, never auto-answered.
+- Pending limit: at most 10 unresolved requests per harness
+  (`MAX_PENDING_ACTION_REQUESTS`) and per session (`MAX_PENDING_ACTIONS`,
+  `src/server/sessions.ts`) — the batch maximum, so one full batch always fits. An
+  over-cap request is rejected for the model, never auto-answered, and the sentence
+  names the free-slot count.
 - Root runs: only the host handler can answer. If it is absent, the tool result is
   a readable "no interaction.actionRequest handler" failure; the recommendation is
   never selected automatically.
@@ -6624,7 +6656,11 @@ type HarnessActionRequest = {
   or any tool call is an explicit failure. `forks.enabled` must be true and
   `autoAnswer !== false`. The answer is delivered only to the requester's
   `actionRequest` tool result; the owner transcript is unchanged. The autoanswer
-  branch inherits the owner's role and records `tools: []`.
+  branch inherits the owner's role and records `tools: []`. A CHILD batch gets ONE
+  owner fork (N forks would spend N concurrency slots on one interaction): its
+  directive lists every numbered question and the reply must be exactly N numbered
+  lines (`1:option:<id>` / `1:custom:<text>`, …), each validated against its own
+  request; a wrong count or index is an explicit failure.
 
 ### threadFork
 
@@ -8218,6 +8254,24 @@ type HarnessActionResult = {
         | { kind: 'option'; optionId: string; label: string; description?: string }
         | { kind: 'custom'; text: string };
 };
+
+// BATCH form (T1 2026-12-02) — the same single-question request fan-out, plus the
+// ONE compact tool result. The wire types above stay single-question.
+type HarnessActionQuestion = {
+    question: string;
+    recommended: string;
+    options: HarnessActionOption[];
+};
+
+type HarnessActionBatchAnswer = {
+    requestId: string;
+    answeredBy: 'owner' | 'auto';
+    choice:
+        | { kind: 'option'; optionId: string; label: string }   // no description
+        | { kind: 'custom'; text: string };
+};
+
+type HarnessActionBatchResult = { answers: HarnessActionBatchAnswer[] };   // input order
 
 type HarnessActionRequestContext = {
     requestId: string;

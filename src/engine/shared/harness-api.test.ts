@@ -214,7 +214,10 @@ describe('harness contract published numbers', () => {
             attachment_bytes: 4194304,
             total_attachment_bytes: 8388608,
             result_references: 16,
-            pending_actions: 4,
+            // 10, not 4 (T1 2026-12-02): one `actionRequest` call may ask up to 10
+            // questions and each is its own pending request, so the session bound has
+            // to admit one full batch. It equals the engine cap and questionsMax.
+            pending_actions: 10,
             steer_records: 64,
             created_tools: 32,
             // 32 KiB, not 256 KiB: the published cap is the byte envelope `boundToolValue`

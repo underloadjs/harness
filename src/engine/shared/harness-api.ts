@@ -225,7 +225,7 @@ export const HARNESS_SERVICE_LIMITS = {
     attachment_bytes: 4194304,
     total_attachment_bytes: 8388608,
     result_references: 16,
-    pending_actions: 4,
+    pending_actions: 10,
     steer_records: 64,
     created_tools: 32,
     tool_result_bytes: 32768,
@@ -423,7 +423,10 @@ export interface ServiceLimits {
     total_attachment_bytes: number;
     /** Result blocks one submit may reference. */
     result_references: number;
-    /** Live owner questions open per session. */
+    /**
+     * Live owner questions open per session. One `actionRequest` call may ask up to 10 questions in a batch,
+     * and each question is its own pending request, so this bound admits one full batch.
+     */
     pending_actions: number;
     /**
      * Entries kept in one turn's steer AUDIT ring. Archived steer TEXT is not ring-bounded, which is why the
@@ -2889,8 +2892,9 @@ export interface RecordsSignal {
 }
 
 /**
- * Envelope of the owner questions still waiting. Live requests only, in the order they were opened, at most 4.
- * A request restored from disk is expired and is NOT listed, because its promise no longer exists.
+ * Envelope of the owner questions still waiting. Live requests only, in the order they were opened, at most 10
+ * (one `actionRequest` call may ask up to 10 questions, and each becomes its own pending request). A request
+ * restored from disk is expired and is NOT listed, because its promise no longer exists.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface PendingActionListResponse {

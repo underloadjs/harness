@@ -224,7 +224,7 @@ const splitStreamKey = (id: string, fallbackSessionId?: string): [string | undef
 
     return [id.slice(0, separator), id.slice(separator + 1)];
 };
-import { validateActionChoice } from '../engine/core/action';
+import { ACTION_REQUEST_LIMITS, validateActionChoice } from '../engine/core/action';
 // C4: the ONE transcript reader (`readHarnessMessages`) shared by snapshot(),
 // restore() and the transcript editor, so the server can never persist a
 // transcript its own restore would refuse, and a transcript it refuses is refused
@@ -409,9 +409,17 @@ const MAX_PENDING_TASKS = 100;
 // N4 owner interaction: one session can have at most this many unanswered
 // actionRequest questions. The runtime enforces its own bound too, so this is the
 // server's independent guard against a host (or a misbehaving runtime) parking
-// more promise resolvers than a human could ever answer. A fifth request is
-// REJECTED (the model receives a readable tool error); it is never auto-answered.
-const MAX_PENDING_ACTIONS = 4;
+// more promise resolvers than a human could ever answer. A request past the bound
+// is REJECTED (the model receives a readable tool error); it is never
+// auto-answered.
+//
+// TEN, not four (T1 2026-12-02): one `actionRequest` call may ask up to ten
+// questions, and each question is an ordinary single-question request, so the
+// session cap has to admit a full batch or the engine's atomic reservation could be
+// splintered by this independent guard. The value is DERIVED from
+// `ACTION_REQUEST_LIMITS.questionsMax`, the same literal the engine's
+// `MAX_PENDING_ACTION_REQUESTS` uses, so the three cannot drift.
+const MAX_PENDING_ACTIONS = ACTION_REQUEST_LIMITS.questionsMax;
 
 // Steered-submit audit bound per turn (F3). Only identity/timing/link metadata is
 // kept — never a second copy of the event transcript.
