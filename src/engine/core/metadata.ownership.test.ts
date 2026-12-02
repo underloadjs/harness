@@ -1053,7 +1053,7 @@ describe('runtime entry metadata ownership', () => {
             minLength: 1,
             maxLength: ACTION_REQUEST_LIMITS.question,
             description:
-                'The one question to ask. Be specific about the decision and why it matters. Maximum 4000 characters.'
+                'The one question to ask. Be specific about the decision and why it matters. Maximum 4000 UTF-16 code units (one astral character such as an emoji counts as 2).'
         });
         expect(actionRequest.properties.recommended).toMatchObject({
             minLength: ACTION_REQUEST_LIMITS.optionIdMin,

@@ -403,7 +403,7 @@ import {
     validateActionChoice,
     validateActionRequestParameters,
     // The batch result of `actionRequest` is the ONE tool result allowed a larger
-    // per-call delivery budget (see `actionBatchResultBudget` below); the name comes
+    // per-call delivery budget (see `actionResultBudget` below); the name comes
     // from the generated descriptor so a rename cannot silently drop that recognition.
     ACTION_REQUEST_NAME,
     // M5 (2026-11-27) — the two seed wordings, read from their module so the backfill's "is this row a
@@ -1112,6 +1112,14 @@ const resolveForks = (value: HarnessForkConfiguration | undefined): Required<Har
 // retry after answers land. Enforced synchronously at launch, so the bound also
 // covers a host handler that never resolves.
 const MAX_PENDING_ACTION_REQUESTS = ACTION_REQUEST_LIMITS.questionsMax;
+
+// D1/D2 (T-A 2026-12-02) — how many times ONE owner-fork read may be parsed before the
+// actionRequest call fails. A blank/unparseable reply is model output, not a transport
+// failure, so one repeat is the whole remedy: the same fork is asked again (a batch asks
+// only the questions that are still unanswered), and an answer that is still unusable on
+// the second read fails with the parser's sentence plus the fork's stop reason. Kept as
+// a module constant so the single and batch paths cannot drift apart.
+const ACTION_ANSWER_PARSE_ATTEMPTS = 2;
 
 // A branch is an ephemeral side transcript. Its agent must NOT share the source's
 // queue/actor keys, or a fork could deadlock behind the run it was forked from.
@@ -12257,7 +12265,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         call: HarnessToolCall,
         content: string,
         // T1 2026-12-02 — the ONE per-call raise, and only where a caller can prove
-        // the value is a batch `actionRequest` result (see `actionBatchResultBudget`).
+        // the value is a batch `actionRequest` result (see `actionResultBudget`).
         // Everything else leaves this undefined and keeps the ledger's 32 KiB default.
         budgetBytes?: number
     ): { content: string; rejected: boolean } => {
@@ -12269,19 +12277,41 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         return { content: bounded.content, rejected: bounded.rejected !== undefined };
     };
 
-    // WHICH DELIVERY MAY RAISE ITS PER-RESULT BUDGET (T1 2026-12-02, C5 2026-12-02).
-    // Exactly one: an `actionRequest` BATCH result, recognised by the tool name AND the
-    // root `answers` array of the value the tool actually returned (never by parsing the
-    // serialized text, so a custom answer that happens to contain JSON cannot widen
-    // another tool's cap). A single action result is `{requestId, answeredBy, choice}`
-    // and keeps the default. The raise is `ACTION_BATCH_RESULT_BUDGET_BYTES`, derived
-    // from the batch limits so it covers the WORST legal batch in escaped payload bytes
-    // (10 x 4,000 x 7 + 2 KiB; see core/result-budget.ts) — a fixed 64 KiB was over a
-    // legal 2,000-emoji answer (~81 KB) and refused the whole batch. The ledger books a
-    // raised result at full size and never spills it (C5), so the 96 KiB per-turn
-    // aggregate cannot re-refuse a legal batch; later results in the turn spill as usual.
-    const actionBatchResultBudget = (call: HarnessToolCall, value: unknown): number | undefined => {
+    // WHICH DELIVERY MAY RAISE ITS PER-RESULT BUDGET (T1 2026-12-02, C5 2026-12-02;
+    // FAILURE raise added by D2/T-A 2026-12-02).
+    //
+    // SUCCESS: exactly one shape raises — an `actionRequest` BATCH result, recognised by
+    // the tool name AND the root `answers` array of the value the tool actually returned
+    // (never by parsing the serialized text, so a custom answer that happens to contain
+    // JSON cannot widen another tool's cap). A single action result is
+    // `{requestId, answeredBy, choice}` and keeps the default.
+    //
+    // FAILURE (`failed === true`): ANY `actionRequest` failure raises. D2 appends every
+    // answer obtained before the failure to the failure prose — the root batch's handler
+    // failure and the autoanswer batch's final parse failure both carry the compact
+    // `{answers:[...]}` document — and ten compact custom answers can exceed the default
+    // per-result budget. The text is harness-built, so the only unbounded requester/host
+    // contribution is the handler's own error sentence (which was already unbounded on
+    // this path before the raise); the answer document itself is bounded by the same
+    // worst-legal-batch constant as the success path.
+    //
+    // The raise is `ACTION_BATCH_RESULT_BUDGET_BYTES`, derived from the batch limits so
+    // it covers the WORST legal batch in escaped payload bytes (10 x 4,000 x 7 + 2 KiB;
+    // see core/result-budget.ts) — a fixed 64 KiB was over a legal 2,000-emoji answer
+    // (~81 KB) and refused the whole batch. The ledger books a raised result at full size
+    // and never spills it (C5), so the 96 KiB per-turn aggregate cannot re-refuse a legal
+    // batch; later results in the turn spill as usual.
+    const actionResultBudget = (
+        call: HarnessToolCall,
+        value: unknown,
+        failed: boolean
+    ): number | undefined => {
         if (call.name !== ACTION_REQUEST_NAME) return undefined;
+
+        // A failed call has no result value to inspect; the failure sentence is the only
+        // thing being delivered and D2 wants the obtained answers inside it.
+        if (failed) return ACTION_BATCH_RESULT_BUDGET_BYTES;
+
         if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
 
         return Array.isArray((value as { answers?: unknown }).answers)
@@ -12579,12 +12609,15 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             // The failure sentence is prose, so the JSON rule cannot fire here; `.content`
             // is the historical text (or its head/tail envelope, pinned in
             // ./harness.budget.test.ts) and the outcome is already `failed`.
+            // D2/T-A: a failed `actionRequest` may carry the answers obtained before the
+            // failure, so it takes the same raised budget as a batch result.
             content = boundDelivery(
                 run,
                 call,
                 preview === undefined
                     ? `Tool "${call.name}" failed: ${toErrorInfo(task.error).message}`
-                    : `Tool "${call.name}" failed: ${toErrorInfo(task.error).message} — its branch "${failedBranchId}" still holds what it produced: "${preview}" — read it with threadRead "${failedBranchId}" or agentResult by that id.`
+                    : `Tool "${call.name}" failed: ${toErrorInfo(task.error).message} — its branch "${failedBranchId}" still holds what it produced: "${preview}" — read it with threadRead "${failedBranchId}" or agentResult by that id.`,
+                actionResultBudget(call, undefined, true)
             ).content;
             outcome = 'failed';
         } else {
@@ -12623,7 +12656,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     unwrapped.text ?? serialize(unwrapped.content),
                     // Only a recognised batch `actionRequest` result may exceed the
                     // per-result cap; every other tool passes `undefined` and keeps it.
-                    actionBatchResultBudget(call, unwrapped.content)
+                    actionResultBudget(call, unwrapped.content, false)
                 );
 
                 content = delivered.content;
@@ -14209,17 +14242,50 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // numbers are explicit failures), and each line is validated against ITS OWN request
     // by the same `validateActionChoice` the single form uses. Never replaced by any
     // question's `recommended`.
-    const parseBatchDirectiveAnswer = (
+    //
+    // D2/T-A (2026-12-02) — PARTIAL PARSE. The old parser threw on the first bad line, so
+    // one missing number discarded every answer the owner did give. This parser instead
+    // returns whatever it could validate PLUS structured failures, and the caller in
+    // `launchActionRequest` retries only the failed/missing questions and then decides
+    // whether the batch is complete. `index` in a failure is 1-based WITHIN the directive
+    // that was sent (a retry directive is a subset); the orchestration maps it back to
+    // the original question number before the model sees any sentence.
+    type ActionBatchAnswerFailure =
+        | { kind: 'blank' }
+        | { kind: 'no-line'; echo: string }
+        | { kind: 'out-of-range'; named: number; echo: string }
+        | { kind: 'duplicate'; index: number }
+        | { kind: 'missing'; index: number }
+        | { kind: 'invalid'; index: number; message: string };
+
+    const parseBatchDirectiveAnswersPartial = (
         content: string,
         requests: readonly HarnessActionRequest[]
-    ): HarnessActionChoice[] => {
+    ): { choices: Map<number, HarnessActionChoice>; failures: ActionBatchAnswerFailure[] } => {
         const text = content.trim();
 
         if (text.length === 0) {
-            throw new HarnessError('The owner fork returned a blank action answer.');
+            // D2: the empty attempt still names EVERY question it failed to answer. The
+            // orchestration needs the missing indices even when the reply carried no
+            // numbered line at all (the retry may be a subset, and its final failure must
+            // name the ORIGINAL questions the requester still has to re-ask).
+            return {
+                choices: new Map(),
+                failures: [
+                    { kind: 'blank' },
+                    ...requests.map(
+                        (_request, index): ActionBatchAnswerFailure => ({
+                            kind: 'missing',
+                            index: index + 1
+                        })
+                    )
+                ]
+            };
         }
 
-        const candidates = new Map<number, RegExpExecArray>();
+        const linesByNumber = new Map<number, RegExpExecArray[]>();
+        const failures: ActionBatchAnswerFailure[] = [];
+        let sawNumberedLine = false;
 
         for (const rawLine of text.split('\n')) {
             const line = rawLine.trim();
@@ -14228,67 +14294,147 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             const match = BATCH_ANSWER_LINE.exec(line);
             if (match === null) continue;
 
+            sawNumberedLine = true;
             const named = Number(match[1]);
 
             if (named < 1 || named > requests.length) {
-                throw new HarnessError(
-                    `The owner fork's numbered answer names question ${named}, outside the batch range 1-${requests.length}; ${forkReplyEcho(line)}.`
-                );
+                failures.push({ kind: 'out-of-range', named, echo: line });
+                continue;
             }
 
-            if (candidates.has(named)) {
-                throw new HarnessError(
-                    `The owner fork answered question ${named} more than once; each question takes exactly one numbered line.`
-                );
-            }
-
-            candidates.set(named, match);
+            const bucket = linesByNumber.get(named) ?? [];
+            bucket.push(match);
+            linesByNumber.set(named, bucket);
         }
 
-        if (candidates.size === 0) {
-            throw new HarnessError(
-                `The owner fork did not answer with any numbered line ("<n>:option:<id>" or "<n>:custom:<text>"); ${forkReplyEcho(text)}.`
-            );
+        if (!sawNumberedLine) {
+            // Same sentence the old strict parser used ("no numbered line at all"), plus
+            // the missing indices D2 needs for the final failure message.
+            return {
+                choices: new Map(),
+                failures: [
+                    { kind: 'no-line', echo: text },
+                    ...requests.map(
+                        (_request, index): ActionBatchAnswerFailure => ({
+                            kind: 'missing',
+                            index: index + 1
+                        })
+                    )
+                ]
+            };
         }
 
-        const missing: number[] = [];
+        const choices = new Map<number, HarnessActionChoice>();
+
         for (let named = 1; named <= requests.length; named += 1) {
-            if (!candidates.has(named)) missing.push(named);
+            const bucket = linesByNumber.get(named) ?? [];
+
+            if (bucket.length === 0) {
+                failures.push({ kind: 'missing', index: named });
+                continue;
+            }
+
+            // A duplicate is ambiguous: the question is a failure even if one of its
+            // lines would validate, because there is no honest way to pick one.
+            if (bucket.length > 1) {
+                failures.push({ kind: 'duplicate', index: named });
+                continue;
+            }
+
+            const match = bucket[0];
+
+            try {
+                choices.set(
+                    named,
+                    match[2] === 'option'
+                        ? validateActionChoice({ kind: 'option', optionId: match[3] }, requests[named - 1])
+                        : validateActionChoice({ kind: 'custom', text: match[3] }, requests[named - 1])
+                );
+            } catch (error) {
+                failures.push({
+                    kind: 'invalid',
+                    index: named,
+                    message: toErrorInfo(error).message
+                });
+            }
+        }
+
+        return { choices, failures };
+    };
+
+    // Turn the structured failures of ONE attempt into the model-facing sentence. The
+    // directive that produced them may be a subset, so `originalNumbers[directiveIndex-1]`
+    // is the 1-based question number the requester actually asked. The out-of-range range
+    // is the range of the directive THAT WAS SENT (`originalNumbers.length`): a retry
+    // directive numbers its questions 1..K, so an owner line numbered by the original
+    // batch would otherwise be called "outside 1-N" while its number is visibly inside N.
+    const describeActionBatchFailures = (
+        failures: readonly ActionBatchAnswerFailure[],
+        originalNumbers: readonly number[]
+    ): string => {
+        const parts: string[] = [];
+        const missing: number[] = [];
+
+        for (const failure of failures) {
+            switch (failure.kind) {
+                case 'blank':
+                    parts.push('The owner fork returned a blank action answer.');
+                    break;
+                case 'no-line':
+                    parts.push(
+                        `The owner fork did not answer with any numbered line ("<n>:option:<id>" or "<n>:custom:<text>"); ${forkReplyEcho(failure.echo)}.`
+                    );
+                    break;
+                case 'out-of-range':
+                    parts.push(
+                        `The owner fork's numbered answer names question ${failure.named}, outside the batch range 1-${originalNumbers.length}; ${forkReplyEcho(failure.echo)}.`
+                    );
+                    break;
+                case 'duplicate':
+                    parts.push(
+                        `The owner fork answered question ${originalNumbers[failure.index - 1]} more than once; each question takes exactly one numbered line.`
+                    );
+                    break;
+                case 'missing':
+                    missing.push(originalNumbers[failure.index - 1]);
+                    break;
+                case 'invalid':
+                    parts.push(
+                        `The owner fork's answer for question ${originalNumbers[failure.index - 1]} was invalid: ${failure.message}`
+                    );
+                    break;
+            }
         }
 
         if (missing.length > 0) {
-            throw new HarnessError(
+            // One aggregate sentence, original numbers, ascending: the requester must be
+            // able to re-ask exactly the cards that never got an answer.
+            missing.sort((left, right) => left - right);
+            parts.push(
                 `The owner fork must answer every question exactly once; no numbered answer line was found for question(s) ${missing.join(', ')}.`
             );
         }
 
-        const choices: HarnessActionChoice[] = [];
+        return parts.join(' ');
+    };
 
-        for (let index = 0; index < requests.length; index += 1) {
-            const named = index + 1;
-            const match = candidates.get(named);
+    // D2 — the answers already obtained, as they ride inside a FAILURE. The compact
+    // `actionBatchAnswerOf` shape is reused verbatim (1-based original `index`, option
+    // descriptions omitted by design), so the model can map every recovered answer back
+    // to `questions[index - 1]`. Bounded by the caller's delivery budget (the failure
+    // path raises it to ACTION_BATCH_RESULT_BUDGET_BYTES, sized for the worst legal
+    // compact batch); no second truncation is applied, because cutting the JSON would
+    // make it unparseable and lose exactly the answers the note exists to preserve.
+    const actionObtainedAnswersNote = (
+        answers: readonly HarnessActionBatchAnswer[]
+    ): string => {
+        if (answers.length === 0) return '';
 
-            // Defensive: the coverage loop above proved every number is present.
-            if (match === undefined) {
-                throw new HarnessError(
-                    `The owner fork did not answer question ${named}; every question needs one numbered line.`
-                );
-            }
+        const questions = answers.map((entry) => entry.index);
+        const noun = answers.length === 1 ? 'answer' : `${answers.length} answers`;
+        const verb = answers.length === 1 ? 'was' : 'were';
 
-            try {
-                choices.push(
-                    match[2] === 'option'
-                        ? validateActionChoice({ kind: 'option', optionId: match[3] }, requests[index])
-                        : validateActionChoice({ kind: 'custom', text: match[3] }, requests[index])
-                );
-            } catch (error) {
-                throw new HarnessError(
-                    `The owner fork's answer for question ${named} was invalid: ${toErrorInfo(error).message}`
-                );
-            }
-        }
-
-        return choices;
+        return `\n\nThe ${noun} already obtained before the failure ${verb} for question${questions.length === 1 ? '' : 's'} ${questions.join(', ')}: ${serialize({ answers })}.`;
     };
 
     // threadFork: clone the calling agent at request instant, run it as an
@@ -14780,13 +14926,39 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 const { index, reason } = firstFailure as { index: number; reason: unknown };
                 const message = toErrorInfo(reason).message;
 
+                // D2/T-A (2026-12-02) — AN ALL-OR-NOTHING FAILURE STILL HANDS BACK WHAT IT GOT.
+                // The call must fail (leaving the unanswered cards pending would create
+                // zombie cards the host can no longer settle), and the sibling abort above
+                // stays, but the answers that DID settle are readable evidence the model can
+                // act on. They are the same COMPACT batch entries the success result uses
+                // (`actionBatchAnswerOf`, descriptions omitted by design), in input order.
+                // No `action_answer` is re-emitted here: every fulfilled answer was already
+                // reported as it settled (the partial-batch replay fix), so re-reporting
+                // would duplicate its frame.
+                const obtained: HarnessActionBatchAnswer[] = [];
+
+                for (let settledIndex = 0; settledIndex < settled.length; settledIndex += 1) {
+                    const entry = settled[settledIndex];
+                    if (entry.status !== 'fulfilled') continue;
+
+                    obtained.push(
+                        actionBatchAnswerOf(
+                            batchRequests[settledIndex],
+                            entry.value,
+                            'owner',
+                            settledIndex + 1
+                        )
+                    );
+                }
+
                 // The single form says exactly `actionRequest owner handler failed: X`;
                 // a multi-question batch names WHICH question failed so the model knows
                 // which card it must re-ask.
                 throw new HarnessError(
-                    batchContexts.length === 1
+                    (batchContexts.length === 1
                         ? `actionRequest owner handler failed: ${message}`
-                        : `actionRequest owner handler failed for question ${index + 1} of ${batchContexts.length}: ${message}`
+                        : `actionRequest owner handler failed for question ${index + 1} of ${batchContexts.length}: ${message}`) +
+                        actionObtainedAnswersNote(obtained)
                 );
             }
 
@@ -14903,13 +15075,41 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // free count is named so the model can retry with a smaller batch (or after
         // answers land). `MAX_PENDING_ACTION_REQUESTS` is 10 — the batch maximum — so a
         // legal full batch always fits when nothing else is open.
+        //
+        // D3 (T-A 2026-12-02) — NAME THE PARTY THAT CAN UNBLOCK IT. The old sentence
+        // ended "Answer an open question first.", addressed to the REQUESTER — which is
+        // exactly the one run that cannot answer any question (a root question is the
+        // host handler's, a child question is its owner fork's, and a run that owns an
+        // unsettled request is parked before its next model turn anyway). The refusal now
+        // names the answerer, says the requester cannot answer its own questions, and
+        // tells it to wait and retry. `sameRunHeld` counts the slots held by EARLIER CALLS
+        // FROM THIS RUN (`actionRequestScopes` values are the requesting run's scope), the
+        // shape behind the reported same-run 6+6 case: the second call is not waiting on
+        // some other agent's questions, it is waiting on answers to its own earlier batch.
         const freeSlots = MAX_PENDING_ACTION_REQUESTS - pendingActionRequests.size;
 
         if (questionCount > freeSlots) {
+            const sameRunHeld = [...actionRequestScopes.values()].filter(
+                (ownerScope) => ownerScope === run.scope
+            ).length;
+            const pendingSlots = pendingActionRequests.size;
+            const heldClause =
+                sameRunHeld === 0
+                    ? ''
+                    : ` ${sameRunHeld} of the ${pendingSlots} occupied slot${pendingSlots === 1 ? '' : 's'} ${sameRunHeld === 1 ? 'is' : 'are'} held by earlier calls from this same run.`;
+            // A root request is answered by the host handler; a child request by the fork
+            // of its immediate owner run (`ownerRun`, resolved above).
+            const answerer =
+                ownerRun === undefined
+                    ? 'the host owner (the interaction.actionRequest handler)'
+                    : `agent "${ownerRun.agent.name}" (its owner fork answers automatically)`;
+            const questionWord = questionCount === 1 ? 'question' : 'questions';
+            const retryHint = questionCount > 1 ? ' (optionally with a smaller batch)' : '';
+
             await failBranchTool(
                 run,
                 call,
-                `actionRequest cannot start: it asks ${questionCount} question${questionCount === 1 ? '' : 's'} but only ${freeSlots} of the ${MAX_PENDING_ACTION_REQUESTS} pending owner-question slots are free. Answer an open question first.`
+                `actionRequest cannot start: it asks ${questionCount} ${questionWord} but only ${freeSlots} of the ${MAX_PENDING_ACTION_REQUESTS} pending owner-question slots are free.${heldClause} The ${questionWord} must be answered by ${answerer}. This requester cannot answer its own questions; wait for ${sameRunHeld > 0 ? 'those' : 'the open'} answers to land, then retry${retryHint}.`
             );
             return;
         }
@@ -15190,6 +15390,32 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     // trailing loop then has nothing left to report.
                     let answersReportedOneByOne = false;
 
+                    // ONE answer-frame door. The root batch's per-settlement reporter and
+                    // the trailing success loop both use it, and D2's autoanswer failure
+                    // path reuses it to report the answers it recovered before the final
+                    // parse failure (exactly one frame per recovered answer, never twice).
+                    const reportActionAnswer = async (
+                        index: number,
+                        choice: HarnessActionChoice,
+                        answeredBy: 'owner' | 'auto'
+                    ): Promise<void> => {
+                        const answer: HarnessActionAnswer = {
+                            requestId: requests[index].requestId,
+                            choice,
+                            source: answeredBy,
+                            ...(answeredBy === 'auto' && autoMetadata !== undefined
+                                ? { branchId: autoMetadata.branchId }
+                                : {})
+                        };
+
+                        await emit(run, {
+                            type: 'action_answer',
+                            agent: run.agent.name,
+                            requestId: requests[index].requestId,
+                            answer
+                        });
+                    };
+
                     if (autoBranch === undefined || autoMetadata === undefined) {
                         // ROOT: await the host. The handler receives the run's
                         // cancellation signal; a late resolution after an abort is
@@ -15231,18 +15457,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                                 requests,
                                 signal,
                                 async (index, choice) => {
-                                    const answer: HarnessActionAnswer = {
-                                        requestId: requests[index].requestId,
-                                        choice,
-                                        source: 'owner'
-                                    };
-
-                                    await emit(run, {
-                                        type: 'action_answer',
-                                        agent: run.agent.name,
-                                        requestId: requests[index].requestId,
-                                        answer
-                                    });
+                                    await reportActionAnswer(index, choice, 'owner');
                                 }
                             );
                             answersReportedOneByOne = true;
@@ -15251,79 +15466,332 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     } else {
                         // CHILD/FORK: a tool-free, single-iteration owner read. ONE fork
                         // answers the whole batch (it was created once, above).
-                        let message: HarnessAssistantMessage;
+                        //
+                        // D1/D2 (T-A 2026-12-02) — BOUNDED PARSE RETRY. A blank or
+                        // unparseable owner reply is MODEL OUTPUT, not a transport
+                        // failure: `runAgent` already retried transport errors and threw,
+                        // and `readOwner` keeps that throw fatal below. The reply parse is
+                        // retried once (two attempts total) against the same owner fork.
+                        //
+                        // TRANSCRIPT CLEANUP: before a retry the failed attempt's directive
+                        // and assistant message are spliced off (`answerBranch.messages`)
+                        // exactly where `runAgentCore`'s branch rollback would splice them,
+                        // so the second read sees the owner seed + the fresh directive and
+                        // never two user turns in a row or its own unusable reply as
+                        // context. The already-emitted run events of the discarded attempt
+                        // (`start`/`done` and any text deltas) stay in the event stream:
+                        // they were published before the parse ran and cannot be retracted;
+                        // the BRANCH record and `branch_end` stay single because
+                        // `finishBranch` runs only for the final outcome.
+                        const answerBranch = autoBranch;
+                        const answerMetadata = autoMetadata;
 
-                        try {
-                            message = await runAgent(
-                                autoBranch,
-                                batchFanOut ? actionBatchDirective(requests) : actionDirective(request),
-                                signal,
-                                run,
-                                call.id,
-                                undefined,
-                                undefined,
-                                { branch: { metadata: autoMetadata, autoAnswer: true } }
+                        // ONE read of the owner fork. A `runAgent` throw is a transport
+                        // failure (already retried inside the transport) and stays fatal
+                        // here: it finishes the branch and rethrows unchanged, exactly as
+                        // before the parse retry existed.
+                        const readOwner = async (
+                            directive: string
+                        ): Promise<HarnessAssistantMessage> => {
+                            try {
+                                return await runAgent(
+                                    answerBranch,
+                                    directive,
+                                    signal,
+                                    run,
+                                    call.id,
+                                    undefined,
+                                    undefined,
+                                    { branch: { metadata: answerMetadata, autoAnswer: true } }
+                                );
+                            } catch (error) {
+                                const status = branchFailureStatus(signal);
+                                const info = toErrorInfo(error);
+                                if (
+                                    finishBranch(answerMetadata.branchId, status, {
+                                        messages: answerBranch.messages,
+                                        error: info
+                                    })
+                                ) {
+                                    await emitBranchEnd(
+                                        run,
+                                        answerMetadata.branchId,
+                                        status,
+                                        'autoanswer',
+                                        call.id,
+                                        info
+                                    );
+                                }
+                                throw error;
+                            }
+                        };
+
+                        // SINGLE FORM (D1): one answer, at most two parse attempts. The
+                        // final failure keeps the parser's own sentence verbatim and
+                        // appends the owner fork's stop reason, so a blank completion is
+                        // distinguishable from a truncation (`length`) without ever
+                        // inventing an answer.
+                        const readSingleAnswer = async (): Promise<{
+                            message: HarnessAssistantMessage;
+                            choice: HarnessActionChoice;
+                        }> => {
+                            for (
+                                let attempt = 1;
+                                attempt <= ACTION_ANSWER_PARSE_ATTEMPTS;
+                                attempt += 1
+                            ) {
+                                const transcriptMark = answerBranch.messages.length;
+                                const message = await readOwner(actionDirective(request));
+
+                                // A cancel during the fork read is the run's outcome, never
+                                // a parse failure to retry.
+                                if (signal.aborted) throw signal.reason;
+
+                                try {
+                                    return {
+                                        message,
+                                        choice: parseDirectiveAnswer(message.content, request)
+                                    };
+                                } catch (error) {
+                                    if (
+                                        attempt < ACTION_ANSWER_PARSE_ATTEMPTS &&
+                                        !signal.aborted
+                                    ) {
+                                        answerBranch.messages.length = transcriptMark;
+                                        continue;
+                                    }
+
+                                    const failure = new HarnessError(
+                                        `${toErrorInfo(error).message} The owner fork stop reason was ${message.stopReason}.`
+                                    );
+                                    const info = toErrorInfo(failure);
+                                    if (
+                                        finishBranch(answerMetadata.branchId, 'failed', {
+                                            messages: answerBranch.messages,
+                                            error: info
+                                        })
+                                    ) {
+                                        await emitBranchEnd(
+                                            run,
+                                            answerMetadata.branchId,
+                                            'failed',
+                                            'autoanswer',
+                                            call.id,
+                                            info
+                                        );
+                                    }
+                                    throw failure;
+                                }
+                            }
+
+                            // Unreachable: the loop returns on a parsed answer or throws
+                            // on the final attempt.
+                            throw new HarnessError(
+                                'The owner fork did not answer the actionRequest.'
                             );
-                        } catch (error) {
-                            const status = branchFailureStatus(signal);
-                            const info = toErrorInfo(error);
+                        };
+
+                        // BATCH FORM (D2): partial parse, one subset retry, merge by
+                        // ORIGINAL question number. On a final failure the recovered
+                        // answers are reported as `action_answer` frames and carried in
+                        // the failure prose; a successful retry never exposes a sparse
+                        // result.
+                        const readBatchAnswers = async (): Promise<{
+                            message: HarnessAssistantMessage;
+                            answers: HarnessActionChoice[];
+                        }> => {
+                            // originalNumber -> validated choice
+                            const resolved = new Map<number, HarnessActionChoice>();
+                            // Original 1-based numbers the current attempt's directive asks,
+                            // in the order the subset directive numbers them 1..K.
+                            let remaining = requests.map((_entry, index) => index + 1);
+
+                            for (
+                                let attempt = 1;
+                                attempt <= ACTION_ANSWER_PARSE_ATTEMPTS;
+                                attempt += 1
+                            ) {
+                                const attemptNumbers = remaining;
+                                const directiveRequests = attemptNumbers.map(
+                                    (number) => requests[number - 1]
+                                );
+                                const transcriptMark = answerBranch.messages.length;
+                                const message = await readOwner(
+                                    actionBatchDirective(directiveRequests)
+                                );
+
+                                if (signal.aborted) throw signal.reason;
+
+                                const parsed = parseBatchDirectiveAnswersPartial(
+                                    message.content,
+                                    directiveRequests
+                                );
+
+                                // Map the subset directive's 1..K numbers back to the
+                                // ORIGINAL 1-based question numbers. `attemptNumbers` is
+                                // the exact map, captured before `remaining` is filtered.
+                                for (const [named, choice] of parsed.choices) {
+                                    const original = attemptNumbers[named - 1];
+                                    if (original !== undefined) resolved.set(original, choice);
+                                }
+
+                                remaining = remaining.filter(
+                                    (number) => !resolved.has(number)
+                                );
+
+                                // A stray out-of-range line cannot be re-asked; when every
+                                // real question is already answered it makes this attempt
+                                // final (strict: a malformed reply is not silently ignored).
+                                const malformed = parsed.failures.some(
+                                    (failure) => failure.kind === 'out-of-range'
+                                );
+
+                                if (remaining.length === 0 && !malformed) {
+                                    return {
+                                        message,
+                                        answers: requests.map((_entry, index) => {
+                                            const choice = resolved.get(index + 1);
+
+                                            // Defensive: `remaining === 0` proved every
+                                            // original number resolved.
+                                            if (choice === undefined) {
+                                                throw new HarnessError(
+                                                    `The owner fork did not answer question ${index + 1}; every question needs one numbered line.`
+                                                );
+                                            }
+                                            return choice;
+                                        })
+                                    };
+                                }
+
+                                // Re-ask ONLY the still-missing original questions. An
+                                // empty retry set (all answered, stray out-of-range line)
+                                // has nothing to ask, so it is final.
+                                if (
+                                    attempt < ACTION_ANSWER_PARSE_ATTEMPTS &&
+                                    !signal.aborted &&
+                                    remaining.length > 0
+                                ) {
+                                    answerBranch.messages.length = transcriptMark;
+                                    continue;
+                                }
+
+                                const obtained: HarnessActionBatchAnswer[] = requests.flatMap(
+                                    (entry, index) => {
+                                        const choice = resolved.get(index + 1);
+                                        return choice === undefined
+                                            ? []
+                                            : [
+                                                  actionBatchAnswerOf(
+                                                      entry,
+                                                      choice,
+                                                      'auto',
+                                                      index + 1
+                                                  )
+                                              ];
+                                    }
+                                );
+
+                                const failure = new HarnessError(
+                                    `${
+                                        attempt > 1
+                                            ? 'The owner fork still did not answer every question after a retry'
+                                            : 'The owner fork did not answer every question'
+                                    }: ${describeActionBatchFailures(
+                                        parsed.failures,
+                                        attemptNumbers
+                                    )}${actionObtainedAnswersNote(obtained)} The owner fork stop reason was ${message.stopReason}.`
+                                );
+
+                                // Report EXACTLY ONE frame per recovered answer BEFORE
+                                // the failure result is delivered; the trailing success
+                                // loop never runs because this throws. The branch record
+                                // is still written exactly once (`finishBranch`), even when
+                                // a reporter throws, so no branch is left `running`.
+                                try {
+                                    for (const entry of obtained) {
+                                        const choice = resolved.get(entry.index);
+                                        if (choice === undefined) continue;
+                                        await reportActionAnswer(
+                                            entry.index - 1,
+                                            choice,
+                                            'auto'
+                                        );
+                                    }
+                                } finally {
+                                    const info = toErrorInfo(failure);
+                                    if (
+                                        finishBranch(answerMetadata.branchId, 'failed', {
+                                            messages: answerBranch.messages,
+                                            error: info
+                                        })
+                                    ) {
+                                        await emitBranchEnd(
+                                            run,
+                                            answerMetadata.branchId,
+                                            'failed',
+                                            'autoanswer',
+                                            call.id,
+                                            info
+                                        );
+                                    }
+                                }
+
+                                throw failure;
+                            }
+
+                            // Unreachable: the loop returns on a complete batch or throws.
+                            throw new HarnessError(
+                                'The owner fork did not answer the actionRequest batch.'
+                            );
+                        };
+
+                        if (!batchFanOut) {
+                            const single = await readSingleAnswer();
+                            choices = [single.choice];
+
                             if (
-                                finishBranch(autoMetadata.branchId, status, {
-                                    messages: autoBranch.messages,
-                                    error: info
+                                finishBranch(answerMetadata.branchId, 'completed', {
+                                    messages: answerBranch.messages,
+                                    result: {
+                                        content: single.message.content,
+                                        stopReason: single.message.stopReason
+                                    }
                                 })
                             ) {
                                 await emitBranchEnd(
                                     run,
-                                    autoMetadata.branchId,
-                                    status,
+                                    answerMetadata.branchId,
+                                    'completed',
                                     'autoanswer',
-                                    call.id,
-                                    info
+                                    call.id
                                 );
                             }
-                            throw error;
-                        }
+                        } else {
+                            const batch = await readBatchAnswers();
+                            choices = batch.answers;
 
-                        if (signal.aborted) throw signal.reason;
-
-                        try {
-                            choices = batchFanOut
-                                ? parseBatchDirectiveAnswer(message.content, requests)
-                                : [parseDirectiveAnswer(message.content, request)];
-                        } catch (error) {
-                            const info = toErrorInfo(error);
+                            // The completed branch record names the LAST owner reply.
+                            // The parse loop discarded every failed attempt's transcript
+                            // and kept the final one, so this result and the branch
+                            // transcript describe the same turn.
                             if (
-                                finishBranch(autoMetadata.branchId, 'failed', {
-                                    messages: autoBranch.messages,
-                                    error: info
+                                finishBranch(answerMetadata.branchId, 'completed', {
+                                    messages: answerBranch.messages,
+                                    result: {
+                                        content: batch.message.content,
+                                        stopReason: batch.message.stopReason
+                                    }
                                 })
                             ) {
                                 await emitBranchEnd(
                                     run,
-                                    autoMetadata.branchId,
-                                    'failed',
+                                    answerMetadata.branchId,
+                                    'completed',
                                     'autoanswer',
-                                    call.id,
-                                    info
+                                    call.id
                                 );
                             }
-                            throw error;
-                        }
-
-                        if (
-                            finishBranch(autoMetadata.branchId, 'completed', {
-                                messages: autoBranch.messages,
-                                result: { content: message.content, stopReason: message.stopReason }
-                            })
-                        ) {
-                            await emitBranchEnd(
-                                run,
-                                autoMetadata.branchId,
-                                'completed',
-                                'autoanswer',
-                                call.id
-                            );
                         }
                         source = 'auto';
                     }
@@ -15335,21 +15803,7 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     // source and (for an automatic answer) the same branchId.
                     if (!answersReportedOneByOne) {
                         for (let index = 0; index < requests.length; index += 1) {
-                            const answer: HarnessActionAnswer = {
-                                requestId: requests[index].requestId,
-                                choice: choices[index],
-                                source,
-                                ...(source === 'auto' && autoMetadata !== undefined
-                                    ? { branchId: autoMetadata.branchId }
-                                    : {})
-                            };
-
-                            await emit(run, {
-                                type: 'action_answer',
-                                agent: run.agent.name,
-                                requestId: requests[index].requestId,
-                                answer
-                            });
+                            await reportActionAnswer(index, choices[index], source);
                         }
                     }
 

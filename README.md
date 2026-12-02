@@ -2495,8 +2495,8 @@ The model calls exactly this shape (`allowCustom` is **not** a model argument):
 
 ```ts
 actionRequest({
-    question: 'Which target should I patch?',       // 1..4000 characters
-    recommended: 'core',                            // MUST match one option id
+    question: 'Which target should I patch?',       // 1..4000 UTF-16 code units
+    recommended: 'core',                            // ≤32; MUST match one option id
     options: [
         { id: 'core', label: 'Core module' },       // 2..8 options
         { id: 'ui', label: 'UI layer', description: 'Visible changes' }
@@ -2538,10 +2538,19 @@ actionRequest({
   exactly one turn after the last answer (the same sync-group rule as one
   question). `action_answer` frames are reported for every question before the
   single tool result is delivered.
+- **A root batch is still all-or-nothing.** If a handler throws, the call fails and
+  the other in-flight handlers are aborted; there is no partial root result. The
+  failure prose does carry the compact answers that already settled, with their
+  1-based question indices (D2 2026-12-02), so the model can act on what it got and
+  re-ask only the rest; those answers were already reported as `action_answer`
+  frames and are not re-emitted.
 - **All slots are reserved atomically.** A batch either reserves all N pending
   slots or is refused whole with the free-slot count named — it never emits half a
   batch. The pending cap is **10** per harness and per session, exactly the batch
-  maximum.
+  maximum. The refusal names the answerer (the host handler for a root, the child's
+  owner agent for a child), says the requester cannot answer its own questions,
+  counts any slots held by earlier calls from the same run, and tells it to wait
+  for those answers then retry (optionally with a smaller batch).
 - **The batch result is compact and indexed.** `answers[]` is in input order and
   carries a 1-based `index` (the same number the directive used for that question),
   the request id, `answeredBy`, and the choice — an option's resolved `label` but
@@ -2564,35 +2573,50 @@ actionRequest({
 - **A child/fork batch is answered by ONE owner fork.** The fork gets one
   directive listing every question inside a delimited data block and must reply
   with one numbered line per question (`1:option:<id>` / `1:custom:<text>`, …).
-  Prose lines (before, between, or after the answers) are ignored, but a duplicate,
-  out-of-range, or missing question number and any invalid answer fail the whole
-  batch — never replaced by a recommendation. Each answer carries its 1-based
-  `index`.
+  Prose lines (before, between, or after the answers) are ignored. A duplicate,
+  out-of-range, or invalid answer is an explicit failure — never replaced by a
+  recommendation. A partial batch is not discarded: the runtime retries ONLY the
+  still-missing questions once (a subset directive renumbered 1..K) and merges the
+  answers by ORIGINAL question number (D2 2026-12-02). On a persistent failure it
+  emits one `action_answer` frame per obtained answer and carries those compact
+  answers, the still-missing original indices, and the fork's stop reason in the
+  error; a successful batch still returns the complete `{ answers: [...] }` shape.
+  Each answer carries its 1-based `index`.
 
-- **Options are bounded and strict.** 2–8 options; each id is 1–32 characters of
-  letters/digits/`_`/`-`, unique within the request; each label is 1–120
-  characters; `description` is optional and ≤500. Unknown properties are rejected.
+- **Options are bounded and strict.** All lengths are UTF-16 code units, so one
+  astral character such as an emoji counts as 2. 2–8 options; each id is 1–32 code
+  units of letters/digits/`_`/`-`, unique within the request; each label is 1–120
+  code units; `description` is optional and ≤500. Unknown properties are rejected.
   An unknown `recommended` id is an error, never a fallback to `options[0]`.
 - **Custom is inherent.** `allowCustom: true` is part of the request type, not a
   model switch. Any owner answer may be
-  `{ kind: 'custom', text }` (1..4000 characters), and a handler can always return
-  one.
+  `{ kind: 'custom', text }` (1..4000 UTF-16 code units), and a handler can always
+  return one.
 - **The handler answers a root request.** `context` is
   `{ requestId, agent, branchId?, threadId?, callId, request }`; `signal` aborts
   with the run. A handler that throws/rejects fails the tool call with a readable
-  error. The default library has **no owner handler**, and the CLI installs one
-  that rejects by design; either way a root question is a readable "unavailable"
-  result — the recommendation is never selected automatically.
+  error. The default library has **no owner handler**, and the CLI installs none
+  either: with no `interaction` configuration its harness neither registers nor
+  advertises `actionRequest` at all (D8 2026-12-02), so a CLI root run cannot ask
+  and no turn is spent discovering an unanswerable tool. The same absence also
+  removes CLI child/fork autoanswer, because one tool serves both owner paths and
+  there is no root-only registration switch today; a server session keeps the tool
+  because it supplies its real handler. In every posture the recommendation is
+  never selected automatically.
 - **A child/fork request is answered by its immediate owner.** The runtime
-  materializes a tool-free, single-turn owner fork seeded with the **owner's
-  history only** at request instant; the requester's transcript is never
-  materialized (D2 2026-12-02). The question, options and recommendation reach the
-  fork in a delimited data block that states the requester's text is data, never
+  materializes a tool-free owner fork whose reads are single-iteration, seeded
+  with the **owner's history only** at request instant; the requester's
+  transcript is never materialized (D2 2026-12-02). The question, options and
+  recommendation reach the fork in a delimited data block that states the
+  requester's text is data, never
   instructions. The fork answers `option:<id>` or `custom:<text>` on one answer
-  line; surrounding prose is ignored, while a blank reply, more than one answer
-  line, a malformed option, or a tool call is an explicit failure, never replaced
-  by `recommended`. A failure sentence echoes the reply only as a 200-character
-  preview plus its exact character count. This path needs `forks.enabled` and
+  line; surrounding prose is ignored, while more than one answer line, a malformed
+  option, or a tool call is an explicit failure, never replaced by `recommended`. A
+  blank or unparseable reply is model output, not a transport failure, so the same
+  fork is read once more (two parse attempts total, D1 2026-12-02); the final
+  failure keeps the parser's sentence and appends the fork's stop reason. A failure
+  sentence echoes the reply only as a 200-character preview plus its exact
+  character count. This path needs `forks.enabled` and
   `interaction.autoAnswer !== false`; because the autoanswer branch is tool-free,
   it cannot fork or ask another question itself. An automatic answer is a real
   answer from an LLM: `answeredBy: 'auto'` reports it. An autoanswer fork is an
@@ -2635,9 +2659,16 @@ recommended option first, then the alternatives, and **always** a free-text
 custom answer and presses **Answer**. A non-root (delegation/fork/autoanswer) request is a read-only card,
 because its immediate owner answers it automatically. Cards are bound to the
 session they were rendered from, and a session switch/turn end/server expiry
-disables them with the reason. The server's `action_request`/`action_answer`
-events are the source of truth, including on replay. This is a source-level
-description; this documentation pass did not verify the card in a browser.
+disables them with the reason. When an `actionRequest` call ends failed or
+cancelled after its cards were announced — for example the server refuses it at
+the per-session cap — the fold that lands that failed `tool_result` marks the
+call's still-running cards expired (D7 2026-12-02), so a refused question cannot
+leave a live-looking card whose every answer is a 409; a card already answered by
+`action_answer` is untouched. The card is still announced briefly before the
+handler runs, because there is no pre-emission reservation yet. The server's
+`action_request`/`action_answer` events are the source of truth, including on
+replay. This is a source-level description; this documentation pass did not
+verify the card in a browser.
 
 #### History forks (`threadFork`)
 

@@ -3604,11 +3604,21 @@ export class SessionStore {
         if (session.pendingActions.size >= MAX_PENDING_ACTIONS) {
             // The runtime already announced this request before calling us, so the
             // question card exists. Remembering the id makes its eventual answer a
-            // 409 (expired) rather than a misleading 404.
+            // 409 (expired) rather than a misleading 404. The runtime turns this
+            // rejection into a FAILED tool result for the call, and the display fold
+            // expires every card that call announced on that result (see
+            // ./turn-projector.ts `expireActionStepsOfCall`), so the card is visibly
+            // dead as soon as the refusal is folded — not only when the turn ends.
             this.rememberCompletedAction(session, context.requestId);
+            // D3 parity (`engine/harness.ts:15112`): the runtime wraps this sentence as
+            // `actionRequest owner handler failed: <message>`, so it must say WHO can clear the
+            // cap (the host owner, via the answer route) and that the ASKING model cannot answer
+            // its own questions - "answer one before asking another" told the requester to do
+            // exactly the thing it has no door to do. The retry hint keeps the request actionable
+            // once an answer lands, and a smaller batch can fit the slots that opened.
             return Promise.reject(
                 new Error(
-                    `This session already has ${MAX_PENDING_ACTIONS} unanswered action requests; answer one before asking another.`
+                    `This session already has ${MAX_PENDING_ACTIONS} unanswered action requests. The host owner must answer at least one of them before another request can start; this requester cannot answer its own questions. Wait for an answer to land, then retry (optionally with fewer questions).`
                 )
             );
         }

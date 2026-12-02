@@ -22,9 +22,12 @@ import type { HarnessPreset, RunnerSettings } from '../harnesses/types';
 import { loadConfiguration } from '../config';
 import { loadEnvironmentFile } from '../environment';
 import { startHarnessServer } from '../index';
-import type { Harness, HarnessInteractionConfiguration } from '../../engine/harness';
+import type { Harness } from '../../engine/harness';
 import { createRenderer } from './render';
 import type { Renderer } from './render';
+// D8: the CLI builds a harness with NO owner interaction (see ./harness.ts). The
+// unanswerable `actionRequest` tool is no longer registered or advertised.
+import { createCliHarness } from './harness';
 import { DEFAULT_CLI_PRESET, parseCliOptions } from './options';
 // R-boot: the `--serve` branch states its production catalogue/plugins/tools explicitly
 // (see ./serve.ts) instead of relying on a server boot default that no longer exists.
@@ -36,18 +39,14 @@ import type { CliCommandHost } from './commands';
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-// N4 owner interaction for the CLI. There is no prompt UI here, so the model may
-// still ASK (the tool is declared) but every root question is answered with a
-// readable error instead of silently accepting the recommendation. The runtime's
-// child/fork path keeps its own auto-answer behaviour, which is why
-// `autoAnswer` is left at its default. No answer is ever fabricated.
-const CLI_INTERACTION: HarnessInteractionConfiguration = {
-    actionRequest: async () => {
-        throw new Error(
-            'The CLI has no owner UI to answer an actionRequest. Decide safely from the available context instead; the recommended option is never selected automatically.'
-        );
-    }
-};
+// D8 (2026-12-02) — THE OWNER INTERACTION IS GONE, not merely throwing. There is no
+// prompt UI here, and an installed handler whose every root answer throws is not a
+// capability: because `actionRequest` registers on interaction PRESENCE alone
+// (../../engine/harness.ts:2128-2130), the old object advertised a searchable tool and
+// cost every root CLI run a turn to discover the refusal. `./harness.ts` states the
+// build with no interaction at all, which keeps `actionRequest` out of the registry; the
+// same file documents the consequence that the CLI child/fork auto-answer leg loses the
+// tool too (there is no root-only registration switch).
 
 const printUsage = (): void => {
     console.log(`@underload/harness — CLI agent harness
@@ -188,7 +187,7 @@ const interactive = async (
     renderer: Renderer,
     json: boolean
 ): Promise<void> => {
-    const harness = preset.create(settings, renderer, { interaction: CLI_INTERACTION });
+    const harness = createCliHarness(preset, settings, renderer);
     const output = json ? process.stderr : process.stdout;
 
     output.write(`\n${preset.title} (${preset.name})\n`);
@@ -333,7 +332,7 @@ const oneShot = async (
     input: string,
     json: boolean
 ): Promise<void> => {
-    const harness = preset.create(settings, renderer, { interaction: CLI_INTERACTION });
+    const harness = createCliHarness(preset, settings, renderer);
     const controller = new AbortController();
 
     process.once('SIGINT', () => controller.abort());

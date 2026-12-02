@@ -784,9 +784,16 @@ describe('actionRequest runtime', () => {
     // Shared scripted flow for the autoanswer-parse tests below: the owner delegates
     // to `helper`, the helper asks one `actionRequest` (`args`), and the owner fork's
     // scripted reply is `reply`. Everything an assertion needs is returned.
-    const runAutoAnswer = async (reply: string, args: string = REQUEST_ARGS) => {
+    //
+    // D1/D2 (T-A 2026-12-02) — `reply` may be a function of the directive so a test can
+    // answer the FIRST read one way and the retry (a subset directive) another.
+    const runAutoAnswer = async (
+        reply: string | ((directive: string) => string),
+        args: string = REQUEST_ARGS
+    ) => {
         const events: HarnessEvent[] = [];
         const seen: HarnessStreamRequest[] = [];
+        let directiveCount = 0;
 
         const helper = brain(
             routed((request) => {
@@ -800,7 +807,12 @@ describe('actionRequest runtime', () => {
 
         const owner = brain(
             routed((request) => {
-                if (isDirective(request)) return answer(reply);
+                if (isDirective(request)) {
+                    directiveCount += 1;
+                    return answer(
+                        typeof reply === 'function' ? reply(latestUser(request)) : reply
+                    );
+                }
                 const results = realToolContents(request);
                 if (results.some((content) => content.includes('child done'))) {
                     return answer('owner done');
@@ -828,7 +840,15 @@ describe('actionRequest runtime', () => {
                 message.role === 'tool' && message.name === 'actionRequest'
         );
 
-        return { writer, helper, owner, seen, events, helperResult };
+        return {
+            writer,
+            helper,
+            owner,
+            seen,
+            events,
+            helperResult,
+            directives: () => directiveCount
+        };
     };
 
     // D1 — at the fork cap the child gets an actionRequest-specific sentence naming
@@ -1126,19 +1146,28 @@ describe('actionRequest runtime', () => {
 
     // D5 — a missing question number fails the whole batch; it is never positionally
     // mis-paired with the question that did not get a line.
+    // D2/T-A — the first missing number now buys ONE subset retry, so the scripted owner
+    // returns prose on the 1-question retry directive; the batch still fails, and the
+    // final sentence names the ORIGINAL question number.
     it('rejects a batch reply that omits a question number (D5)', async () => {
-        const { writer, helperResult } = await runAutoAnswer(
-            '1:option:yes',
+        const { writer, helperResult, directives } = await runAutoAnswer(
+            (directive) =>
+                directive.includes('Reply with exactly 1 answer line')
+                    ? 'I have nothing further to add.'
+                    : '1:option:yes',
             batchArgs(questionArgs(1), questionArgs(2))
         );
 
+        expect(directives()).toBe(2);
         expect(String(helperResult?.content)).toContain(
             'no numbered answer line was found for question(s) 2'
         );
         expect(writer.branches()[0].status).toBe('failed');
     });
 
-    // D5 — a number outside 1..N fails the whole batch.
+    // D5 — a number outside the directive's range fails the batch. T-A/D2: the retry
+    // directive is a ONE-question subset, so the persistent stray `3:` is judged against
+    // THAT directive's 1-1 range; the two recovered answers still ride in the failure.
     it('rejects a batch reply with an out-of-range question number (D5)', async () => {
         const { writer, helperResult } = await runAutoAnswer(
             '1:option:yes\n3:option:no',
@@ -1146,9 +1175,183 @@ describe('actionRequest runtime', () => {
         );
 
         expect(String(helperResult?.content)).toContain(
-            'names question 3, outside the batch range 1-2'
+            'names question 3, outside the batch range 1-1'
         );
         expect(writer.branches()[0].status).toBe('failed');
+    });
+
+    // D1/T-A (2026-12-02) — a blank owner reply buys ONE retry of the SAME single-form
+    // directive; the valid second reply resolves the call, and the discarded first
+    // attempt's blank turn is gone from the branch transcript (seed + directive + answer
+    // only), so a later reader cannot mistake the blank turn for part of the record.
+    it('retries a blank single owner reply once and accepts the valid second reply (D1)', async () => {
+        let reads = 0;
+
+        const { writer, helperResult, events, seen } = await runAutoAnswer(() => {
+            reads += 1;
+            return reads === 1 ? '   ' : 'option:fast';
+        });
+
+        expect(reads).toBe(2);
+
+        const requestEvents = events.filter(
+            (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                event.type === 'action_request'
+        );
+        expect(requestEvents).toHaveLength(1);
+        const requestId = requestEvents[0].request.requestId;
+
+        expect(JSON.parse(String(helperResult?.content))).toEqual({
+            requestId,
+            answeredBy: 'auto',
+            choice: {
+                kind: 'option',
+                optionId: 'fast',
+                label: 'Fast path',
+                description: 'Ship quickly.'
+            }
+        });
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(1);
+
+        const branches = writer.branches();
+        expect(branches).toHaveLength(1);
+        expect(branches[0].status).toBe('completed');
+        // The seed (owner history) is intact, and the discarded first attempt left NO
+        // directive/blank pair behind: exactly the retry's directive and its answer follow.
+        const branchMessages = branches[0].messages;
+        const directiveIndex = branchMessages.findIndex(
+            (message) =>
+                message.role === 'user' && message.content.startsWith('You are the OWNER')
+        );
+        expect(directiveIndex).toBeGreaterThanOrEqual(0);
+        expect(
+            branchMessages
+                .slice(directiveIndex)
+                .map((message) => [message.role, message.content])
+        ).toEqual([
+            ['user', latestUser(seen.filter(isDirective)[1])],
+            ['assistant', 'option:fast']
+        ]);
+        expect(
+            branchMessages.filter(
+                (message) =>
+                    message.role === 'user' && message.content.startsWith('You are the OWNER')
+            )
+        ).toHaveLength(1);
+        expect(branches[0].result).toEqual({ content: 'option:fast', stopReason: 'stop' });
+    });
+
+    // D1/T-A — the retry does not become an infinite loop and never invents an answer:
+    // a persistently blank fork fails with the parser's own sentence PLUS the fork's
+    // stop reason, one terminal branch record, and no answer frame.
+    it('fails a persistently blank owner reply with the parser sentence and the stop reason (D1)', async () => {
+        const { writer, helperResult, events, directives } = await runAutoAnswer('   ');
+
+        expect(directives()).toBe(2);
+        expect(String(helperResult?.content)).toContain(
+            'The owner fork returned a blank action answer. The owner fork stop reason was stop.'
+        );
+        expect(String(helperResult?.content)).not.toContain('"answeredBy"');
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(0);
+
+        const branches = writer.branches();
+        expect(branches).toHaveLength(1);
+        expect(branches[0].status).toBe('failed');
+        expect(branches[0].error?.message).toBe(
+            'The owner fork returned a blank action answer. The owner fork stop reason was stop.'
+        );
+    });
+
+    // D2/T-A (2026-12-02) — a batch reply missing question 2 is retried as a ONE-question
+    // subset directive; the subset's `1:` maps back to ORIGINAL question 2, and the
+    // successful result is the normal complete `{answers:[...]}` in input order.
+    it('retries only the missing batch question and merges the answer by original index (D2)', async () => {
+        const { writer, helperResult, events, seen } = await runAutoAnswer(
+            (directive) =>
+                directive.includes('Reply with exactly 1 answer line')
+                    ? '1:option:no'
+                    : '1:option:yes',
+            batchArgs(questionArgs(1), questionArgs(2))
+        );
+
+        const directives = seen.filter(isDirective);
+        expect(directives).toHaveLength(2);
+        // The retry asks ONLY original question 2, renumbered as the subset's question 1.
+        expect(latestUser(directives[1])).toContain('Question 1: Question 2?');
+        expect(latestUser(directives[1])).not.toContain('Question 1?');
+        expect(latestUser(directives[1])).toContain('Reply with exactly 1 answer line');
+
+        const requestIds = events
+            .filter(
+                (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                    event.type === 'action_request'
+            )
+            .map((frame) => frame.request.requestId);
+        expect(requestIds).toHaveLength(2);
+
+        expect(JSON.parse(String(helperResult?.content))).toEqual({
+            answers: [
+                {
+                    index: 1,
+                    requestId: requestIds[0],
+                    answeredBy: 'auto',
+                    choice: { kind: 'option', optionId: 'yes', label: 'Yes 1' }
+                },
+                {
+                    index: 2,
+                    requestId: requestIds[1],
+                    answeredBy: 'auto',
+                    choice: { kind: 'option', optionId: 'no', label: 'No 2' }
+                }
+            ]
+        });
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(2);
+        expect(writer.branches()[0].status).toBe('completed');
+    });
+
+    // D2/T-A — if the retry is still unusable, the call fails, but the answers already
+    // obtained are BOTH reported as `action_answer` frames and carried in the failure
+    // prose with the original missing index and the fork's stop reason.
+    it('preserves the obtained answer in frames and prose when the batch retry also fails (D2)', async () => {
+        const { writer, helperResult, events } = await runAutoAnswer(
+            (directive) =>
+                directive.includes('Reply with exactly 1 answer line')
+                    ? 'I cannot answer that one.'
+                    : '1:option:yes',
+            batchArgs(questionArgs(1), questionArgs(2))
+        );
+
+        const requestIds = events
+            .filter(
+                (event): event is Extract<HarnessEvent, { type: 'action_request' }> =>
+                    event.type === 'action_request'
+            )
+            .map((frame) => frame.request.requestId);
+        const answerEvents = events.filter(
+            (event): event is Extract<HarnessEvent, { type: 'action_answer' }> =>
+                event.type === 'action_answer'
+        );
+
+        // Exactly the Q1 answer was obtained, reported once.
+        expect(answerEvents).toHaveLength(1);
+        expect(answerEvents[0]).toMatchObject({ requestId: requestIds[0] });
+        expect(answerEvents[0].answer.choice).toEqual({
+            kind: 'option',
+            optionId: 'yes'
+        });
+        expect(events.some((event) => event.type === 'action_answer' && event.requestId === requestIds[1])).toBe(false);
+
+        const content = String(helperResult?.content);
+        const recovered = `{"answers":[{"index":1,"requestId":"${requestIds[0]}","answeredBy":"auto","choice":{"kind":"option","optionId":"yes","label":"Yes 1"}}]}`;
+        // The whole failure is pinned: the retry context, the parser's own sentence, the
+        // ORIGINAL missing index, the compact recovered answer, and the stop reason.
+        expect(content).toBe(
+            `Tool "actionRequest" failed: The owner fork still did not answer every question after a retry: The owner fork did not answer with any numbered line ("<n>:option:<id>" or "<n>:custom:<text>"); received 25 characters beginning "I cannot answer that one.". The owner fork must answer every question exactly once; no numbered answer line was found for question(s) 2.\n\nThe answer already obtained before the failure was for question 1: ${recovered}. The owner fork stop reason was stop.`
+        );
+
+        const branches = writer.branches();
+        expect(branches).toHaveLength(1);
+        expect(branches[0].status).toBe('failed');
     });
 
     // C4 — a requester value cannot CLOSE the data frame. The delimiter label is
@@ -1350,7 +1553,7 @@ describe('actionRequest runtime', () => {
                 message.content.includes('cannot start')
         );
         expect(refused?.content).toBe(
-            'actionRequest cannot start: it asks 1 question but only 0 of the 10 pending owner-question slots are free. Answer an open question first.'
+            'actionRequest cannot start: it asks 1 question but only 0 of the 10 pending owner-question slots are free. 10 of the 10 occupied slots are held by earlier calls from this same run. The question must be answered by the host owner (the interaction.actionRequest handler). This requester cannot answer its own questions; wait for those answers to land, then retry.'
         );
         expect((refused as { outcome?: string } | undefined)?.outcome).toBe('rejected');
 
@@ -1793,7 +1996,7 @@ describe('actionRequest runtime', () => {
                 message.content.includes('cannot start')
         );
         expect(refused?.content).toBe(
-            'actionRequest cannot start: it asks 2 questions but only 1 of the 10 pending owner-question slots are free. Answer an open question first.'
+            'actionRequest cannot start: it asks 2 questions but only 1 of the 10 pending owner-question slots are free. 9 of the 9 occupied slots are held by earlier calls from this same run. The questions must be answered by the host owner (the interaction.actionRequest handler). This requester cannot answer its own questions; wait for those answers to land, then retry (optionally with a smaller batch).'
         );
         expect((refused as { outcome?: string } | undefined)?.outcome).toBe('rejected');
 
@@ -1810,8 +2013,119 @@ describe('actionRequest runtime', () => {
         expect(results.filter((message) => message.content.includes('"answeredBy"'))).toHaveLength(9);
     });
 
-    it('fails a batch with the failing question named and aborts every sibling handler', async () => {
+    // D3/T-A (2026-12-02) — the reported same-run shape: a child's FIRST 6-question call
+    // still holds its six slots when the SAME child's second 6-question call is
+    // dispatched, so only 4 of the 10 slots are free. The refusal names the OWNER (whose
+    // fork answers automatically) and the six slots held by this run's earlier call, and
+    // never tells the requester to answer its own questions.
+    it('refuses a second same-run 6-question child batch with owner and wait wording (D3)', async () => {
+        const events: HarnessEvent[] = [];
+        const ownerGate = deferred<void>();
+
+        const helper = brain(
+            routed((request) => {
+                if (!request.messages.some((message) => message.role === 'assistant')) {
+                    // ONE assistant message, TWO calls: the first reserves six slots, the
+                    // second is checked against the cap before it can mint anything.
+                    return calls(
+                        {
+                            id: 'b1',
+                            name: 'actionRequest',
+                            arguments: batchArgs(
+                                ...Array.from({ length: 6 }, (_entry, index) =>
+                                    questionArgs(index + 1)
+                                )
+                            )
+                        },
+                        {
+                            id: 'b2',
+                            name: 'actionRequest',
+                            arguments: batchArgs(
+                                ...Array.from({ length: 6 }, (_entry, index) =>
+                                    questionArgs(index + 7)
+                                )
+                            )
+                        }
+                    );
+                }
+
+                if (
+                    realToolContents(request).some((content) =>
+                        content.includes('cannot start')
+                    )
+                ) {
+                    return answer('child done');
+                }
+
+                return answer('waiting');
+            })
+        );
+
+        // The owner holds its fork reply open so the first batch's six slots are still
+        // reserved when the second launch runs its cap check (no timing race).
+        const owner = brain(async function* stream(request) {
+            if (isDirective(request)) {
+                await ownerGate.promise;
+                yield* answer(
+                    Array.from({ length: 6 }, (_entry, index) => `${index + 1}:option:yes`).join(
+                        '\n'
+                    )
+                );
+                return;
+            }
+
+            const results = realToolContents(request);
+            if (results.some((content) => content.includes('child done'))) {
+                yield* answer('owner done');
+                return;
+            }
+            if (!request.messages.some((message) => message.role === 'assistant')) {
+                yield* call('d1', 'delegate', '{"agent":"helper","input":"do work"}');
+                return;
+            }
+            yield* answer('waiting');
+        });
+
+        const writer = harness({
+            agents: { writer: owner, helper },
+            entry: 'writer',
+            presets: false,
+            interaction: { actionRequest: async () => ({ kind: 'option', optionId: 'fast' }) },
+            report: { progress: (event) => void events.push(event) }
+        });
+
+        const running = writer('owner start');
+        await flush();
+
+        const refused = helper.messages.find(
+            (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
+                message.role === 'tool' &&
+                message.name === 'actionRequest' &&
+                message.content.includes('cannot start')
+        );
+
+        expect(refused?.content).toBe(
+            'actionRequest cannot start: it asks 6 questions but only 4 of the 10 pending owner-question slots are free. 6 of the 6 occupied slots are held by earlier calls from this same run. The questions must be answered by agent "writer" (its owner fork answers automatically). This requester cannot answer its own questions; wait for those answers to land, then retry (optionally with a smaller batch).'
+        );
+        expect(refused?.content).not.toContain('Answer an open question');
+        expect((refused as { outcome?: string } | undefined)?.outcome).toBe('rejected');
+        // The refusal happens BEFORE a fork is created: only the first batch owns one.
+        expect(writer.branches().filter((branch) => branch.kind === 'autoanswer')).toHaveLength(1);
+
+        ownerGate.resolve();
+        const message = await running;
+        await flush();
+
+        expect(message.content).toBe('owner done');
+        expect(events.filter((event) => event.type === 'action_answer')).toHaveLength(6);
+    });
+
+    // D2/T-A (2026-12-02) — the batch stays all-or-nothing (the call FAILS and siblings
+    // abort) but every answer already obtained is appended to the failure prose, so the
+    // requester does not lose an answer the owner actually gave.
+    it('fails a batch with the failing question named, the obtained answer carried, and every sibling handler aborted', async () => {
         const aborted: string[] = [];
+        const events: HarnessEvent[] = [];
 
         const entry = brain(
             routed((request) => {
@@ -1829,6 +2143,11 @@ describe('actionRequest runtime', () => {
             presets: false,
             interaction: {
                 actionRequest: (context, signal) => {
+                    // Q1 IS answered before Q2 fails; its answer must survive in the error.
+                    if (context.request.question === 'Question 1?') {
+                        return { kind: 'option', optionId: 'yes' };
+                    }
+
                     if (context.request.question === 'Question 2?') {
                         return Promise.reject(new Error('owner said no'));
                     }
@@ -1840,7 +2159,8 @@ describe('actionRequest runtime', () => {
                         });
                     });
                 }
-            }
+            },
+            report: { progress: (event) => void events.push(event) }
         });
 
         await writer('go');
@@ -1850,13 +2170,30 @@ describe('actionRequest runtime', () => {
             (message): message is Extract<HarnessMessage, { role: 'tool' }> =>
                 message.role === 'tool' && message.name === 'actionRequest'
         );
+        const answerEvents = events.filter(
+            (event): event is Extract<HarnessEvent, { type: 'action_answer' }> =>
+                event.type === 'action_answer'
+        );
+        const requestId = answerEvents[0].requestId;
+
         // The FIRST failure by time is named — not the sibling it aborted (a cascade
-        // rejection would otherwise be reported as the cause).
+        // rejection would otherwise be reported as the cause) — and the compact Q1
+        // answer rides after the exact historical prefix.
         expect(result?.content).toBe(
-            'Tool "actionRequest" failed: actionRequest owner handler failed for question 2 of 3: owner said no'
+            `Tool "actionRequest" failed: actionRequest owner handler failed for question 2 of 3: owner said no\n\nThe answer already obtained before the failure was for question 1: {"answers":[{"index":1,"requestId":"${requestId}","answeredBy":"owner","choice":{"kind":"option","optionId":"yes","label":"Yes 1"}}]}.`
         );
         expect((result as { outcome?: string } | undefined)?.outcome).toBe('failed');
-        expect(aborted).toEqual(['Question 1?', 'Question 3?']);
+        expect(aborted).toEqual(['Question 3?']);
+        // Q1's answer frame was reported as it settled; the rethrow did not duplicate it.
+        expect(answerEvents).toHaveLength(1);
+        expect(answerEvents[0]).toMatchObject({
+            requestId,
+            answer: {
+                requestId,
+                choice: { kind: 'option', optionId: 'yes' },
+                source: 'owner'
+            }
+        });
     });
 
     it('cancels a whole batch through toolCancel and settles every host promise', async () => {

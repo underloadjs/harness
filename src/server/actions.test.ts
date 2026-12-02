@@ -494,9 +494,15 @@ describe('SessionStore owner interaction', () => {
         );
 
         const eleventh = preset.captured.handler!(contextOf('req-11'), new AbortController().signal);
-        await expect(eleventh).rejects.toThrow(
-            'This session already has 10 unanswered action requests; answer one before asking another.'
+        const refusal = await eleventh.catch((error: unknown) => error);
+        expect(refusal).toBeInstanceOf(Error);
+        // D3: the refusal names the HOST OWNER as the answerer and says the asking model cannot
+        // answer its own questions, because the runtime wraps it as
+        // `actionRequest owner handler failed: <message>` on the model's failed tool result.
+        expect((refusal as Error).message).toBe(
+            'This session already has 10 unanswered action requests. The host owner must answer at least one of them before another request can start; this requester cannot answer its own questions. Wait for an answer to land, then retry (optionally with fewer questions).'
         );
+        expect((refusal as Error).message).not.toContain('answer one before asking another');
 
         // The refused request was still announced by the runtime, so its card is
         // expired (409), not unknown (404).

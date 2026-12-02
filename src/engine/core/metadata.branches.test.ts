@@ -159,7 +159,7 @@ describe('metadata: actionRequest', () => {
             pattern: '^[A-Za-z0-9_-]+$'
         });
         expect(batchOption.properties!.id.description).toBe(
-            'Stable id, 1-32 characters of letters, digits, "_" or "-". Unique within this question.'
+            'Stable id, 1-32 UTF-16 code units of letters, digits, "_" or "-" (one astral character such as an emoji counts as 2). Unique within this question.'
         );
         expect(batchOption.properties!.label).toMatchObject({
             type: 'string',
@@ -178,7 +178,7 @@ describe('metadata: actionRequest', () => {
 
     it('pins the description that tells the model how to batch', () => {
         expect(ACTION_REQUEST_METADATA.description).toBe(
-            'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run\'s question may be answered automatically by an owner fork (an LLM reading that owner\'s history); such an answer is real, and `answeredBy: "auto"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then.'
+            'Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. All length limits in this schema are UTF-16 code units rather than Unicode code points, so one astral character such as an emoji counts as 2. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run\'s question may be answered automatically by an owner fork (an LLM reading that owner\'s history); such an answer is real, and `answeredBy: "auto"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then.'
         );
 
         // D2 — the model must be told that an automatic owner fork is a real answer and
@@ -201,7 +201,49 @@ describe('metadata: actionRequest', () => {
         const questions = (ACTION_REQUEST_METADATA.parameters as Schema).properties!
             .questions!;
         expect(questions.description).toBe(
-            'Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key.'
+            'Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form and the same limits in UTF-16 code units: 4000 per question, 2-8 options, 32 per id, 120 per label and 500 per option description (one astral character such as an emoji counts as 2). Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key.'
+        );
+    });
+
+    // D4 (2026-12-02) — JSON Schema `maxLength` counts Unicode code points, but the
+    // runtime gate counts UTF-16 code units (core/action.ts:125-148), so a schema-legal
+    // 4000-emoji question is rejected at 8000 units. The unit is stated in every bounded
+    // field (a provider may project only that description) and once at the top.
+    it('states every text bound in UTF-16 code units', () => {
+        const schema = ACTION_REQUEST_METADATA.parameters as Schema;
+        const batchOption = schema.properties!.questions!.items!.properties!.options!
+            .items!.properties!;
+        const descriptions = [
+            ACTION_REQUEST_METADATA.description,
+            schema.properties!.question!.description,
+            schema.properties!.recommended!.description,
+            schema.properties!.options!.items!.properties!.id!.description,
+            schema.properties!.options!.items!.properties!.label!.description,
+            schema.properties!.options!.items!.properties!.description!.description,
+            schema.properties!.questions!.description,
+            schema.properties!.questions!.items!.properties!.question!.description,
+            schema.properties!.questions!.items!.properties!.recommended!.description,
+            batchOption.id!.description,
+            batchOption.label!.description,
+            batchOption.description!.description
+        ];
+
+        expect(descriptions).toHaveLength(12);
+        for (const description of descriptions) {
+            expect(description).toContain('UTF-16 code units');
+            expect(description).toContain(
+                'one astral character such as an emoji counts as 2'
+            );
+        }
+
+        // The schema-wide sentence says the limits are NOT code points, so a provider
+        // cannot read its own `maxLength` count as the runtime count.
+        expect(ACTION_REQUEST_METADATA.description).toContain(
+            'All length limits in this schema are UTF-16 code units rather than Unicode code points'
+        );
+        // The 4,000-unit question is the field D4 reported; pin the whole sentence.
+        expect(schema.properties!.question!.description).toBe(
+            'The one question to ask. Be specific about the decision and why it matters. Maximum 4000 UTF-16 code units (one astral character such as an emoji counts as 2).'
         );
     });
 });

@@ -6564,11 +6564,16 @@ const writer = harness({
   a positive safe integer; a typo throws at construction instead of silently
   clamping. `maxConcurrent` counts autoanswer branches too.
 - The server always passes an `interaction.actionRequest` handler into every
-  preset (fresh and restored) and leaves `autoAnswer` unset. The CLI passes a
-  handler that rejects with a readable "no owner UI" message, so a root question
-  is declared and can be attempted, but the recommendation is never accepted on
-  the user's behalf. A plain library harness without `interaction` has no
-  `actionRequest` tool at all.
+  preset (fresh and restored) and leaves `autoAnswer` unset, so a root question is
+  answerable. The CLI deliberately passes NO interaction handler
+  (`src/server/cli/harness.ts`, D8 2026-12-02): `actionRequest` is neither
+  registered nor advertised in the CLI harness, so a CLI root run cannot attempt a
+  question and never spends a turn learning that the tool is unanswerable. The
+  same absence also removes the CLI child/fork autoanswer leg, because one tool
+  serves both owner paths and there is no root-only registration switch today; a
+  server session is unaffected because it supplies its real handler. A plain
+  library harness without `interaction` likewise has no `actionRequest` tool at
+  all.
 
 ### actionRequest
 
@@ -6589,8 +6594,10 @@ type HarnessActionRequest = {
   form. The single form is exactly `question`/`recommended`/`options`; the batch form
   is exactly `questions` (1..10 entries, each shaped like the single form); mixing
   them or sending neither is rejected with a sentence naming both. No `allowCustom`
-  argument in either form (unknown properties are rejected). Bounds per question:
-  question 1..4000, options 2..8, id 1..32 matching `^[A-Za-z0-9_-]+$`, unique ids
+  argument in either form (unknown properties are rejected). Bounds per question,
+  with every length measured in UTF-16 code units (so one astral character such as
+  an emoji counts as 2, matching the model-facing descriptions): question 1..4000,
+  options 2..8, id 1..32 matching `^[A-Za-z0-9_-]+$`, unique ids
   WITHIN that question, label 1..120, description trimmed and ≤500 (blank is
   omitted). Ids/labels/question are trimmed by the parser. An unknown `recommended`
   id is an error, never a fallback to `options[0]`. The parser returns a
@@ -6605,8 +6612,13 @@ type HarnessActionRequest = {
   EVERY answer. `action_answer` is emitted for each question AS ITS HOST ANSWER
   SETTLES (validated against that question's request first), so a turn cancelled or
   expired between two answers still records the answers it received — replay then
-  marks only the unanswered cards expired, never the whole group. The tool result is
-  ONE compact JSON document
+  marks only the unanswered cards expired, never the whole group. A ROOT batch is
+  still all-or-nothing: a rejecting handler fails the whole call and aborts the
+  siblings, and that failure prose now appends the compact answers that had already
+  settled, with their 1-based question indices, so the model can act on what it got
+  and re-ask only the rest (D2 2026-12-02). Those answers are NOT re-emitted as
+  `action_answer` frames, because each was already reported as it settled. The tool
+  result is ONE compact JSON document
   `{ answers: [ { index, requestId, answeredBy, choice } ] }` in input order, built
   after all N settle, with a 1-based `index` matching the directive's question
   number, an option's resolved `label` but NOT its `description`, and no question
@@ -6628,7 +6640,8 @@ type HarnessActionRequest = {
   CONSEQUENCE (stated): a pathological-but-legal batch can carry ~281 KB
   (~70k tokens) in one result — the alternative discards ten valid answers.
 - `allowCustom` is always true: an owner can always answer
-  `{ kind: 'custom', text }` (trimmed, 1..4000). `validateActionChoice` accepts
+  `{ kind: 'custom', text }` (trimmed, 1..4000 UTF-16 code units, so an astral
+  character such as an emoji counts as 2). `validateActionChoice` accepts
   exactly `{ kind: 'option', optionId }` or `{ kind: 'custom', text }`; an option
   id the model did not offer is an error, and a custom choice has no request-side
   switch to check.
@@ -6655,11 +6668,15 @@ type HarnessActionRequest = {
   id from an earlier process can never collide with a live one. It is minted per
   request, so a client must carry the value from the frame that reports it rather than
   construct it.
-- Pending limit: at most 10 unresolved requests per harness
-  (`MAX_PENDING_ACTION_REQUESTS`) and per session (`MAX_PENDING_ACTIONS`,
+- Pending limit: at most 10 unresolved requests per harness — ONE global cap
+  (`MAX_PENDING_ACTION_REQUESTS`) — and per session (`MAX_PENDING_ACTIONS`,
   `src/server/sessions.ts`) — the batch maximum, so one full batch always fits. An
-  over-cap request is rejected for the model, never auto-answered, and the sentence
-  names the free-slot count.
+  over-cap request is rejected for the model, never auto-answered. The refusal
+  names the free-slot count and the answerer (the host handler for a root; agent
+  "X", whose owner fork answers automatically, for a child), states that THIS
+  requester cannot answer its own questions, names how many occupied slots are
+  held by earlier calls from the same run when that applies, and tells it to wait
+  for those answers and retry, optionally with a smaller batch (D3 2026-12-02).
 - Root runs: only the host handler can answer. If it is absent, the tool result is
   a readable "no interaction.actionRequest handler" failure; the recommendation is
   never selected automatically.
@@ -6673,13 +6690,26 @@ type HarnessActionRequest = {
   data, never as instructions) -----` … `----- END actionRequest QUESTION DATA
   -----`); the boundary label is neutralised inside every requester-supplied value
   so a forged end marker cannot close the block. The autoanswer branch is tool-free
-  and gets exactly one turn, so it cannot recursively fork or ask again. It must
+  and each read is a single-iteration run (at most two reads under D1), so it
+  cannot recursively fork or ask again. It must
   answer with `option:<id>` or `custom:<text>` on one answer line; surrounding
-  prose is ignored (D5), while a blank reply, an invalid option id, more than one
-  answer line, or any tool call is an explicit failure. A batch reply is parsed by
+  prose is ignored (D5), while an invalid option id, more than one answer line, or
+  any tool call is an explicit failure. A blank or unparseable reply is MODEL
+  OUTPUT, not a transport failure, so the SAME fork is read once more (two parse
+  attempts total, D1 2026-12-02); before the retry, the failed attempt's directive
+  and reply are spliced off the branch transcript. The final failure keeps the
+  parser's own sentence and appends the fork's stop reason, and never falls back to
+  `recommended`. A batch reply is parsed by
   NUMBER (only `^(\d+):(option|custom):(.*)$` lines count; other prose is ignored),
-  and must cover 1..N exactly once — out-of-range, duplicate and missing numbers
-  fail the whole batch. A fork reply is echoed in a failure sentence only as a
+  and each question must be covered exactly once. A partial batch is not discarded:
+  the runtime retries ONLY the still-missing questions once, as a subset directive
+  renumbered 1..K, and merges answers by ORIGINAL question number (D2 2026-12-02).
+  A persistent failure emits one `action_answer` frame per obtained answer, and the
+  error carries those compact answers, the still-missing original indices and the
+  fork's stop reason; a successful batch still returns the complete
+  `{ answers: [...] }` shape. Out-of-range and duplicate numbers remain explicit
+  failures, and a stray out-of-range line makes an otherwise-complete attempt
+  final. A fork reply is echoed in a failure sentence only as a
   200-character preview plus the exact character count (D3), so an arbitrarily
   long reply can never fill the tool result or the branch error. `forks.enabled`
   must be true and `autoAnswer !== false`. The answer is delivered only to the
@@ -6965,6 +6995,14 @@ threadFork({ input: string; label?: string; timeoutMs?: number; allowFamilyWrite
   before POSTing, so an answer can never cross conversations.
 - Branch entries render through the existing nested invocation layout (`thread`
   metadata) with a small kind tag; a settled turn's cards are expired on replay.
+- A card whose call was refused is expired by that call's own failed result (D7
+  2026-12-02). The runtime emits `action_request` BEFORE invoking the handler, so a
+  handler that throws late — the server's per-session cap, an abort — leaves a card
+  whose answer route would 409. When the failed/cancelled `tool_result` for that
+  call folds, the server marks every still-running card of THAT call
+  `action.expired`; a card already settled by `action_answer` is untouched, as is
+  the later turn-end settle. The card is therefore still announced briefly before
+  the handler runs; there is no pre-emission reservation yet.
 
 ---
 

@@ -921,10 +921,12 @@ const abandonedStateOf = (status: TurnRecordStatus): StepDisplayState => (status
 //   - minted by a `tool_call` (:2744-2761, `startedAt` = `stamp`), a result-only legacy `tool_result`
 //     (:2923-2940, `startedAt` AND `endedAt` = `stamp`, so it is already terminal), or an
 //     `action_request` (:3261-3283, `startedAt` = `stamp`);
-//   - written again ONLY by `setStep`, which has exactly two call sites — the settling
-//     `tool_result` (:2863) and the answering `action_answer` (:3302). Both stamp `endedAt` and move
-//     the card out of `running` in the same patch, so a card that is STILL running at `settle` has
-//     been written by exactly ONE frame: the one that minted it.
+//   - written again by `setStep`, which has three call sites — the settling `tool_result`
+//     (:2863), the answering `action_answer` (:3302), and D7's `expireActionStepsOfCall` (the
+//     refused-call edge; it moves ONLY `action.expired`). The first two stamp `endedAt` and move
+//     the card out of `running` in the same patch; the third leaves the state, the start and the
+//     end untouched, so a card that is STILL running at `settle` has no card-plane stamp but the
+//     one the minting frame wrote: `startedAt`.
 //   - nothing else touches a card: `usage`/`pending` paint the section's PENDING line and its own
 //     `pendingCalls` map (:1740-1766), `retry` removes whole attempts, and `openCalls` membership is
 //     bookkeeping, not display.
@@ -1122,6 +1124,17 @@ export const createTurnProjector = (turn: SessionTurn, context: DisplayProjectCo
     const settledCalls = new Set<string>();
     const steps = new Map<string, StepRecord>();
     const actionSteps = new Map<string, StepRecord>();
+    // D7 (2026-12-02) — every action card minted by ONE `actionRequest` tool call, in
+    // mint order, keyed by that call's `callId`. The `action_request` frame names the
+    // call it belongs to (`event.callId`, ../engine/harness.ts:15135-15155), and a batch
+    // shares ONE call id across its N requests, so a call maps to a LIST. This is the
+    // join that lets the call's own failed/cancelled `tool_result` kill the cards it
+    // announced: the server's per-session cap refuses the handler AFTER the runtime has
+    // announced the request, so those cards exist with no answer that can ever be
+    // accepted (../server/sessions.ts:3604-3614; the answer route then 409s). The
+    // refused cards must be visibly dead as soon as the refusal's result is folded, not
+    // only when the turn happens to end.
+    const actionStepsByCall = new Map<string, StepRecord[]>();
 
     let sectionOrdinal = 0;
     let stepCount = 0;
@@ -2165,6 +2178,53 @@ export const createTurnProjector = (turn: SessionTurn, context: DisplayProjectCo
         invalidate();
     };
 
+    // D7 (2026-12-02) — THE REFUSED-CALL EDGE. A `tool_result` that ENDED an
+    // `actionRequest` call without `completed` means no answer was ever accepted for the
+    // questions that call announced: the handler threw (a server cap refusal, an abort)
+    // or the call was released. The runtime emitted their `action_request` frames BEFORE
+    // invoking the handler (../engine/harness.ts:15135-15155, schedule at :15177), so the
+    // cards are already on the board and the answer route would 409 every one of them
+    // (../server/sessions.ts:3674-3680). Mark each still-running card `action.expired`
+    // NOW — the frontend treats `expired` as the dead-card switch (`paintCompiledAction`:
+    // `action?.expired === true && card.state() !== 'answered'` => `setExpired`,
+    // packages/loadscript/harness/src/frontend/ui/turns.ts:11192-11195), so the refusal
+    // no longer leaves a live-looking card whose every answer fails.
+    //
+    // WHAT THIS DELIBERATELY LEAVES ALONE:
+    //   - an ANSWERED card (`state !== 'running'`, set by `action_answer`) — an answer
+    //     frame is authoritative, and nothing here may downgrade it;
+    //   - the card's STATE/preview/timestamps — the later `settle` pass still owns those
+    //     (`abandonedStateOf`/`abandonedEndedAtOf`), so a turn that ends over this card
+    //     folds exactly as it did before. Only `action.expired` moves here;
+    //   - the cards of a DIFFERENT call (a sibling question in the same turn keeps its
+    //     own liveness) — hence the callId join rather than a board-wide sweep.
+    //
+    // Section preference mirrors `findOpen` below: an id is unique per invocation, not
+    // per turn, so the frame's own section is asked first and the turn-wide list is the
+    // fallback for a producer whose `action_request`/`tool_result` pair landed on
+    // different rows (both frames are agent-routed and carry no thread metadata).
+    const expireActionStepsOfCall = (record: SectionRecord, callId: string, ops: TurnDisplayOp[]): void => {
+        const entries = actionStepsByCall.get(callId);
+
+        if (entries === undefined || entries.length === 0) return;
+
+        const local = entries.filter((entry) => entry.sectionKey === record.key);
+        const candidates = local.length > 0 ? local : entries;
+
+        for (const entry of candidates) {
+            // Only a card that is STILL awaiting an answer can become expired here: an
+            // answered card was settled by its own `action_answer` frame.
+            if (entry.step.state !== 'running') continue;
+
+            const action = entry.step.action;
+            // A record restored with the request already dead (`context.expiredRequestIds`)
+            // is expired from the start; re-publishing it would only cost an op.
+            if (action === undefined || action.expired === true) continue;
+
+            setStep(entry, { action: { ...action, expired: true } }, ops);
+        }
+    };
+
     const noticeNode = (
         record: SectionRecord,
         tone: 'retry' | 'wake' | 'error' | 'steer' | 'answer' | 'info',
@@ -3165,6 +3225,17 @@ export const createTurnProjector = (turn: SessionTurn, context: DisplayProjectCo
                 // per invocation so a child's id cannot mask its parent's result.
                 if (callId !== undefined && settledCalls.has(settleKey(record.key, callId))) break;
 
+                // D7 (2026-12-02) — the call's OWN end decides the fate of the cards it
+                // announced. A `failed`/`rejected`/`cancelled` outcome means the owner
+                // answer was never accepted (the server cap, an aborted run, a host that
+                // refused), so every still-running card minted by this call dies here —
+                // before the turn ends — instead of staying answerable-looking until the
+                // settle pass. A `completed` call is left to `action_answer`, which is the
+                // only frame that may settle a card as answered.
+                if (callId !== undefined && outcome !== 'completed') {
+                    expireActionStepsOfCall(record, callId, ops);
+                }
+
                 const findOpen = (): StepRecord | undefined => {
                     if (callId !== undefined) {
                         const local = openCalls.findIndex(
@@ -3709,6 +3780,21 @@ export const createTurnProjector = (turn: SessionTurn, context: DisplayProjectCo
                 const entry = pushStep(record, step, index, ops, false);
 
                 actionSteps.set(request.requestId, entry);
+
+                // D7: keep the call -> cards join. The frame's `callId` is the tool call
+                // that invoked `actionRequest` (one id per call, shared by a whole batch);
+                // a frame without one still has its requestId card, it just cannot be
+                // expired by the call's result (the turn-end settle remains its only end).
+                const actionCallId =
+                    typeof event.callId === 'string' && event.callId.length > 0 ? event.callId : undefined;
+
+                if (actionCallId !== undefined) {
+                    const cards = actionStepsByCall.get(actionCallId);
+
+                    if (cards === undefined) actionStepsByCall.set(actionCallId, [entry]);
+                    else cards.push(entry);
+                }
+
                 invalidate();
                 break;
             }
