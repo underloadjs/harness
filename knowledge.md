@@ -476,9 +476,9 @@ Plugin-first CLI agent harness. `agent` is the brain, `tool` is an action, `harn
 > the root, `/server` and `/frontend` entries (`distribution/chat-assistant/src/server/presets.ts:34-35`,
 > `distribution/chat-assistant/src/server/main.ts:35-36`, `distribution/chat-assistant/src/server/main.test.ts:25-26`,
 > `distribution/chat-assistant/src/api/harness.ts:68,69,119`).
-> `@underload/dashboard` is NOT a consumer: it declares no dependency on this package at all, and its
+> `@rightless/dashboards` is NOT a consumer: it declares no dependency on this package at all, and its
 > own README says the example runs with "no `@underload/harness` import"
-> (`packages/underload/dashboard/README.md:360`). VERIFIED IN PLACE 2026-11-11: this line used to
+> (`packages/rightless/dashboards/README.md:360`). VERIFIED IN PLACE 2026-11-11: this line used to
 > read "none yet".
 
 ---

@@ -43,7 +43,7 @@
 // resolution being tested is the manifest's, not a `paths` alias.
 //
 // WHAT THE SOURCE-ONLY CONTRACT COSTS (deliberate, same ruling as
-// packages/underload/dashboard): a consumer compiling with `module`/`moduleResolution:
+// packages/rightless/dashboards): a consumer compiling with `module`/`moduleResolution:
 // NodeNext` reads `src/index.ts`, whose relative specifiers are extensionless
 // (`./core`), and TS2834 fires once per such specifier. Emitting `.d.ts` with explicit
 // `.js` specifiers is what used to pay that cost; the source-only ruling retires the
