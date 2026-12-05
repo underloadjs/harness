@@ -22,14 +22,13 @@
 //      transient ladder costs at most 1+2+4+8+16+32+60+60+60+60 = 303 s (~5.05 min)
 //      instead of 1023 s.
 //
-// This module holds the THREE bounds, their defaults, their environment variables,
-// the message each one produces, the classifier that tells the agent which
-// retry policy a fetch failure deserves, and the gateway's mid-stream error
-// vocabulary (see `providerWireFailureOf`). It is a LEAF (only ../util, plus a
-// type-only import of ../types) on purpose: `../server/config.ts` and `./openai.ts`
-// both need the same facts and must not
-// grow an import edge to each other, and a browser bundle that pulls the transport
-// must not pay for the server layer.
+// This module holds the THREE IDLE bounds plus the OPT-IN TOTAL bound (issue 0038),
+// their defaults, their environment variables, the message each one produces, the
+// classifier that tells the agent which retry policy a fetch failure deserves, and the
+// gateway's mid-stream error vocabulary (see `providerWireFailureOf`). It is a LEAF
+// (only ../util, plus a type-only import of ../types) on purpose: `../server/config.ts`
+// and `./openai.ts` both need the same facts and must not grow an import edge to each
+// other, and a browser bundle that pulls the transport must not pay for the server layer.
 //
 // ONE PARSER, TWO CALLERS. The transport resolves these itself (at transport
 // construction) so an env var changes behaviour with no server-layer wiring; the
@@ -64,6 +63,20 @@
 //                  means the upstream died silently — a proxy that lost its backend
 //                  and never closed the body. Two minutes is ~2 orders of magnitude
 //                  above any observed inter-delta gap.
+//   total attempt  0 ms = NO BOUND (OFF by default, issue 0038). The OPT-IN wall clock
+//                  over ONE model attempt, measured from the request leaving to its
+//                  terminal frame. It exists because the three bounds above are IDLE
+//                  gaps: worst case without it is `head + first-token + N x stream-chunk`
+//                  and N has no ceiling, so a provider that trickles one frame every
+//                  119 s never trips the 120 s inter-chunk bound and can run for hours.
+//                  Default 0 keeps the recorded "nothing external ends a provider request
+//                  on a clock" policy byte-for-byte; a host enables it with
+//                  `provider.totalTimeoutMs` or `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS`. It is
+//                  NOT a whole-turn or whole-thread budget, and when it fires it produces
+//                  the SAME `provider-timeout` code and the SAME 4-attempt ladder as the
+//                  idle bounds (../core/agent.ts) — no new failure class. `MODEL_TIMEOUT_MAX_MS`
+//                  (../core/agent-limits.ts) is NOT this clock: it ceilings what a MODEL may
+//                  ask a `delegate`/`threadFork` to wait, never a provider request.
 //
 // Cross-references:
 //   - ./openai.ts              — the only transport that enforces these
@@ -131,8 +144,10 @@ export const PROVIDER_REJECTED_CODE = 'provider-rejected';
 
 // Which bound expired, and therefore which sentence to show. `response-head` is
 // the accept-but-silent case, `first-token` is a stream that opened and never
-// produced, `stream-chunk` is an established stream that went silent.
-export type ProviderTimeoutPhase = 'response-head' | 'first-token' | 'stream-chunk';
+// produced, `stream-chunk` is an established stream that went silent, and
+// `attempt-total` is the OPT-IN whole-attempt wall clock (issue 0038) — the one
+// phase that is not an idle gap, so it can fire while bytes are still arriving.
+export type ProviderTimeoutPhase = 'response-head' | 'first-token' | 'stream-chunk' | 'attempt-total';
 
 // A diagnosed connection failure: the errno when the platform named one, plus the
 // deepest useful message from the cause chain (`connect ECONNREFUSED
@@ -151,11 +166,21 @@ export const DEFAULT_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS = 300_000;
 export const DEFAULT_PROVIDER_FIRST_TOKEN_TIMEOUT_MS = 300_000;
 export const DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS = 120_000;
 
+// (issue 0038) The OPT-IN per-attempt total clock. `0` means NO BOUND, which is the
+// shipped default on purpose: the recorded policy is that nothing external ends a
+// provider request on a clock, and the three idle defaults above are the generous
+// mitigation that shipped instead. An operator who wants an honest ceiling for "how
+// long may ONE model attempt take" opts in with this number.
+export const DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS = 0;
+
 // Operator-facing variable names, exported so the message that rejects a bad value,
 // the `.env.example` entry, and `server/config.ts` cannot drift apart.
 export const PROVIDER_RESPONSE_HEAD_TIMEOUT_ENV = 'HARNESS_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS';
 export const PROVIDER_FIRST_TOKEN_TIMEOUT_ENV = 'HARNESS_PROVIDER_FIRST_TOKEN_TIMEOUT_MS';
 export const PROVIDER_STREAM_CHUNK_TIMEOUT_ENV = 'HARNESS_PROVIDER_STREAM_CHUNK_TIMEOUT_MS';
+// The opt-in total bound follows the SAME `HARNESS_PROVIDER_` + `_TIMEOUT_MS`
+// convention as the three idle bounds, so it is discoverable beside them.
+export const PROVIDER_TOTAL_TIMEOUT_ENV = 'HARNESS_PROVIDER_TOTAL_TIMEOUT_MS';
 
 // The ceiling is one day: these are provider latency bounds, and a larger number
 // means the operator meant "no bound" — which `0` says honestly.
@@ -234,7 +259,11 @@ const fieldOf = (variable: string): string =>
         ? 'responseHeadTimeoutMs'
         : variable === PROVIDER_FIRST_TOKEN_TIMEOUT_ENV
           ? 'firstTokenTimeoutMs'
-          : 'streamChunkTimeoutMs';
+          : variable === PROVIDER_STREAM_CHUNK_TIMEOUT_ENV
+            ? 'streamChunkTimeoutMs'
+            : // The opt-in total clock (issue 0038): the only remaining variable this
+              // parser accepts, so the fallback names it rather than the inter-chunk bound.
+              'totalTimeoutMs';
 
 // ---------------------------------------------------------------------------
 // URL display
@@ -892,7 +921,10 @@ export const providerDiagnosticsOf = (error: unknown): HarnessProviderAttemptDia
             // a UI can render it without risking an echoed credential.
             url: record.url,
             ...(typeof record.port === 'number' ? { port: record.port } : {}),
-            ...(record.phase === 'response-head' || record.phase === 'first-token' || record.phase === 'stream-chunk'
+            ...(record.phase === 'response-head' ||
+            record.phase === 'first-token' ||
+            record.phase === 'stream-chunk' ||
+            record.phase === 'attempt-total'
                 ? { phase: record.phase }
                 : {}),
             ...(typeof record.timeoutMs === 'number' ? { timeoutMs: record.timeoutMs } : {}),
@@ -930,12 +962,21 @@ export const providerTimeoutMessage = (input: {
             ? `accepted the TCP connection at ${host} but sent no response for ${seconds} seconds`
             : phase === 'first-token'
               ? `opened the stream from ${host} but sent no token for ${seconds} seconds`
-              : `delivered ${input.frames ?? 0} body chunk(s) from ${host} and then went silent for ${seconds} seconds`;
+              : phase === 'stream-chunk'
+                ? `delivered ${input.frames ?? 0} body chunk(s) from ${host} and then went silent for ${seconds} seconds`
+                : // The opt-in TOTAL clock (issue 0038): unlike the idle phases above, the
+                  // stream may still have been delivering, so the sentence must say what
+                  // the bound is rather than claim silence.
+                  (input.frames ?? 0) > 0
+                  ? `delivered ${input.frames ?? 0} body chunk(s) from ${host} but the attempt hit its ${seconds}-second total bound before completing`
+                  : `ran for ${seconds} seconds against ${host} without completing and hit the total bound on one provider attempt`;
 
     const suffix =
         phase === 'stream-chunk'
             ? ` The stream from ${url} is unfinished, so whatever arrived is a partial answer and is discarded.`
-            : ` The request was sent, so it may still be running on the provider.`;
+            : phase === 'attempt-total' && (input.frames ?? 0) > 0
+              ? ` The stream from ${url} is unfinished, so whatever arrived is a partial answer and is discarded.`
+              : ` The request was sent, so it may still be running on the provider.`;
 
     return (
         `${PROVIDER_TIMEOUT_CODE}: the provider ${stalled}. Nothing ended the wait earlier, so the turn ` +

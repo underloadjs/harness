@@ -24,7 +24,8 @@ async (T2)"), `README.md` (the `### tool()` mode bullets and the loop section),
 `docs/runtime-tools.md` (the descriptor `mode` field, the definition-bound policy flags, the
 argument door), `docs/plugins.md` (the `async.*` seam), this file,
 `docs/tasks/2026-11-19-heartbeat-async-only.md` (an addendum, the original claims kept), and a
-cross-reference in issue 0039. `src/engine/core/tool-manifest.ts` is **byte-identical**: the
+cross-reference in issue 0039 (refuted as filed, file deleted 2026-12-05 — see the closure
+annotation below). `src/engine/core/tool-manifest.ts` is **byte-identical**: the
 declared defaults did not move. The `.ts` edits in this working tree (including the new
 `src/engine/harness.tool-async-switch.test.ts` and the re-anchored estimate pins) came from the
 concurrent implementation/test passes, not from this one; where they landed during this pass they
@@ -43,9 +44,10 @@ during it. **Line-shift note:** this correction grows Finding 4, task 1 and the 
 line number AFTER `:101` in this file has shifted; nothing in the tree cites this file by line
 number — the six in-tree references are file- or finding-level (`docs/tasks/README.md:28`,
 `docs/plugins.md:864`, `knowledge.md:1562`, `README.md:2309`,
-`docs/tasks/2026-11-19-heartbeat-async-only.md:282`, and
-`docs/issues/minor-folder-tool-registration-mode-is-inert-at-runtime.md:98`, which cites
-"Findings 1-2 and 6"), and all of them still resolve.
+`docs/tasks/2026-11-19-heartbeat-async-only.md:282`, and the former
+`docs/issues/minor-folder-tool-registration-mode-is-inert-at-runtime.md:98` (issue 0039, refuted
+as filed and its file deleted 2026-12-05 — see the closure annotation below; it cited
+"Findings 1-2 and 6")), and all of them still resolved at that date.
 
 **Second correction pass (also 2026-11-27 — the final bounded review; Finding 7, tasks 7-9, and
 the 26-row cost row/paragraph of Finding 4b, `corrected`).** Still markdown only. It grew
@@ -54,12 +56,25 @@ section), so the two in-tree citations that NAME line numbers moved and are re-p
 this file's reference to `knowledge.md:1562` is now `knowledge.md:1586` (verified: that line is
 the sentence carrying this file's path), and its `README.md:2309` is now `README.md:2320`
 (verified, same rule); `docs/plugins.md:864` and `docs/tasks/README.md:28` did not move, and
-`docs/tasks/2026-11-19-heartbeat-async-only.md:282` and
-`docs/issues/minor-folder-tool-registration-mode-is-inert-at-runtime.md:98` are untouched by this
-pass. Inside THIS file nothing was inserted above `:143`, so the `:101` rule above still holds —
+`docs/tasks/2026-11-19-heartbeat-async-only.md:282` and the former
+`docs/issues/minor-folder-tool-registration-mode-is-inert-at-runtime.md:98` (issue 0039, file
+deleted 2026-12-05 — see the closure annotation below) are untouched by this pass. Inside THIS
+file nothing was inserted above `:143`, so the `:101` rule above still holds —
 the additions are a paragraph at `:156`, a table row at `:197`, Finding 7 at `:246`, tasks 7-9 at
 `:364`, a status note on task 5 at `:338`, and three "Not tested" bullets at `:431` — every one of
 them at or below the point it extends, and none of them above `:143`.
+
+**Closure annotation (2026-12-05 — issue 0039 refuted as filed).** The "cross-reference in issue
+0039" named in the Scope paragraph, and the former
+`docs/issues/minor-folder-tool-registration-mode-is-inert-at-runtime.md:98` citations in the two
+notes above, are historical: that file was deleted when 0039 was refuted as filed. The published
+contract is that `registration: { mode }` belongs to the shipped built-ins; a folder/custom tool's
+documented channel is `tool({ mode })` (`knowledge.md`, "Turn modes: sync vs async (T2)"). The
+measured folder-loop fact this file re-used — a folder row may carry `mode` while
+`modeDefinitions` binds only in `registerDescriptor` — is unchanged and remains a useful
+mechanism note, but it is not a violation of a documented folder channel. The separate residual
+discovered later is `cloneToolDefinition` dropping a documented `tool({ mode })`; it is recorded
+in 0007's refutation row, not here. No historical claim above is erased.
 
 ---
 

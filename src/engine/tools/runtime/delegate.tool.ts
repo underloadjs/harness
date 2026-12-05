@@ -162,6 +162,14 @@ export const metadata = {
                 type: 'integer',
                 minimum: 1,
                 maximum: 8000,
+                // issue 0026 (2026-12-05): `maximum` IS `AGENT_RESULT_PAGE_MAX_CHARS`
+                // (../../core/agent-limits.ts). It stays a LITERAL for the same zero-captured-
+                // dependency reason as the timeout ceiling above (the AST scanner reads it without
+                // evaluating the module), and the three-way pin in
+                // ../../core/metadata.ownership.test.ts compares this number, the description
+                // below, and the "(default 8000)" prose in both tool descriptions against that
+                // constant. That pin is also what covers the generated manifest and the
+                // hand-mirrored Rust row. Do not "solve" the duplication with an import.
                 description:
                     'Page size in characters for the returned answer, 1-8000. Defaults to 8000; a longer answer reports truncated and nextOffset.'
             },

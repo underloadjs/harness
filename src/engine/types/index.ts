@@ -686,9 +686,10 @@ export type HarnessProviderConfiguration = {
     // that accepted the TCP connection and then said nothing kept the turn `running`
     // forever, and an SSE body that opened and stopped delivering was never noticed.
     // Bounds, defaults, and the operator variables are owned by
-    // ../transport/provider-timeouts.ts (5 min / 5 min / 2 min by default).
+    // ../transport/provider-timeouts.ts (5 min / 5 min / 2 min by default, and the
+    // opt-in total clock OFF by default).
     //
-    // All three are validated at TRANSPORT construction, so a typo fails on the line
+    // All are validated at TRANSPORT construction, so a typo fails on the line
     // it was written rather than on the first provider hiccup.
     // ---------------------------------------------------------------------------
     // Bound on `fetch` resolving with a response HEAD (5 min default,
@@ -703,6 +704,21 @@ export type HarnessProviderConfiguration = {
     // `HARNESS_PROVIDER_STREAM_CHUNK_TIMEOUT_MS`). A streaming provider emits deltas
     // sub-second apart, so a two-minute gap means the upstream died silently.
     streamChunkTimeoutMs?: number;
+    // (issue 0038) The OPT-IN TOTAL wall clock for ONE provider attempt, in
+    // milliseconds: `0` = NO bound, which is the SHIPPED DEFAULT and keeps the
+    // recorded policy ("nothing external ends a provider request on a clock") intact
+    // for every existing host. It resolves `this field` -> the named environment
+    // variable -> `0`, validates with the same grammar as the idle bounds, and is
+    // the one bound here that is NOT an idle gap: a provider that trickles one frame
+    // every 119 s never trips the 120 s inter-chunk bound, so without this clock the
+    // worst case of one attempt is `head + first-token + N × stream-chunk` with no
+    // ceiling on N. When it fires it produces the EXISTING `provider-timeout` code
+    // and the existing 4-attempt ladder — no new failure class, no new ladder.
+    //
+    // NOT to be confused with `MODEL_TIMEOUT_MAX_MS` (../core/agent-limits.ts): that
+    // number ceilings what a MODEL may ask a `delegate`/`threadFork` to wait, and it
+    // never caps a provider request. This field is the only request clock.
+    totalTimeoutMs?: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -1004,8 +1020,10 @@ export type HarnessProviderAttemptDiagnostics = {
     port?: number;
     // For `provider-timeout`: which bound expired. `stream-chunk` also covers a gateway
     // that REPORTED a timeout on an open stream (`transport/provider-timeouts.ts`
-    // `providerWireFailureOf`), where no local bound expired at all.
-    phase?: 'response-head' | 'first-token' | 'stream-chunk';
+    // `providerWireFailureOf`), where no local bound expired at all. `attempt-total` is
+    // the OPT-IN whole-attempt clock (issue 0038) and is the ONLY phase that can fire
+    // while the stream is still delivering tokens.
+    phase?: 'response-head' | 'first-token' | 'stream-chunk' | 'attempt-total';
     // For `provider-timeout`: the bound that expired, in milliseconds. Absent when the
     // provider REPORTED the timeout — the number is the gateway's, and inventing one
     // here would be the UI quoting a bound that never existed.
@@ -1833,6 +1851,28 @@ export type HarnessDelegationResult = {
     truncated: boolean;
     // Where to continue; present exactly when `truncated` is true.
     nextOffset?: number;
+    // issue 0026 (2026-12-05) — THE PAGE BOUND THE CALLER ASKED FOR, WHEN IT WAS TOO LARGE.
+    //
+    // `limit` alone could not distinguish "this is the page you asked for" from "the request was
+    // cut down to the package ceiling": a HOST calling `runtime.delegate` with `maxChars: 9000`
+    // got `limit: 8000` and nothing else, so a clamped page read as a complete one. This field is
+    // that missing fact, and it is ABSENT (never `false`) whenever no clamp happened — including
+    // every below-ceiling call and the owed-account reprint, which pages at the default width
+    // because a debt records the door, not the call's `maxChars`.
+    //
+    // WHO CAN SEE IT. Only the host path can: the installed `delegate` schema declares
+    // `maximum: 8000` (../tools/runtime/delegate.tool.ts, pinned against
+    // `AGENT_RESULT_PAGE_MAX_CHARS` by ../core/metadata.ownership.test.ts), so a MODEL argument
+    // above the ceiling is refused before the runtime clamps anything. It is raised on every door
+    // that reports a clamped page: the live envelope and the `toolCancel` reprint (the trace
+    // carries it, see `DelegateCallTrace` in ../harness.ts).
+    //
+    // THE PAIRING RULE. `maxCharsClamped` carries the fact and `note` names the requested value
+    // and the ceiling, present together or not at all — the same flag-plus-note vocabulary
+    // `agentResult`/`fetch` use for their offset clamp (see the B1 note on `HarnessInvocationStatus`
+    // below). ABSENT means "no clamp", so no pre-existing envelope changes its key set.
+    maxCharsClamped?: true;
+    note?: string;
     // The invocation identity, shared with agentManage/agentResult.
     //
     // B2 (2026-11-13): OPTIONAL, and absent in exactly one situation — the child run

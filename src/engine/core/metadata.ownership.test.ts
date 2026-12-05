@@ -601,6 +601,79 @@ describe('runtime entry metadata ownership', () => {
         );
     });
 
+    it('pins the delegate maxChars ceiling, its range/default prose, and every hand-written copy (issue 0026)', () => {
+        // issue 0026 (2026-12-05). The `delegate` entry restates AGENT_RESULT_PAGE_MAX_CHARS in
+        // FOUR hand-written places because a runtime entry may not value-import `../core` (the
+        // T13 note in ./agent-limits.ts): the schema `maximum`, the parameter description's range
+        // AND default, the tool description's "default 8000", and the allowlist template's copy
+        // of that sentence. The sibling `agentResult.limit` has been pinned to the constant since
+        // T13 (the assertions above); `delegate.maxChars` was only listed by property NAME, so
+        // moving the constant would silently ship a schema/prose pair that advertises a page the
+        // runtime refuses. This is that missing pin, and every copy is asserted THROUGH the
+        // constant rather than as a second literal.
+        //
+        // The generated manifest and the Rust row are included for the same reason the B1/B3
+        // pins include them: the manifest is EMITTED from the entry literal (`yarn tools:manifest`,
+        // byte-pinned by ./tool-discovery.test.ts but never compared to this constant), and the
+        // Rust row is hand-mirrored and no `cargo` run verifies it. The 2026-12-05 update made the
+        // Rust copy the fifth expression of this number, so it belongs to the same equality pin.
+        const maxChars = (agentDelegateEntry.metadata.parameters.properties as Record<string, any>)
+            .maxChars as {
+            type: string;
+            minimum: number;
+            maximum: number;
+            description: string;
+        };
+
+        // AC3 — the schema bound, the parameter description's range/default, and the constant are
+        // ONE value. `minimum: 1` is part of the published range, so it is pinned beside them.
+        expect([maxChars.type, maxChars.minimum, maxChars.maximum]).toEqual([
+            'integer',
+            1,
+            AGENT_RESULT_PAGE_MAX_CHARS
+        ]);
+        expect(maxChars.description).toBe(
+            `Page size in characters for the returned answer, 1-${AGENT_RESULT_PAGE_MAX_CHARS}. Defaults to ${AGENT_RESULT_PAGE_MAX_CHARS}; a longer answer reports truncated and nextOffset.`
+        );
+
+        // Both user-facing TOOL descriptions state the same default. The allowlist template's
+        // copy in ./metadata.ts is proved EQUAL to the entry's by the projection pin above, so one
+        // pair of `.toContain` assertions covers both live declarations.
+        const declaredDefault = `(default ${AGENT_RESULT_PAGE_MAX_CHARS})`;
+        expect(agentDelegateEntry.metadata.description).toContain(declaredDefault);
+        expect(
+            agentDelegateEntry.agentDelegateMetadata(['alpha', 'beta']).description
+        ).toContain(declaredDefault);
+
+        // The catalogue projection a host lists (the no-targets form) carries this property
+        // object unchanged.
+        expect(
+            (coreMetadata.agentDelegateMetadata().parameters as Record<string, any>).properties
+                .maxChars
+        ).toEqual(maxChars);
+
+        // The generated manifest row: `maximum` INSIDE the `maxChars` object, and the same
+        // description. Matched by shape rather than by indentation so a formatter does not turn
+        // this pin into a whitespace test.
+        expect(sourceOf('./tool-manifest.ts')).toMatch(
+            new RegExp(
+                `maxChars: \\{\\s+type: "integer",\\s+minimum: 1,\\s+maximum: ${AGENT_RESULT_PAGE_MAX_CHARS},`
+            )
+        );
+        expect(sourceOf('./tool-manifest.ts')).toContain(maxChars.description);
+
+        // The hand-mirrored Rust row, byte-for-byte: it is a JSON document inside an `r#"…"#`
+        // literal, so its embedded quotes are escaped in the TS source only (none occur in the
+        // description, so the row reads as plain JSON here).
+        expect(sourceOf('../../../../../typecrate/harness/src/tools/catalogue.rs')).toContain(
+            `"maxChars":{"type":"integer","minimum":1,"maximum":${AGENT_RESULT_PAGE_MAX_CHARS},"description":"${maxChars.description}"}`
+        );
+
+        // issue 0026 explicitly does NOT change the ceiling (out of scope); 8000 is the shipped
+        // value this whole pin is anchored to.
+        expect(AGENT_RESULT_PAGE_MAX_CHARS).toBe(8000);
+    });
+
     it('pins DELEGATE_TIMEOUT_MS by number and keeps the schema prose honest', () => {
         // POLICY DOC T5.6 (2026-11-09). `core/agent-limits.ts` claimed the equality
         // list above pinned this constant, and it did NOT — only the four AGENT_*

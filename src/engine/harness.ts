@@ -6659,6 +6659,60 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             : AGENT_RESULT_PAGE_MAX_CHARS;
     };
 
+    // issue 0026 (2026-12-05) — THE VISIBLE HALF OF THE PAGE CLAMP, produced ONCE for every
+    // delegate envelope door.
+    //
+    // THE GAP THIS CLOSES. `delegatePageLimitOf` above has always lowered an over-ceiling
+    // `maxChars` to `AGENT_RESULT_PAGE_MAX_CHARS`, and the envelope reported only the LOWERED
+    // `limit` — so a caller that asked for 9000 read `limit: 8000` with no key saying its
+    // request had been bounded, and a clamped page was indistinguishable from the page it
+    // asked for. (The 2026-11-11 live observation of `limit: 9000` is not producible from this
+    // tree; the surviving defect is exactly this silence.) Both paging doors in this file and
+    // in `fetch` report their clamp as a flag plus a one-sentence `note`, present together or
+    // not at all, and this is that shape for `maxChars`.
+    //
+    // WHO REACHES IT. Only a HOST: the installed `delegate` schema declares
+    // `maximum: 8000` (`../tools/runtime/delegate.tool.ts`, pinned against this constant by
+    // `../core/metadata.ownership.test.ts`), and `resolveToolParameters` applies it on the model
+    // path, so a model asking for 9000 is REFUSED before dispatch. `runtime.delegate` is not
+    // schema-validated, so a host's over-ceiling value still clamps — now loudly.
+    //
+    // WHEN IT FIRES. Exactly when the request is larger than the PUBLISHED CEILING, never merely
+    // larger than the page actually applied: 8000 does not fire (that IS the ceiling), 9000 does,
+    // `Infinity` does, and `NaN` does not (the comparison is false, matching the degenerate value
+    // the clamp itself passes through). A below-floor request (`0`, a negative) is NOT reported,
+    // and neither is a fractional in-range request: the normaliser raises/floors those to a legal
+    // page rather than cutting one short, so the note's "above the ... page ceiling" sentence
+    // would be false (T9 review, 2026-12-05: `maxChars: 1.5` floors to `limit: 1`; the old
+    // `maxChars > limit` test fired there and claimed a ceiling clamp that never happened).
+    // The ceiling comparison is the truthful one because `delegatePageLimitOf` caps every value
+    // above the ceiling at exactly `AGENT_RESULT_PAGE_MAX_CHARS`; this flag is about the ceiling,
+    // not about the floor/normalisation that a below-ceiling request may also receive.
+    //
+    // WHAT THE NOTE DOES NOT SAY (T2b review, 2026-12-05). It names only the request and the
+    // ceiling; it makes NO claim that a remainder is reachable. The same note is emitted for
+    // every clamped page, including an answer SHORTER than the ceiling (the unfinished/timeout
+    // door routinely returns one), where `truncated: false` and no `nextOffset` say there is
+    // nothing left. The `truncated`/`nextOffset` pair is the truthful carrier for "more
+    // remains"; repeating it in prose here made the sentence false exactly when the answer was
+    // short.
+    const delegatePageClampOf = (
+        parameters: unknown,
+        limit: number
+    ): Pick<HarnessDelegationResult, 'maxCharsClamped' | 'note'> => {
+        const maxChars = (parameters as { maxChars?: unknown } | undefined)?.maxChars;
+
+        // See "WHEN IT FIRES" above: the note names the CEILING, so only an over-ceiling request
+        // may carry it. `limit` is still reported (and may be below `maxChars` when a fractional
+        // in-range request was floored), but that normalisation is not a ceiling clamp.
+        if (typeof maxChars !== 'number' || !(maxChars > AGENT_RESULT_PAGE_MAX_CHARS)) return {};
+
+        return {
+            maxCharsClamped: true,
+            note: `Requested maxChars ${maxChars} is above the ${AGENT_RESULT_PAGE_MAX_CHARS}-character page ceiling; this page uses ${limit}.`
+        };
+    };
+
     // The unfinished-child envelope, from the child's own terminal record. `error` is
     // passed in because only the CALLER knows which reason to name: the delegation's own
     // timeout sentence, the record's error, or the failure a released call carried.
@@ -6679,7 +6733,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // key only when a caller supplies it is the declared contract — the two existing callers
         // always pass a string, so their bytes are unchanged.
         error?: string,
-        answer?: string
+        answer?: string,
+        // issue 0026 (2026-12-05): the clamp disclosure this call owes its caller, when the
+        // request was above the ceiling (`delegatePageClampOf` above). Optional and LAST so the
+        // two live doors keep their argument lists and the fact is supplied only where it is
+        // true: the owed-account reprint passes nothing, because it pages at the DEFAULT width
+        // and never had a request to clamp (see `owedAccountOf`).
+        pageClamp: Pick<HarnessDelegationResult, 'maxCharsClamped' | 'note'> = {}
     ): HarnessDelegationResult => {
         const partial = answer ?? record.partialContent ?? '';
         const page = resultPageOf(partial, 0, limit);
@@ -6692,6 +6752,8 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             limit,
             truncated: page.hasMore,
             ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
+            // Flag plus note, present together or not at all (`delegatePageClampOf`).
+            ...pageClamp,
             invocationId: record.invocationId,
             ...(record.threadId === undefined ? {} : { threadId: record.threadId }),
             status: record.status,
@@ -6796,6 +6858,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // The agent this call delegated to, and the page size and start time the envelope needs.
         agent: string;
         limit: number;
+        // issue 0026 (2026-12-05): the clamp disclosure this call raised (empty when `maxChars`
+        // was in range). Carried HERE for the same reason `notes` is: the `toolCancel` door
+        // REPLACES the envelope the live call computed, so the release must not launder a
+        // clamped page into a full-looking one.
+        pageClamp: Pick<HarnessDelegationResult, 'maxCharsClamped' | 'note'>;
         startedAt: number;
         // F8 (2026-11-25): the dispatch notes this call raised (`scope.tools` names that resolve
         // to nothing). Carried HERE so the `toolCancel` door — the one door whose answer REPLACES
@@ -6870,7 +6937,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             record.status === 'completed'
                 ? undefined
                 : `Delegation to "${trace.agent}" was cancelled by the caller before the call returned.`,
-            answer
+            answer,
+            // issue 0026: the same clamp fact the live call would have reported. This door is
+            // reached with the trace of the call that asked for the page, so it is the one
+            // reprint that CAN have a clamped request; the owed-account register below cannot.
+            trace.pageClamp
         );
 
         return {
@@ -7150,6 +7221,10 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         }
 
         const limit = delegatePageLimitOf(parameters);
+        // issue 0026 (2026-12-05): computed beside the clamp it describes, then carried by BOTH
+        // answered doors (the completed envelope and the catch envelope) and by the trace the
+        // released-call reprint reads. Empty for every in-range or omitted `maxChars`.
+        const pageClamp = delegatePageClampOf(parameters, limit);
 
         // F8 (2026-11-25): this call's dispatch diagnostics, computed BEFORE the child runs so
         // BOTH doors this function owns — the answered envelope and the unfinished one — carry
@@ -7183,6 +7258,9 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                       identity: carried,
                       agent: target,
                       limit,
+                      // issue 0026: the trace is what the `toolCancel` door reprints from, so
+                      // the clamp fact must travel with the page size it qualifies.
+                      pageClamp,
                       startedAt,
                       // F8: the dispatch notes travel with the call so the released-call door can
                       // reprint them (see `DelegateCallTrace.notes`).
@@ -7354,7 +7432,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                     startedAt,
                     timedOut
                         ? `Delegation to "${target}" exceeded its ${timeoutMs}ms timeout and was stopped.`
-                        : unfinishedDelegateErrorOf(record, target, error)
+                        : unfinishedDelegateErrorOf(record, target, error),
+                    // No `answer` override on this door: the record's partial is the whole story.
+                    undefined,
+                    // issue 0026: a clamped page stays clamped on the unfinished door too.
+                    pageClamp
                 ),
                 // F8: a child that never answered still gets its caller the dispatch fact the
                 // answered door would have carried — the typo is the same typo either way, and the
@@ -7387,6 +7469,9 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
             limit,
             truncated: page.hasMore,
             ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
+            // issue 0026: flag plus note, present only when the requested page exceeded the
+            // ceiling (host path; the model path is refused by the schema before it gets here).
+            ...pageClamp,
             // B2 (2026-11-13): the identity is OBSERVED, never invented. `newInvocationOf`
             // comes back empty in two real cases — the child's record was purged with its
             // thread (a `threadDelete`/cascade during the run, which is what a caller that
@@ -12926,6 +13011,11 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // call's `maxChars`, so the reprint pages at the default width (`delegatePageLimitOf
         // (undefined)` — a supplied `maxChars` can only ever have been smaller), and the rest of
         // the answer stays reachable through `agentResult` for that invocationId.
+        //
+        // issue 0026 (2026-12-05): that is also why this door passes NO `pageClamp`. It never
+        // took the clamp — the default width IS the ceiling — so `maxCharsClamped`/`note` would
+        // be a fabricated request here. The release door that DOES reprint a call's own page
+        // (`releasedDelegateResultOf`) carries the trace's `pageClamp` instead.
         const answer =
             typeof record.content === 'string' && record.content.length > 0
                 ? record.content
@@ -21619,9 +21709,13 @@ export {
     DEFAULT_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS,
     DEFAULT_PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
     DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS,
+    // (issue 0038) The OPT-IN per-attempt total clock, OFF by default; exported so a
+    // host can pin the default and quote the variable the timeout frame names.
+    DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS,
     PROVIDER_RESPONSE_HEAD_TIMEOUT_ENV,
     PROVIDER_FIRST_TOKEN_TIMEOUT_ENV,
     PROVIDER_STREAM_CHUNK_TIMEOUT_ENV,
+    PROVIDER_TOTAL_TIMEOUT_ENV,
     PROVIDER_TIMEOUT_MAX_MS,
     resolveProviderTimeout
 } from './transport';

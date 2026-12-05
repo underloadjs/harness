@@ -71,11 +71,11 @@ Plugin-first CLI agent harness. `agent` is the brain, `tool` is an action, `harn
 > them), and the timeout-boundary arithmetic (27 s and 62 s of silence are inside EVERY bound; only
 > a tool block past the 120 s between-reads bound trips `provider-timeout` and its 4-attempt ladder
 > — no default changed). The dated brief is
-> `docs/tasks/2026-11-19-tool-call-composition-visibility.md`; what remains open is
-> `docs/issues/minor-relay-gateway-silence-adds-no-per-request-provider-log.md` (0037) and
-> `docs/issues/minor-long-tool-block-has-no-per-attempt-total-clock.md` (0038). The claims still
-> being written by that pass — the exact frontend strings — are named where they live rather than
-> quoted here. Before that, 2026-11-18 (ranks) for the RANK MODEL that replaced the
+> `docs/tasks/2026-11-19-tool-call-composition-visibility.md`. Both 2026-11-19 follow-ups closed on
+> 2026-12-05: 0037 in the relay/provider packages (the owning code outside this package) and 0038
+> with the opt-in per-attempt `provider.totalTimeoutMs` clock / `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS`;
+> their issue files are deleted. The claims still being written by that pass — the exact frontend
+> strings — are named where they live rather than quoted here. Before that, 2026-11-18 (ranks) for the RANK MODEL that replaced the
 > `primary`/`subagent`/`subagents` vocabulary across this package's contract, documented from
 > the code rather than from a brief. The premise of the redesign is that AUTHORITY IS A LADDER,
 > NOT A SINGLETON: `AgentRank` is a 26-letter scale (`'A'` highest), any number of agents may
@@ -1325,8 +1325,8 @@ const brain = agent({ model, instruction, provider });   // name optional
   tool it named can run. The `retry` event reports `attempt`, `maxAttempts`,
   `delayMs` and the failed attempt's `error` (`HarnessErrorInfo`: `message`, plus
   `code` and — for a provider-classified attempt — `provider`).
-  - **Three ladders, not one** (`src/core/agent-limits.ts`, applied by the class
-    switch in `src/core/agent.ts`). The generic transient ladder above;
+  - **Three ladders, not one** (`src/engine/core/agent-limits.ts`, applied by the class
+    switch in `src/engine/core/agent.ts`). The generic transient ladder above;
     `provider-connection` (nothing answered the dial) gets its OWN short ladder of
     **3 attempts** with 250 ms / 500 ms waits — 750 ms of waiting total, unchanged
     since T6; and `provider-timeout` (a bound expired, OR the provider reported a
@@ -1350,6 +1350,14 @@ const brain = agent({ model, instruction, provider });   // name optional
     ladder says "my provider blips", not "dial my dead port eleven times"), and
     `retry.baseDelayMs` only ever RAISES the timeout ladder's 2 s base
     (`max(baseDelayMs, 2000)`, still capped at 30 s) — it never lowers it.
+    **The SAME class and ladder now also carry the opt-in total clock (issue 0038, closed
+    2026-12-05).** `provider.totalTimeoutMs` / `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS` is a wall
+    clock over ONE attempt, default `0` = OFF, integer 0–86400000 ms, digits only, precedence
+    provider field → env → default. It is NOT `MODEL_TIMEOUT_MAX_MS` (that ceilings a
+    model-settable `delegate`/`threadFork` wait). When it fires the transport emits the existing
+    `provider-timeout` code with `details.phase: 'attempt-total'`, so this 4-attempt ladder
+    applies unchanged; no default moved, and a provider that trickles inside the idle bounds
+    remains unbounded unless a host opts in.
   - **Terminal classes.** `context-overflow` (the pre-request floor the request would
     breach — issue 0004, never worth re-sending), `provider-rejected` (an HTTP
     400/401/403/404 refusal),
@@ -1359,7 +1367,7 @@ const brain = agent({ model, instruction, provider });   // name optional
     LOCAL stop never reaches `provider-aborted`: the `isAbortError` short-circuit runs
     first, so a user stop keeps its historical identity.
   - **`retry: false` (and `retry: { maxRetries: 0 }`) is a HARD opt-out for every
-    class** (the `maxRetries === 0` gate in `src/core/agent.ts`, ahead of the class
+    class** (the `maxRetries === 0` gate in `src/engine/core/agent.ts`, ahead of the class
     switch). The class ladders ignore a NON-ZERO `maxRetries`, but zero is a different
     promise — the published contract says one attempt, and a host passes it exactly
     when a re-send is unwanted rather than merely bounded (scripted fixtures, a
@@ -5874,6 +5882,17 @@ const team = harness({
   left no record to report (refused before it started, or purged mid-run) the delivery
   falls back to the historical "no result is available" sentence byte for byte, which is
   what keeps "no invented identity" true on this door too.
+- **A host page request above the ceiling is reported, never silently cut (issue 0026, closed
+  2026-12-05).** `maxChars` is capped at `AGENT_RESULT_PAGE_MAX_CHARS` (8000). A MODEL value above
+  the ceiling is refused by the installed schema before dispatch; the unvalidated
+  `runtime.delegate` host seam clamps it and adds `maxCharsClamped: true` plus a `note` naming
+  the requested value and the ceiling, present together or not at all. Both keys are absent for
+  every in-range request — INCLUDING a fractional in-range value, which the normaliser floors
+  (the floor is not a ceiling clamp) — and for the owed-account reprint, which pages at the
+  default width because a debt records the door, not the call's `maxChars`. The live envelope and
+  the `toolCancel` reprint carry the pair (the release trace travels with the clamp). The schema,
+  both description forms, the generated manifest and the Rust catalogue copy are pinned against
+  the one constant by `src/engine/core/metadata.ownership.test.ts`.
 - **`scope.tools` cannot block the discovery door.** The allowlist hides and refuses
   every capability it omits, `toolRequest` excepted: a restricted child must always
   be able to ask for what it is missing. Before this, a child scoped to
@@ -7093,16 +7112,28 @@ The answer is ONE new informational event kind and ONE new display field, not a 
 
 **Timeout interaction, stated once:** the two recorded spans (27.683 s and 62.232 s of zero
 frames) sit **inside** every shipped bound — head 300 000 ms, first token 300 000 ms,
-between-reads 120 000 ms (`src/transport/provider-timeouts.ts:150-152`) — so no timeout could
+between-reads 120 000 ms (the three `DEFAULT_PROVIDER_*_TIMEOUT_MS` constants,
+`src/engine/transport/provider-timeouts.ts`) — so no timeout could
 have ended either turn, and no default was retuned to ship this. The first genuine danger
 zone is a tool block past **120 s of silence**: the coded `provider-timeout` fires, which
 takes the 4-attempt ladder (1 + 3, 2 s/4 s/8 s capped at 30 s, under a 900 000 ms
-ladder-wide deadline — `src/core/agent.ts:1361-1385, 1402-1424`, `src/core/agent-limits.ts:179-207, 209-221`) and
+ladder-wide deadline — the class switch in `src/engine/core/agent.ts` and
+`PROVIDER_TIMEOUT_MAX_RETRIES` / `PROVIDER_TIMEOUT_RETRY_DEADLINE_MS` in
+`src/engine/core/agent-limits.ts`) and
 re-sends the SAME request from token 1 with the generated arguments discarded. A stream that
-trickles within the bounds is bounded by NOTHING on a total clock (pinned at
-`src/transport/openai.tool-call-liveness.test.ts:653` ("lets a default-configured stream TRICKLE past
-3 600 000 ms without any bound firing"); `MODEL_TIMEOUT_MAX_MS` = 3 600 000
-is not a request clock (`src/core/agent-limits.ts:74-81`). See issues 0037 and 0038.
+trickles within the idle bounds is bounded by NOTHING on a total clock BY DEFAULT — one attempt's
+worst case is `head + first-token + N × stream-chunk` with no ceiling on N, pinned at
+`src/engine/transport/openai.tool-call-liveness.test.ts` ("lets a default-configured stream TRICKLE
+past 3 600 000 ms without any bound firing"). `MODEL_TIMEOUT_MAX_MS` = 3 600 000 is not a request
+clock (`src/engine/core/agent-limits.ts`): it ceilings what a MODEL may ask `delegate`/`threadFork`
+to wait. The opt-in clock that closes the gap (issue 0038, accepted 2026-12-05) is
+`provider.totalTimeoutMs` / `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS`: default `0` = OFF, integer
+0–86400000 ms, digits only, precedence provider field → env → default. It measures ONE attempt's
+whole wall clock (so it can fire while bytes are still arriving), reuses the existing
+`provider-timeout` class and 4-attempt ladder, and surfaces `details.phase: 'attempt-total'`
+(`retry.provider.phase` on a retry frame). No default was retuned. The relay/gateway half (issue
+0037) also closed on 2026-12-05 in its owning packages; this package's docs do not restate its
+internals.
 
 Tests: `src/transport/openai.tool-call-liveness.test.ts` (the four accumulation fixes, the
 62 s/120 s bound pair), `src/transport/openai.tool-call-progress.test.ts` (phase entry, the
@@ -8156,9 +8187,12 @@ pre-concurrency rendering when they are absent (old persisted turns):
   900 000 ms ladder-wide deadline (`src/core/agent-limits.ts:192-202, 221`). `progress` frames
   streamed since the last attempt boundary are discarded with it, by construction: the retry
   re-creates the transport iterator and the throttle clock lives in that closure
-  (`src/core/agent.ts:1174-1199`). Nothing in that sequence is a TOTAL clock — one attempt that
-  keeps producing bytes within the idle bounds is unbounded
-  (`src/transport/openai.tool-call-liveness.test.ts:653`, "lets a default-configured stream TRICKLE past 3 600 000 ms without any bound firing"; issue 0038).
+  (`src/core/agent.ts:1174-1199`). Nothing in that sequence is a TOTAL clock BY DEFAULT — one
+  attempt that keeps producing bytes within the idle bounds is unbounded
+  (`src/engine/transport/openai.tool-call-liveness.test.ts`, "lets a default-configured stream
+  TRICKLE past 3 600 000 ms without any bound firing"). The 2026-12-05 opt-in
+  `provider.totalTimeoutMs` (default `0` = off) closes that without moving any default: when it
+  fires it is the SAME `provider-timeout` class and ladder and reports `phase: 'attempt-total'`.
 - A terminal `error` frame carries the SAME machine-readable half since 2026-11-17:
   `error.code` plus `error.provider` (the diagnosis of the attempt that ended the run),
   emitted through the same `providerDiagnosticsOf` reader, so a failure that was

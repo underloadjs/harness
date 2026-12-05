@@ -17,6 +17,9 @@
 //     failed: <reason>` — and a bound that is still armed must not claim the failure
 //     (AC5);
 //   - `0` on a bound disables THAT bound, restoring the pre-T6 wait (AC4);
+//   - (issue 0038) the OPT-IN `totalTimeoutMs` clock ends an attempt that keeps
+//     TRICKLING inside every idle window, reports phase `attempt-total`, and quotes
+//     its own variable; `0` (the shipped default) leaves a > 1 h trickle unbounded;
 //   - every frame carries the redacted dial target (no API key, no query string).
 //
 // Timers are faked with `toFake` narrowed to timers only, so `queueMicrotask` (which
@@ -32,6 +35,8 @@ import {
     DEFAULT_PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
     DEFAULT_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS,
     DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS,
+    DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS,
+    PROVIDER_TOTAL_TIMEOUT_ENV,
     HarnessError,
     openAICompatible,
     resolveProviderTimeout
@@ -67,6 +72,25 @@ const hangingBody = (frames: string[]): ReadableStream<Uint8Array> => {
             for (const frame of frames) controller.enqueue(encoder.encode(frame));
         }
     });
+};
+
+// (issue 0038) A body the TEST drives one chunk at a time and never closes: the
+// TRICKLE shape, where each chunk arrives inside every idle window so only a total
+// clock can end the attempt. Deterministic under fake timers because every delivery
+// is an explicit `push`.
+const pushedBody = (): { body: ReadableStream<Uint8Array>; push: (frame: string) => void } => {
+    let held: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            held = controller;
+        }
+    });
+
+    return {
+        body,
+        push: (frame: string) => held?.enqueue(new TextEncoder().encode(frame))
+    };
 };
 
 const sse = (delta: string): string =>
@@ -121,6 +145,25 @@ const headMessage = (seconds: number, variable: string): string =>
     'Nothing ended the wait earlier, so the turn is now failed instead of running forever. The request was sent, ' +
     `so it may still be running on the provider. Raise \`${variable}\` (or set it to 0 to disable the bound) if ` +
     'this endpoint legitimately needs longer.';
+
+// (issue 0038) The opt-in total-clock sentence, pinned to the byte like the idle ones.
+// `frames === 0` is the head wait; a positive count means the trickle was cut mid-body.
+const totalMessage = (seconds: number, frames: number): string =>
+    (frames > 0
+        ? `provider-timeout: the provider delivered ${frames} body chunk(s) from localhost:8800 but the attempt hit its ${seconds}-second total bound before completing. `
+        : `provider-timeout: the provider ran for ${seconds} seconds against localhost:8800 without completing and hit the total bound on one provider attempt. `) +
+    'Nothing ended the wait earlier, so the turn is now failed instead of running forever. ' +
+    (frames > 0
+        ? `The stream from ${CHAT_URL} is unfinished, so whatever arrived is a partial answer and is discarded. `
+        : 'The request was sent, so it may still be running on the provider. ') +
+    'Raise `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS` (or set it to 0 to disable the bound) if this endpoint legitimately needs longer.';
+
+// The idle inter-chunk sentence, for the explicit-zero trickle pin below.
+const stallMessage = (frames: number, seconds: number): string =>
+    `provider-timeout: the provider delivered ${frames} body chunk(s) from localhost:8800 and then went silent for ${seconds} seconds. ` +
+    'Nothing ended the wait earlier, so the turn is now failed instead of running forever. ' +
+    `The stream from ${CHAT_URL} is unfinished, so whatever arrived is a partial answer and is discarded. ` +
+    'Raise `HARNESS_PROVIDER_STREAM_CHUNK_TIMEOUT_MS` (or set it to 0 to disable the bound) if this endpoint legitimately needs longer.';
 
 describe('provider time bounds (T6)', () => {
     it('fails terminally when a provider accepts the connection but never returns a response head', async () => {
@@ -244,6 +287,154 @@ describe('provider time bounds (T6)', () => {
         expect(message).toContain('delivered 1 body chunk(s) from localhost:8800 and then went silent for 2 seconds');
         expect(message).toContain('whatever arrived is a partial answer and is discarded');
         expect(await attempt.pending()).toEqual({ done: true, value: undefined });
+    });
+
+    // (issue 0038) AC2: the opt-in total clock. The stream below delivers one frame
+    // every 119 s — inside the 120 s inter-chunk window and inside the 300 s
+    // first-token window — so NONE of the three idle bounds can ever fire. Only the
+    // wall clock can end it, and it fires while the reader is parked (not at a gap).
+    it('ends an attempt at the opt-in total clock while the stream trickles inside every idle window', async () => {
+        fakeTimers();
+
+        const pushed = pushedBody();
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response(pushed.body, { status: 200 }))
+        );
+
+        // Idle bounds keep their shipped values; only the total clock is configured.
+        const stream = openAICompatible({ baseURL: BASE_URL, totalTimeoutMs: 300_000 });
+        const collected = drive(stream).collect();
+
+        // Three chunks at t = 0, 119 s and 238 s; the total clock fires at t = 300 s,
+        // 62 s after the last one.
+        pushed.push(sse('a'));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(119_000);
+        pushed.push(sse('b'));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(119_000);
+        pushed.push(sse('c'));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(62_000);
+
+        // The frame is the EXISTING `provider-timeout` class (so ../core/agent.ts's
+        // 4-attempt ladder is reused unchanged), with the new phase and the total
+        // bound quoted — not an idle one. The partial trickle is discarded.
+        expect(await collected).toEqual([
+            { type: 'text', delta: 'a' },
+            { type: 'text', delta: 'b' },
+            { type: 'text', delta: 'c' },
+            {
+                type: 'error',
+                code: PROVIDER_TIMEOUT_CODE,
+                message: totalMessage(300, 3),
+                details: {
+                    errorClass: PROVIDER_TIMEOUT_CODE,
+                    url: CHAT_URL,
+                    port: 8800,
+                    phase: 'attempt-total',
+                    timeoutMs: 300_000
+                }
+            }
+        ]);
+    });
+
+    // (issue 0038) The total clock is an INDEPENDENT arm: disabling all three idle
+    // bounds must not disable it, and it must classify a head wait as `attempt-total`
+    // (not as the response-head bound, which is 0 here).
+    it('fires the total clock even when every idle bound is disabled', async () => {
+        fakeTimers();
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response(hangingBody([]), { status: 200 }))
+        );
+
+        const stream = openAICompatible({
+            baseURL: BASE_URL,
+            responseHeadTimeoutMs: 0,
+            firstTokenTimeoutMs: 0,
+            streamChunkTimeoutMs: 0,
+            totalTimeoutMs: 5_000
+        });
+
+        const attempt = drive(stream);
+        const pending = attempt.pending();
+
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(attempt.isSettled()).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(await pending).toEqual({
+            done: false,
+            value: {
+                type: 'error',
+                code: PROVIDER_TIMEOUT_CODE,
+                message: totalMessage(5, 0),
+                details: {
+                    errorClass: PROVIDER_TIMEOUT_CODE,
+                    url: CHAT_URL,
+                    port: 8800,
+                    phase: 'attempt-total',
+                    timeoutMs: 5_000
+                }
+            }
+        });
+
+        expect(await attempt.pending()).toEqual({ done: true, value: undefined });
+    });
+
+    // (issue 0038) The default/zero half of the pair: with `totalTimeoutMs: 0` the
+    // recorded policy is untouched, so the SAME trickle runs past one hour and only a
+    // real 120 s silence (the shipped inter-chunk bound) ends the attempt.
+    it('leaves a trickle unbounded when `totalTimeoutMs` is 0, even past 3 600 000 ms', async () => {
+        fakeTimers();
+
+        const pushed = pushedBody();
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response(pushed.body, { status: 200 }))
+        );
+
+        const stream = openAICompatible({ baseURL: BASE_URL, totalTimeoutMs: 0 });
+        const attempt = drive(stream);
+        const collected = attempt.collect();
+        const startedAt = Date.now();
+
+        // 31 chunks, 119 s apart: 3 689 000 ms of one attempt, past `MODEL_TIMEOUT_MAX_MS`
+        // (3 600 000) — which is NOT a request clock (../core/agent-limits.ts). Every gap
+        // is inside the 120 s idle window, so nothing fires.
+        for (let index = 0; index < 31; index += 1) {
+            pushed.push(sse('.'));
+            await vi.advanceTimersByTimeAsync(119_000);
+        }
+
+        expect(Date.now() - startedAt).toBe(3_689_000);
+        expect(attempt.isSettled()).toBe(false);
+
+        // The shipped inter-chunk bound still owns real silence: 120 s after the last
+        // chunk, and only then, the attempt ends.
+        await vi.advanceTimersByTimeAsync(120_000);
+
+        const events = await collected;
+
+        expect(events.slice(0, 31)).toEqual(Array.from({ length: 31 }, () => ({ type: 'text', delta: '.' })));
+        expect(events[31]).toEqual({
+            type: 'error',
+            code: PROVIDER_TIMEOUT_CODE,
+            message: stallMessage(31, 120),
+            details: {
+                errorClass: PROVIDER_TIMEOUT_CODE,
+                url: CHAT_URL,
+                port: 8800,
+                phase: 'stream-chunk',
+                timeoutMs: 120_000
+            }
+        });
     });
 
     it('classifies a refused connection and names the dialled host and port', async () => {
@@ -380,7 +571,14 @@ describe('provider time bounds (T6)', () => {
             })
         );
 
-        const stream = openAICompatible({ baseURL: BASE_URL, streamChunkTimeoutMs: 30_000 });
+        // (issue 0038) The opt-in TOTAL clock is armed too, and must behave exactly like
+        // the idle bound here: a CALLER stop is not a timeout, and the total timer is
+        // cleared on the abort path.
+        const stream = openAICompatible({
+            baseURL: BASE_URL,
+            streamChunkTimeoutMs: 30_000,
+            totalTimeoutMs: 10_000
+        });
         const attempt = drive(stream, controller.signal);
 
         const text = await attempt.pending();
@@ -389,6 +587,8 @@ describe('provider time bounds (T6)', () => {
         controller.abort(new Error('user stopped'));
 
         const pending = attempt.pending();
+        // Past BOTH bounds: if the abort path had left either timer armed, it would
+        // fire here and replace the caller's reason.
         await vi.advanceTimersByTimeAsync(30_000);
 
         // AC5: the rejection is the CALLER'S, untouched — no `provider-timeout` frame,
@@ -414,7 +614,9 @@ describe('provider time bounds (T6)', () => {
             baseURL: BASE_URL,
             responseHeadTimeoutMs: 0,
             firstTokenTimeoutMs: 0,
-            streamChunkTimeoutMs: 0
+            streamChunkTimeoutMs: 0,
+            // (issue 0038) The opt-in total clock is off too, so NOTHING is armed.
+            totalTimeoutMs: 0
         });
 
         const attempt = drive(stream);
@@ -468,5 +670,30 @@ describe('provider time bounds (T6)', () => {
         ).toThrow(/`provider.firstTokenTimeoutMs`/);
 
         expect(() => openAICompatible({ baseURL: BASE_URL, responseHeadTimeoutMs: -1 })).toThrow(HarnessError);
+
+        // (issue 0038) The FOURTH, opt-in bound. It ships OFF (`0` is the declared
+        // default, so the no-total-clock policy survives), answers to its own variable
+        // in the same grammar, and a provider-scoped typo names `provider.totalTimeoutMs`
+        // — not one of the idle fields.
+        expect(DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS).toBe(0);
+        expect(PROVIDER_TOTAL_TIMEOUT_ENV).toBe('HARNESS_PROVIDER_TOTAL_TIMEOUT_MS');
+
+        expect(
+            resolveProviderTimeout({
+                variable: 'HARNESS_PROVIDER_TOTAL_TIMEOUT_MS',
+                fallback: DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS,
+                env: { HARNESS_PROVIDER_TOTAL_TIMEOUT_MS: '90000' }
+            })
+        ).toBe(90_000);
+
+        expect(() =>
+            resolveProviderTimeout({
+                explicit: -1,
+                variable: PROVIDER_TOTAL_TIMEOUT_ENV,
+                fallback: DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS
+            })
+        ).toThrow(/`provider.totalTimeoutMs`/);
+
+        expect(() => openAICompatible({ baseURL: BASE_URL, totalTimeoutMs: -1 })).toThrow(HarnessError);
     });
 });

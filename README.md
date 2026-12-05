@@ -568,6 +568,34 @@ request** — never a tool, never the whole run.
 | success | first successful attempt | later retries are never made |
 | exhaustion | last attempt fails | the **last attempt's own error** is thrown / yielded |
 
+#### Provider time bounds: idle gaps vs the opt-in total clock
+
+The three shipped provider bounds are **idle** bounds, not a request clock: response head
+`300 000 ms` (no headers after the dial), first token `300 000 ms` (stream open, no first
+frame), and stream chunk `120 000 ms` (silence between consecutive reads). Without the opt-in
+clock below, the worst case for ONE attempt is therefore `head + first-token + N × stream-chunk`
+with **no ceiling on N** — a provider that trickles one frame every 119 s never trips the 120 s
+between-reads bound. That is why `MODEL_TIMEOUT_MAX_MS` (`3 600 000`) is **not** a request clock:
+it ceilings what a MODEL may ask `delegate`/`threadFork` to wait, never a provider request.
+
+A host that wants an honest ceiling opts in with `provider.totalTimeoutMs` (or
+`HARNESS_PROVIDER_TOTAL_TIMEOUT_MS`): a wall clock over ONE model attempt, measured from the
+request leaving to its terminal frame, so it can fire while bytes are still arriving. The
+default is **`0` = disabled**, and every shipped default is unchanged. The value is an integer
+between `0` and `86 400 000` ms, digits only (`12s`, `1e3` and `-1` are construction/startup
+errors); precedence is the explicit provider field, then the environment variable, then `0`.
+When it fires it produces the **existing** `provider-timeout` code and the **existing** 4-attempt
+ladder (2 s / 4 s / 8 s waits, under the 900 s ladder deadline) — no new failure class and no
+new ladder — and the diagnostic names the new phase: `error.details.phase: 'attempt-total'`
+(`provider.phase` on a `retry` event). The server's `providerTimeouts` readout and startup
+validation cover the three idle bounds only and `RunnerSettings` has no mirror, so a server
+deployment enables this through the environment variable (a library host may pass the provider
+field).
+
+```ts
+agent({ model: 'x', provider: { baseURL, totalTimeoutMs: 900_000 } }); // or omit / 0: no bound
+```
+
 Every transient model-call failure is retried, not just 5xx: a returned `error` frame (any
 HTTP status, a provider error attached to a `200` stream, a malformed frame, a truncated
 stream), a thrown network error, and a stream that throws mid-flight. A gateway's mid-stream
@@ -2452,6 +2480,14 @@ in the call's own tool message — `status`, the harness's own `error` sentence,
 `partialContent`, `cancelledAtMessage`, `toolActivity` (a count-and-name tally, no result bodies),
 the identity fields, and `callCancelled: true` —
 so the recovery the description recommends is not the path that loses the result.
+A HOST call through the unvalidated `runtime.delegate` seam that asks for more than the
+8,000-character page ceiling is clamped and says so: `maxCharsClamped: true` plus a `note` naming
+the requested value and the ceiling, present together or not at all. The same pair rides the
+`toolCancel` reprint. It is absent for every in-range request — including a fractional in-range
+value, which is floored as normal and is not a ceiling clamp — and for the owed-account reprint,
+which pages at the default width because a debt records the door, not the call's `maxChars`.
+`delegate`'s installed schema refuses a MODEL's over-ceiling value before dispatch, so the keys
+are reachable only from the host path.
 
 Failures split in two:
 
@@ -3070,6 +3106,8 @@ regardless of cwd, so in a workspace checkout that is
 | `HARNESS_IO_EXECUTION` | Server only: `inline` (default) or `worker` — runs the checkpoint's shard commits (one frame per shard file) and the event journal on one IO worker thread instead of on the request loop. See [Off-loop durability](#off-loop-durability-ioexecution-worker) |
 | `HARNESS_IO_WORKER_ENTRY` | Server only: explicit IO worker entry file; unset resolves the package's own source entry (`src/server/workers/io-worker.ts`) |
 | `HARNESS_PROVIDER_NETWORK_RESUME_LIMIT` | Server only: how many CONSECUTIVE network-class failures (`stopReason: 'provider-network'`) one conversation tolerates before the server stops AUTO-RESUMING it. Default `10`, range 0–1000, `0` = auto-recovery off; digits only, and a bad value aborts startup naming the variable. A per-provider `settings.networkResumeLimit` outranks it. It bounds a PROVIDER condition, so it carries the `HARNESS_PROVIDER_` prefix like the three time bounds; it does NOT replay anything on restart |
+| `HARNESS_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS`, `HARNESS_PROVIDER_FIRST_TOKEN_TIMEOUT_MS`, `HARNESS_PROVIDER_STREAM_CHUNK_TIMEOUT_MS` | The three provider **idle** bounds — defaults `300000` / `300000` / `120000` ms. Each is a millisecond integer, `0` disables that bound, and a bad value aborts startup naming it. They are GAPS, not a request clock: a provider trickling inside them is unbounded (`head + first-token + N × stream-chunk`, N with no ceiling). The transport reads them directly; the server validates them through `loadProviderTimeoutConfiguration` and reports them as `providerTimeouts` on `GET /config` |
+| `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS` | **Opt-in** wall clock for ONE model attempt. Default `0` = disabled; integer 0–86400000 ms, digits only, `0` disables. Precedence is `provider.totalTimeoutMs` → this variable → `0`. It is not in `RunnerSettings` and the server's `providerTimeouts` readout covers only the three idle bounds, so a server deployment enables it through this variable (a library host may pass the provider field). When it fires it reuses the existing `provider-timeout` class and 4-attempt ladder and reports `details.phase: 'attempt-total'` (`provider.phase` on a `retry` event). `MODEL_TIMEOUT_MAX_MS` (3 600 000) is NOT this clock — it ceilings a model-settable `delegate`/`threadFork` wait |
 
 `fetch` and `download` need **no** key: `webfetch: true` registers the native
 page GET on a keyless host and declares it core (R9-R11), and `download` is an

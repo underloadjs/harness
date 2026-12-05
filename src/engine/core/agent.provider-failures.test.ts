@@ -309,6 +309,70 @@ describe('provider failure retry policy (T6)', () => {
         expect(attempts.value).toBe(4);
     });
 
+    // (issue 0038) AC2: the opt-in total clock is NOT a new class and NOT a new ladder.
+    // Its frame carries the existing `provider-timeout` code, so the SAME 4-attempt
+    // ladder above is reused — and the new phase survives into the published
+    // diagnostics, because `providerDiagnosticsOf` recognises it.
+    it('reuses the timeout ladder for an `attempt-total` frame and keeps its phase', async () => {
+        const message = 'provider-timeout: the provider attempt hit its 300-second total bound before completing.';
+
+        const totalFrame: HarnessStreamEvent = {
+            type: 'error',
+            code: 'provider-timeout',
+            message,
+            details: {
+                errorClass: 'provider-timeout',
+                url: CHAT_URL,
+                port: 8800,
+                phase: 'attempt-total',
+                timeoutMs: 300_000
+            }
+        };
+
+        const totalDiagnostics = {
+            errorClass: 'provider-timeout',
+            url: CHAT_URL,
+            port: 8800,
+            phase: 'attempt-total',
+            timeoutMs: 300_000
+        };
+
+        const attempts = { value: 0 };
+        const writer = build(alwaysFailing(totalFrame, attempts), { maxRetries: 10, baseDelayMs: 1_000 });
+
+        const events = await runWithTimers(writer.stream('go'));
+
+        expect(events).toEqual([
+            {
+                type: 'retry',
+                attempt: 1,
+                maxAttempts: 4,
+                delayMs: 2_000,
+                error: { message, code: 'provider-timeout' },
+                provider: totalDiagnostics
+            },
+            {
+                type: 'retry',
+                attempt: 2,
+                maxAttempts: 4,
+                delayMs: 4_000,
+                error: { message, code: 'provider-timeout' },
+                provider: totalDiagnostics
+            },
+            {
+                type: 'retry',
+                attempt: 3,
+                maxAttempts: 4,
+                delayMs: 8_000,
+                error: { message, code: 'provider-timeout' },
+                provider: totalDiagnostics
+            },
+            { type: 'error', error: { message, code: 'provider-timeout' } }
+        ]);
+
+        expect(attempts.value).toBe(4);
+    });
+
     it('caps every wait of the timeout ladder at 30 s, whatever the configured base', async () => {
         const attempts = { value: 0 };
 

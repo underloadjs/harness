@@ -20,6 +20,13 @@
 // dependencies and must not value-import ../core (that closes a cycle through
 // ./metadata.ts), so it cannot import this leaf. core/metadata.ownership.test.ts
 // asserts the literals equal these constants — change both together.
+//
+// issue 0026 (2026-12-05): `delegate` is a third reader of the PAGE numbers — its
+// `maxChars` schema `maximum` IS the page max, and its range/default prose restates it —
+// so the same pin covers that entry's schema, both description forms, the generated
+// manifest and the hand-mirrored Rust catalogue row. The runtime side (`delegatePageLimitOf`
+// in ../harness.ts) clamps to this constant and reports the clamp as
+// `maxCharsClamped`/`note` for the HOST path, which the schema cannot gate.
 export const AGENT_MANAGE_PREVIEW_CHARS = 200;
 
 export const AGENT_MANAGE_LIST_PER_AGENT = 5;

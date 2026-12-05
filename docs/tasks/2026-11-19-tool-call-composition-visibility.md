@@ -107,10 +107,12 @@ could have ended either turn; the only way this shape becomes a timeout is a too
 `src/core/agent-limits.ts:179-207, 209-221`), and the re-send starts the request again from token 1 with
 the generated arguments discarded. `MODEL_TIMEOUT_MAX_MS` (3 600 000) is **not** a request clock:
 it ceilings a *model-settable* `delegate`/`threadFork` bound
-(`src/core/agent-limits.ts:74-81`). See [issue 0037](../issues/minor-relay-gateway-silence-adds-no-per-request-provider-log.md)
-(relay/gateway co-defect, code outside this package) and
-[issue 0038](../issues/minor-long-tool-block-has-no-per-attempt-total-clock.md) (the harness-side
-residual: no per-attempt total clock).
+(`src/core/agent-limits.ts:74-81`). Both follow-ups this record left open **closed on 2026-12-05**,
+and their issue files are deleted: issue **0037** (relay/gateway co-defect, code outside this
+package) shipped request-scoped relay identity, silence rotation and the log/cut distinction in its
+owning packages; issue **0038** (the harness-side residual) shipped the OPT-IN per-attempt
+`provider.totalTimeoutMs` / `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS` clock (default `0` = disabled) and
+its caller/operator docs. No default was retuned then or now.
 
 ## Tasks (all landed; the check is the closing evidence)
 

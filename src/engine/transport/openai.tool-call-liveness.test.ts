@@ -734,6 +734,78 @@ describe('tool-call argument generation: visibility and liveness (probe P2)', ()
         });
     });
 
+    // (issue 0038) The BOUNDED counterpart of the pin above. The same kind of trickle —
+    // one argument chunk every 61 s, every gap inside the 120 s inter-chunk window — but
+    // with the opt-in total clock set, so the attempt ends at the wall clock instead of
+    // running past an hour. Together the two pins answer "no total clock by default /
+    // opt-in clock works" in one block.
+    it('ends the same trickle at the opt-in total clock instead of running past an hour', async () => {
+        fakeTimers();
+
+        const body = pushedBody();
+
+        stubFetch(body.stream);
+
+        // 180 s total. The idle bounds keep their shipped 120 s inter-chunk window, so a
+        // 61 s gap never fires one: ONLY the total clock can end this attempt.
+        const collected = collect(openAICompatible({ baseURL: BASE_URL, totalTimeoutMs: 180_000 }));
+
+        // Three argument chunks at t = 0, 61 s and 122 s; the total clock fires at
+        // t = 180 s, 58 s after the last chunk, while the reader is parked.
+        body.push(toolFrame({ index: 0, function: { arguments: '{"a":' } }));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(61_000);
+        body.push(toolFrame({ index: 0, function: { arguments: '{"b":' } }));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(61_000);
+        body.push(toolFrame({ index: 0, function: { arguments: '{"c":' } }));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(58_000);
+
+        const events = await collected;
+
+        // The FIRST fragment always reports the phase entry with the one slot it opened.
+        expect(events[0]).toEqual({
+            type: 'progress',
+            phase: 'tool-composition',
+            toolCallSlots: 1,
+            argumentChars: 5
+        });
+
+        // TERMINAL: the EXISTING `provider-timeout` class (so ../core/agent.ts's 4-attempt
+        // ladder applies unchanged), the new phase, and the wall clock — never an idle
+        // bound — as the number that expired.
+        expect(events.at(-1)).toEqual({
+            type: 'error',
+            code: PROVIDER_TIMEOUT_CODE,
+            message:
+                'provider-timeout: the provider delivered 3 body chunk(s) from localhost:8800 but the attempt hit its ' +
+                '180-second total bound before completing. Nothing ended the wait earlier, so the turn is now failed ' +
+                `instead of running forever. The stream from ${CHAT_URL} is unfinished, so whatever arrived is a ` +
+                'partial answer and is discarded. Raise `HARNESS_PROVIDER_TOTAL_TIMEOUT_MS` (or set it to 0 to disable ' +
+                'the bound) if this endpoint legitimately needs longer.',
+            details: {
+                errorClass: PROVIDER_TIMEOUT_CODE,
+                url: CHAT_URL,
+                port: 8800,
+                phase: 'attempt-total',
+                timeoutMs: 180_000
+            }
+        });
+
+        // Everything between is the composition heartbeat, never text and never a
+        // partial `tool_call`. How MANY of those frames appear is throttle-dependent on
+        // the REAL monotonic clock (./openai.tool-call-progress.test.ts owns the
+        // deterministic throttle pins), so the assertion is the exact set of legal
+        // samples: 10 chars after two fragments, 15 after three.
+        for (const event of events.slice(1, -1)) {
+            expect([
+                { type: 'progress', phase: 'tool-composition', toolCallSlots: 1, argumentChars: 10 },
+                { type: 'progress', phase: 'tool-composition', toolCallSlots: 1, argumentChars: 15 }
+            ]).toContainEqual(event);
+        }
+    });
+
     it('fires NOTHING at 62 s of silence and fires `stream-chunk` at exactly 120 s (the reported turn)', async () => {
         fakeTimers();
 

@@ -78,7 +78,7 @@ import type {
 // every run-identity mint now stamps (./core/agent-limits.ts `HARNESS_PROCESS_EPOCH`, stamped in
 // ./harness.ts). Asserted against the constant, not a literal — it is random by design — and it
 // is exact because vitest gives one module registry per test file.
-import { HARNESS_PROCESS_EPOCH } from './core/agent-limits';
+import { AGENT_RESULT_PAGE_MAX_CHARS, HARNESS_PROCESS_EPOCH } from './core/agent-limits';
 // THE rank vocabulary (../types owns it). Every rank rule in src/harness.ts is ONE
 // comparison against these four exports, so their shape is pinned here rather than left
 // to inference: 26 letters, highest authority first, and a STRICT `isLowerRank`.
@@ -3153,6 +3153,358 @@ describe('delegate timeoutMs bounds (policy 2026-11-09)', () => {
         expect(content(writerAgent.messages[2])).toBe(
             'Tool "delegate" received arguments that do not match its schema: $.timeoutMs must be >= 1.'
         );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// issue 0026 (2026-12-05) — the maxChars ceiling and the visible host clamp
+// ---------------------------------------------------------------------------
+//
+// The ceiling is ONE constant (`AGENT_RESULT_PAGE_MAX_CHARS`) feeding ONE derivation
+// (`delegatePageLimitOf` in ./harness.ts), and it is hand-copied into the entry's schema, both
+// description forms, the generated manifest and the Rust catalogue row. The equality between
+// those copies is pinned in ./core/metadata.ownership.test.ts; this block owns the BEHAVIOUR the
+// caller sees:
+//
+//   - MODEL path: the schema gate refuses an over-ceiling `maxChars` BEFORE the child runs, and
+//     the refusal names the ceiling (AC1's refuse branch, and AC2: no envelope can carry a
+//     `limit` above the published ceiling);
+//   - HOST path: `runtime.delegate` is not schema-validated, so the clamp STILL happens — but it
+//     is now reported as `maxCharsClamped: true` plus a `note` naming the request and the ceiling
+//     (AC1's clamp branch). Before this, `limit` was silently lowered and a clamped page read as
+//     the page that was asked for.
+describe('delegate maxChars ceiling (issue 0026)', () => {
+    // The host seam, copied from the timeout / rank fixtures above: `runtime.delegate` bypasses
+    // the schema, which is the only way an over-ceiling `maxChars` reaches the clamp.
+    const hostPageHarness = (maxChars: number, childAnswer: string) => {
+        const researcher = brain(scripted([answer(childAnswer)]));
+        const hostDelegate = tool({
+            description: 'Delegate through the unvalidated host seam with an explicit page bound.',
+            tags: ['test'],
+            visibility: 'core',
+            execute: (context) =>
+                context.harness!.runtime.delegate(
+                    context.agent,
+                    { agent: 'researcher', input: 'find facts', maxChars },
+                    context.run!,
+                    context.runDepth,
+                    context.signal,
+                    context.callId,
+                    context.runScope
+                )
+        });
+
+        return harness({
+            agents: {
+                writer: brain(scripted([answer('never used')])),
+                researcher
+            },
+            tools: { hostDelegate },
+            presets: false
+        });
+    };
+
+    it('refuses a model maxChars above the ceiling before the child runs, naming the ceiling', async () => {
+        const seenChild: HarnessStreamRequest[] = [];
+        const researcher = brain(scripted([answer('never started')], seenChild));
+        const writerAgent = brain(
+            scripted([
+                callTool(
+                    'c1',
+                    'delegate',
+                    '{"agent":"researcher","input":"find facts","maxChars":9000}'
+                ),
+                answer('final')
+            ])
+        );
+        const writer = harness({ agents: { writer: writerAgent, researcher }, presets: false });
+
+        const message = await writer('go');
+
+        // The refusal is the schema gate's own sentence: it names the ceiling, so AC1's refuse
+        // branch holds without a second hand-written message. `seenChild` empty is the proof it
+        // landed BEFORE the child ran (AC2: no envelope, hence no over-ceiling `limit`, exists).
+        expect(message.content).toBe('final');
+        expect(seenChild).toHaveLength(0);
+        expect(content(writerAgent.messages[2])).toBe(
+            `Tool "delegate" received arguments that do not match its schema: $.maxChars must be <= ${AGENT_RESULT_PAGE_MAX_CHARS}.`
+        );
+    });
+
+    it('clamps a host maxChars above the ceiling and reports the clamp in the envelope', async () => {
+        const page = hostPageHarness(9000, 'x'.repeat(9000));
+
+        const result = (await page.executeTool('hostDelegate', {})) as {
+            agent: string;
+            content: string;
+            contentLength: number;
+            offset: number;
+            limit: number;
+            truncated: boolean;
+            nextOffset?: number;
+            maxCharsClamped?: true;
+            note?: string;
+            status: string;
+        };
+
+        // The page is still clamped to the published ceiling (raising it is out of scope), and
+        // the continuation is unchanged — only the missing DISCLOSURE was added.
+        expect(result).toMatchObject({
+            agent: 'researcher',
+            contentLength: 9000,
+            offset: 0,
+            limit: AGENT_RESULT_PAGE_MAX_CHARS,
+            truncated: true,
+            nextOffset: AGENT_RESULT_PAGE_MAX_CHARS,
+            status: 'completed'
+        });
+        expect(result.content).toBe('x'.repeat(AGENT_RESULT_PAGE_MAX_CHARS));
+
+        // AC1's clamp branch: flag plus note, together, naming the request and the ceiling. Pinned
+        // as whole strings, not `toContain`, because the sentence is the caller-facing contract.
+        expect(result.maxCharsClamped).toBe(true);
+        expect(result.note).toBe(
+            `Requested maxChars 9000 is above the ${AGENT_RESULT_PAGE_MAX_CHARS}-character page ceiling; this page uses ${AGENT_RESULT_PAGE_MAX_CHARS}.`
+        );
+    });
+
+    it('keeps the clamp on the unfinished envelope of a timed-out host delegation', async () => {
+        // The catch door in `delegateFor` builds `unfinishedDelegateEnvelopeOf` from the
+        // child's terminal record and passes the clamp computed at dispatch (issue 0026).
+        // The model path can never reach it with an over-ceiling `maxChars` (the schema
+        // refuses that), so the host seam times a child out to exercise the branch.
+        const gate = deferred<string>();
+        const researcher = brain(
+            scripted([
+                [
+                    { type: 'text', delta: 'started the work' },
+                    {
+                        type: 'done',
+                        stopReason: 'tool_calls',
+                        toolCalls: [{ id: 'r1', name: 'hang', arguments: '{}' }]
+                    }
+                ],
+                answer('never reached')
+            ])
+        );
+        const hostDelegate = tool({
+            description: 'Delegate through the unvalidated host seam with an explicit page bound.',
+            tags: ['test'],
+            visibility: 'core',
+            execute: (context) =>
+                context.harness!.runtime.delegate(
+                    context.agent,
+                    {
+                        agent: 'researcher',
+                        input: 'find facts',
+                        maxChars: 9000,
+                        timeoutMs: 30
+                    },
+                    context.run!,
+                    context.runDepth,
+                    context.signal,
+                    context.callId,
+                    context.runScope
+                )
+        });
+        const page = harness({
+            agents: {
+                writer: brain(scripted([answer('never used')])),
+                researcher
+            },
+            tools: {
+                hang: tool({
+                    description: 'Hang until the test releases it.',
+                    tags: ['test'],
+                    visibility: 'core',
+                    execute: () => gate.promise
+                }),
+                hostDelegate
+            },
+            presets: false
+        });
+
+        const result = (await page.executeTool('hostDelegate', {})) as {
+            agent: string;
+            content: string;
+            contentLength: number;
+            offset: number;
+            limit: number;
+            truncated: boolean;
+            nextOffset?: number;
+            maxCharsClamped?: true;
+            note?: string;
+            status: string;
+            error?: string;
+            partialContent?: string;
+        };
+        gate.resolve('released');
+
+        // The clamp survives on the unfinished door, and this answer is SHORTER than the
+        // applied page: `truncated: false` with no continuation. The note therefore must not
+        // promise a remainder, which is what the old unconditional sentence did.
+        expect(result).toMatchObject({
+            agent: 'researcher',
+            content: 'started the work',
+            contentLength: 'started the work'.length,
+            offset: 0,
+            limit: AGENT_RESULT_PAGE_MAX_CHARS,
+            truncated: false,
+            maxCharsClamped: true,
+            status: 'cancelled',
+            error: 'Delegation to "researcher" exceeded its 30ms timeout and was stopped.',
+            partialContent: 'started the work'
+        });
+        expect(result.nextOffset).toBeUndefined();
+        expect(result.note).toBe(
+            `Requested maxChars 9000 is above the ${AGENT_RESULT_PAGE_MAX_CHARS}-character page ceiling; this page uses ${AGENT_RESULT_PAGE_MAX_CHARS}.`
+        );
+    });
+
+    it('leaves an in-range host maxChars unmarked', async () => {
+        const page = hostPageHarness(4, 'abcdefghij');
+
+        const result = (await page.executeTool('hostDelegate', {})) as {
+            content: string;
+            limit: number;
+            truncated: boolean;
+            nextOffset?: number;
+            maxCharsClamped?: true;
+            note?: string;
+        };
+
+        // Below-ceiling behaviour is EXACTLY what it was: the requested page is honoured and the
+        // additive keys are ABSENT (never `false`), so no existing envelope's key set moves.
+        expect(result).toMatchObject({
+            content: 'abcd',
+            limit: 4,
+            truncated: true,
+            nextOffset: 4
+        });
+        expect(result.maxCharsClamped).toBeUndefined();
+        expect(result.note).toBeUndefined();
+    });
+
+    it('does not claim a ceiling clamp for a fractional in-range host maxChars', async () => {
+        // T9 review (2026-12-05): the unvalidated host seam may pass a fractional `maxChars`.
+        // `delegatePageLimitOf` floors it (1.5 -> 1), which leaves `maxChars > limit`; the old
+        // clamp test therefore emitted `maxCharsClamped` plus a note claiming the request was
+        // "above the 8000-character page ceiling" — false for a 1.5-character request. The
+        // disclosure must be tied to the CEILING, not to every normalisation: the floor is still
+        // applied (`limit: 1`, page cut at one character) and the additive clamp keys stay absent,
+        // exactly as for any other below-ceiling request.
+        const page = hostPageHarness(1.5, 'abc');
+
+        const result = (await page.executeTool('hostDelegate', {})) as {
+            content: string;
+            limit: number;
+            truncated: boolean;
+            nextOffset?: number;
+            maxCharsClamped?: true;
+            note?: string;
+        };
+
+        expect(result).toMatchObject({
+            content: 'a',
+            limit: 1,
+            truncated: true,
+            nextOffset: 1
+        });
+        expect(result.maxCharsClamped).toBeUndefined();
+        expect(result.note).toBeUndefined();
+    });
+
+    it('keeps the clamp on the toolCancel door that reprints the released call', async () => {
+        // The release door (`releasedDelegateResultOf` -> `unfinishedDelegateEnvelopeOf`) builds a
+        // NEW envelope from the child's record and the call's trace, and that envelope REPLACES
+        // the one the live call computed. So the clamp fact must travel on the trace, not only on
+        // the returned value: otherwise a host that asked for 9000 would read `limit: 8000` with
+        // no `maxCharsClamped` on exactly the door the caller is most likely to inspect (its child
+        // was released before it answered). Same fixture shape as the released-delegate pin in
+        // `delegation identity by value and cancel delivery`, with the over-ceiling page passed
+        // through the unvalidated host seam.
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+
+        const researcher = brain(
+            scripted([
+                [
+                    { type: 'text', delta: 'half an answer' },
+                    {
+                        type: 'done',
+                        stopReason: 'tool_calls',
+                        toolCalls: [{ id: 'r1', name: 'hold', arguments: '{}' }]
+                    }
+                ],
+                answer('never reached')
+            ])
+        );
+        const writerAgent = brain(
+            scripted([
+                // The reserved switch parks the host call, so the next parent turn can release it.
+                callTool('c1', 'hostDelegate', '{"async":true}'),
+                callTool('c2', 'toolCancel', '{"callId":"c1"}'),
+                answer('final')
+            ])
+        );
+        const hostDelegate = tool({
+            description: 'Delegate through the unvalidated host seam with an explicit page bound.',
+            tags: ['test'],
+            visibility: 'core',
+            execute: (context) =>
+                context.harness!.runtime.delegate(
+                    context.agent,
+                    { agent: 'researcher', input: 'find facts', maxChars: 9000 },
+                    context.run!,
+                    context.runDepth,
+                    context.signal,
+                    context.callId,
+                    context.runScope
+                )
+        });
+
+        const writer = harness({
+            agents: { writer: writerAgent, researcher },
+            tools: {
+                hold: tool({
+                    description: 'Hold until the test releases it.',
+                    tags: ['test'],
+                    visibility: 'core',
+                    execute: () => gate.then(() => 'released')
+                }),
+                hostDelegate
+            },
+            presets: false
+        });
+
+        const running = writer('go');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await running;
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const toolMessage = writerAgent.messages.find(
+            (message) =>
+                (message as Record<string, any>).role === 'tool' &&
+                (message as Record<string, any>).toolCallId === 'c1'
+        ) as Record<string, any>;
+        const { durationMs, ...delivered } = JSON.parse(toolMessage.content) as Record<string, any>;
+
+        expect(durationMs).toEqual(expect.any(Number));
+        expect(delivered).toMatchObject({
+            agent: 'researcher',
+            content: 'half an answer',
+            contentLength: 14,
+            offset: 0,
+            limit: AGENT_RESULT_PAGE_MAX_CHARS,
+            truncated: false,
+            status: 'cancelled',
+            callCancelled: true,
+            maxCharsClamped: true,
+            note: `Requested maxChars 9000 is above the ${AGENT_RESULT_PAGE_MAX_CHARS}-character page ceiling; this page uses ${AGENT_RESULT_PAGE_MAX_CHARS}.`
+        });
+
+        await writer.dispose();
     });
 });
 

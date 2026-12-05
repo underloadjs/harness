@@ -68,12 +68,17 @@ import {
     DEFAULT_PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
     DEFAULT_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS,
     DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS,
+    // (issue 0038) The opt-in per-attempt TOTAL clock: default 0 = off, so no
+    // existing host changes shape. The value and its variable live in the same leaf
+    // as the three idle bounds so the grammar and the ceiling stay identical.
+    DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS,
     PROVIDER_CONNECTION_CODE,
     PROVIDER_FIRST_TOKEN_TIMEOUT_ENV,
     PROVIDER_REJECTED_CODE,
     PROVIDER_RESPONSE_HEAD_TIMEOUT_ENV,
     PROVIDER_STREAM_CHUNK_TIMEOUT_ENV,
     PROVIDER_TIMEOUT_CODE,
+    PROVIDER_TOTAL_TIMEOUT_ENV,
     // (2026-11-17, the provider-transit context-limit report) The ONE overflow matcher,
     // now shared by the HTTP path below and by the in-stream classifier in
     // ./provider-timeouts.ts. `CONTEXT_OVERFLOW_CODE` is imported to be RE-EXPORTED (the
@@ -733,6 +738,10 @@ type StreamGuard = {
     expire: (phase: 'first-token' | 'stream-chunk') => void;
     expired: () => ProviderTimeoutPhase | undefined;
     stopped: () => boolean;
+    // (issue 0038) The OPT-IN per-attempt total clock's rejection, present only when
+    // `totalTimeoutMs > 0`. It is raced beside every idle bound so a provider that keeps
+    // trickling inside the inter-chunk window still ends the attempt at the wall clock.
+    total?: Promise<never>;
 };
 
 // One `reader.read()` under a bound.
@@ -745,6 +754,12 @@ type StreamGuard = {
 // `expired()` to name the phase. A read abandoned by the guard is swallowed
 // (`read.catch`) so it cannot surface as an unhandled rejection, and the timer is
 // cleared on every path, including the one where a chunk arrives the same tick.
+//
+// (issue 0038) The TOTAL clock is the second race arm: its promise is already rejected
+// when the wall clock fired, whether the expiry landed during this read or between
+// reads, so the next read (and every later one) fails immediately and the caller names
+// `attempt-total` from `expired()`. Both arms may be active at once; `expire` is
+// first-wins, so the phase reported is whichever bound actually got there first.
 const guardedRead = async (
     reader: ReadableStreamDefaultReader<Uint8Array>,
     guard: StreamGuard | undefined,
@@ -752,26 +767,36 @@ const guardedRead = async (
 ): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>> => {
     const read = reader.read();
     const bound = guard === undefined ? 0 : guard.msFor(state.delivered);
+    const total = guard?.total;
 
-    if (!(bound > 0)) return await read;
+    // Both disabled: the documented opt-out, the pre-T6 wait.
+    if (!(bound > 0) && total === undefined) return await read;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const expiry = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-            // Nothing has arrived yet -> the provider opened the body and never
-            // produced; otherwise this is an inter-chunk stall.
-            guard?.expire(state.delivered === 0 ? 'first-token' : 'stream-chunk');
-            reject(new Error('The provider stream stopped delivering.'));
-        }, bound);
+    const waiters: Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>>[] = [read];
 
-        // A pending bound must never be the reason a process stays alive. Vitest's
-        // fake timers return an object without `unref`, hence the optional call.
-        (timer as unknown as { unref?: () => void }).unref?.();
-    });
+    if (bound > 0) {
+        waiters.push(
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    // Nothing has arrived yet -> the provider opened the body and never
+                    // produced; otherwise this is an inter-chunk stall.
+                    guard?.expire(state.delivered === 0 ? 'first-token' : 'stream-chunk');
+                    reject(new Error('The provider stream stopped delivering.'));
+                }, bound);
+
+                // A pending bound must never be the reason a process stays alive. Vitest's
+                // fake timers return an object without `unref`, hence the optional call.
+                (timer as unknown as { unref?: () => void }).unref?.();
+            })
+        );
+    }
+
+    if (total !== undefined) waiters.push(total);
 
     try {
-        return await Promise.race([read, expiry]);
+        return await Promise.race(waiters);
     } finally {
         if (timer !== undefined) clearTimeout(timer);
         read.catch(() => {});
@@ -785,23 +810,42 @@ const guardedRead = async (
 // the request, the race rejects, and the caller's catch classifies the failure from
 // the RECORDED phase instead of from the rejection text. A work promise that loses the
 // race is swallowed so it cannot surface later as an unhandled rejection.
-const raceHeadBound = async <T>(work: Promise<T>, timeoutMs: number, expire: () => void): Promise<T> => {
-    // `timeoutMs <= 0` is the documented opt-out: no timer at all, the pre-T6 wait.
-    if (!(timeoutMs > 0)) return await work;
+//
+// (issue 0038) `total` is the same optional arm as in `guardedRead`: an armed total
+// clock must also settle a head wait, and the caller classifies `expired ===
+// 'attempt-total'` before the response-head / connection arms.
+const raceHeadBound = async <T>(
+    work: Promise<T>,
+    timeoutMs: number,
+    expire: () => void,
+    total?: Promise<never>
+): Promise<T> => {
+    const bounded = timeoutMs > 0;
+
+    // Both bounds off is the documented opt-out: no timer at all, the pre-T6 wait.
+    if (!bounded && total === undefined) return await work;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const expiry = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-            expire();
-            reject(new Error('The provider never returned a response.'));
-        }, timeoutMs);
+    const waiters: Promise<T>[] = [work];
 
-        (timer as unknown as { unref?: () => void }).unref?.();
-    });
+    if (bounded) {
+        waiters.push(
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    expire();
+                    reject(new Error('The provider never returned a response.'));
+                }, timeoutMs);
+
+                (timer as unknown as { unref?: () => void }).unref?.();
+            })
+        );
+    }
+
+    if (total !== undefined) waiters.push(total);
 
     try {
-        return await Promise.race([work, expiry]);
+        return await Promise.race(waiters);
     } finally {
         if (timer !== undefined) clearTimeout(timer);
         work.catch(() => {});
@@ -859,8 +903,13 @@ async function* dataFrames(
 
         return;
     } finally {
-        // Consumers stop early on [DONE]; cancel so the socket is not held open.
-        await reader.cancel().catch(() => {});
+        // Consumers stop early on [DONE]; cancel so the socket is not held open. An armed
+        // TOTAL clock (issue 0038) also bounds the CANCEL: a body whose `cancel` never
+        // settles must not outlive the wall clock that already ended the attempt. The
+        // cancel is still initiated in both cases; only the await is bounded.
+        const cancelled = reader.cancel().catch(() => {});
+
+        await (guard?.total === undefined ? cancelled : Promise.race([cancelled, guard.total]).catch(() => {}));
     }
 }
 
@@ -1638,6 +1687,17 @@ export const openAICompatible = (
         fallback: DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS
     });
 
+    // (issue 0038) THE OPT-IN TOTAL CLOCK. Same resolver, same grammar, same ceiling;
+    // the shipped fallback is 0, i.e. NO bound, so an absent field/variable leaves the
+    // recorded "no external clock on a provider request" policy untouched. This is NOT
+    // `MODEL_TIMEOUT_MAX_MS` (../core/agent-limits.ts), which ceilings what a MODEL may
+    // ask a delegate/fork to wait and never caps a request.
+    const totalTimeoutMs = resolveProviderTimeout({
+        explicit: configuration.totalTimeoutMs,
+        variable: PROVIDER_TOTAL_TIMEOUT_ENV,
+        fallback: DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS
+    });
+
     // The dial target, in the form that is safe to quote: origin + path, no
     // userinfo/query/fragment, plus the EFFECTIVE host:port. This is the sentence
     // that answers "which port is it actually using?" without a log line.
@@ -1885,15 +1945,51 @@ export const openAICompatible = (
             else callerSignal.addEventListener('abort', onCallerStop, { once: true });
         }
 
+        // --- (issue 0038) the OPT-IN per-attempt TOTAL clock -------------------
+        // The three idle bounds above each arm a FRESH timer around ONE wait, so a
+        // stream that keeps delivering never trips them. This is the only clock that
+        // survives a read: armed once, at the start of the attempt, it rejects a
+        // promise that both the head wait and every body read race, and `expire` aborts
+        // the request so a real socket is released. `totalTimeoutMs === 0` (the
+        // shipped default) leaves `totalExpiry` undefined and arms NOTHING, which is
+        // byte-for-byte the pre-0038 behaviour. When it fires it produces the existing
+        // `provider-timeout` code, so ../core/agent.ts reuses the existing 4-attempt
+        // ladder — no new failure class, no new ladder.
+        let totalTimer: ReturnType<typeof setTimeout> | undefined;
+        let totalExpiry: Promise<never> | undefined;
+
+        if (totalTimeoutMs > 0) {
+            totalExpiry = new Promise<never>((_, reject) => {
+                totalTimer = setTimeout(() => {
+                    expire('attempt-total');
+                    reject(new Error('The provider attempt exceeded its total time bound.'));
+                }, totalTimeoutMs);
+
+                // Like the idle timers: a pending total clock must never keep a
+                // process alive. Vitest's fake timers have no `unref`.
+                (totalTimer as unknown as { unref?: () => void }).unref?.();
+            });
+
+            // The expiry is awaited by whichever head/read is parked, but it can fire
+            // BETWEEN reads (or after the attempt has completed, during cleanup), where
+            // no race is attached. This handler keeps that rejection from surfacing as
+            // an unhandled one; `Promise.race` still observes the rejection.
+            totalExpiry.catch(() => {});
+        }
+
         // The single release point. The head bound is raced and the body bounds arm
         // their timers per read, so each one clears its own timer; the thing that
         // would leak without this is the listener, which lives on the CALLER'S signal
         // (a run-scoped signal outlives one request, so a per-turn listener would
-        // accumulate). The bounds deliberately do NOT abort on unwind: that is exactly
-        // what pre-T6 did not do, and a consumer that walks away without aborting is
-        // documented as unsupported in ../core/agent.ts.
+        // accumulate). The total clock is a single timer for the whole attempt, so it
+        // is cleared HERE too, on every exit: a completed request, a terminal frame, a
+        // throw, or a consumer that stopped reading early. The bounds deliberately do
+        // NOT abort on unwind: that is exactly what pre-T6 did not do, and a consumer
+        // that walks away without aborting is documented as unsupported in
+        // ../core/agent.ts.
         const release = (): void => {
             if (callerSignal !== undefined) callerSignal.removeEventListener('abort', onCallerStop);
+            if (totalTimer !== undefined) clearTimeout(totalTimer);
         };
 
         // The two new terminal frames. Both carry the machine `code` (the retry
@@ -1903,18 +1999,24 @@ export const openAICompatible = (
         // without parsing English. The API key is scrubbed out of every message: an
         // echoed gateway body must not reach the browser or a log line.
         const timeoutFrame = (phase: ProviderTimeoutPhase, frames: number): HarnessStreamEvent => {
+            // `attempt-total` is the fourth bound, and it is resolved from its own field:
+            // the frame must quote the wall clock that actually expired, not an idle one.
             const bound =
                 phase === 'response-head'
                     ? responseHeadTimeoutMs
                     : phase === 'first-token'
                       ? firstTokenTimeoutMs
-                      : streamChunkTimeoutMs;
+                      : phase === 'stream-chunk'
+                        ? streamChunkTimeoutMs
+                        : totalTimeoutMs;
             const variable =
                 phase === 'response-head'
                     ? PROVIDER_RESPONSE_HEAD_TIMEOUT_ENV
                     : phase === 'first-token'
                       ? PROVIDER_FIRST_TOKEN_TIMEOUT_ENV
-                      : PROVIDER_STREAM_CHUNK_TIMEOUT_ENV;
+                      : phase === 'stream-chunk'
+                        ? PROVIDER_STREAM_CHUNK_TIMEOUT_ENV
+                        : PROVIDER_TOTAL_TIMEOUT_ENV;
 
             return {
                 type: 'error',
@@ -1992,7 +2094,8 @@ export const openAICompatible = (
             // is delivering — the first-token and inter-chunk bounds own the body from
             // there. It is a RACE rather than a reliance on the abort signal, because a
             // `fetch` is not obliged to reject when its signal aborts and the bound has
-            // to hold either way.
+            // to hold either way. The armed TOTAL clock (issue 0038) races beside it, so
+            // an attempt whose head wait alone exceeds the total bound still ends.
             try {
                 response = await raceHeadBound(
                     fetch(url, {
@@ -2006,7 +2109,8 @@ export const openAICompatible = (
                         signal: controller.signal
                     }),
                     responseHeadTimeoutMs,
-                    () => expire('response-head')
+                    () => expire('response-head'),
+                    totalExpiry
                 );
             } catch (error) {
 
@@ -2015,6 +2119,16 @@ export const openAICompatible = (
                 // user stop takes today, and it must stay the path it takes tomorrow.
                 if (callerSignal?.aborted === true) {
                     yield { type: 'error', message: `Request to ${url} failed: ${toErrorInfo(error).message}` };
+                    return;
+                }
+
+                // (issue 0038) The TOTAL clock expired: whichever rejection won the race,
+                // `expired` is the authority (the abort it issues can also make `fetch`
+                // reject first). Checked before the idle/connection arms because the
+                // total bound is not an idle gap and an aborted real fetch can surface as
+                // a cause-less `AbortError`.
+                if (expired === 'attempt-total') {
+                    yield timeoutFrame('attempt-total', 0);
                     return;
                 }
 
@@ -2044,7 +2158,22 @@ export const openAICompatible = (
             }
 
             if (!response.ok) {
-                const detail = await response.text().catch(() => '');
+                // (issue 0038) A refusal body is still a body read, so an armed total
+                // clock must be able to end it: without the race, aborting the controller
+                // would make a real `response.text()` reject into the generic throw path
+                // instead of reporting the `provider-timeout` that actually fired. The
+                // `.catch` on the text keeps the historical "empty detail" behaviour when
+                // the body itself dies; `undefined` is reserved for the total expiry.
+                const detailRead = response.text().catch(() => '');
+                const detail =
+                    totalExpiry === undefined
+                        ? await detailRead
+                        : await Promise.race([detailRead, totalExpiry]).catch(() => undefined);
+
+                if (detail === undefined) {
+                    yield timeoutFrame('attempt-total', 0);
+                    return;
+                }
 
                 // (issue 0004) A context overflow is a DIFFERENT failure from a broken
                 // credential or a dead route, and the frame says so: the code is the
@@ -2147,12 +2276,15 @@ export const openAICompatible = (
             // thinking model may be silent before its first delta), every later read to
             // the inter-chunk bound. Without this an SSE body that opens and then stops
             // delivering leaves `reader.read()` pending forever, which is the second
-            // "runs forever" mechanism.
+            // "runs forever" mechanism. (issue 0038) The opt-in total clock rides along:
+            // when armed it is a single promise raced beside every idle bound, so it can
+            // end the attempt even while chunks keep arriving inside the idle window.
             const streamGuard: StreamGuard = {
                 msFor: (delivered: number) => (delivered === 0 ? firstTokenTimeoutMs : streamChunkTimeoutMs),
                 expire: (phase: 'first-token' | 'stream-chunk') => expire(phase),
                 expired: () => expired,
-                stopped: () => callerSignal?.aborted === true
+                stopped: () => callerSignal?.aborted === true,
+                ...(totalExpiry === undefined ? {} : { total: totalExpiry })
             };
 
             for await (const frame of dataFrames(response.body, streamState, streamGuard)) {

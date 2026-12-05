@@ -46,9 +46,14 @@ export {
     DEFAULT_PROVIDER_RESPONSE_HEAD_TIMEOUT_MS,
     DEFAULT_PROVIDER_FIRST_TOKEN_TIMEOUT_MS,
     DEFAULT_PROVIDER_STREAM_CHUNK_TIMEOUT_MS,
+    // (issue 0038) The OPT-IN per-attempt total clock: `0` (the shipped default) means
+    // no bound, so exporting it lets a host pin the default and name the variable
+    // rather than re-spell either.
+    DEFAULT_PROVIDER_TOTAL_TIMEOUT_MS,
     PROVIDER_RESPONSE_HEAD_TIMEOUT_ENV,
     PROVIDER_FIRST_TOKEN_TIMEOUT_ENV,
     PROVIDER_STREAM_CHUNK_TIMEOUT_ENV,
+    PROVIDER_TOTAL_TIMEOUT_ENV,
     PROVIDER_TIMEOUT_MAX_MS,
     resolveProviderTimeout,
     providerURLOf,

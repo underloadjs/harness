@@ -135,6 +135,15 @@ A replacement that DECLARES a mode is answered correctly by step 1, in both dire
 
 ## Addendum (2026-11-19, follow-up pass C2) — Finding 4's folder row corrected; task 2 recorded as an accepted limitation, tasks 3-4 closed (and task 3's last two mirrors re-pinned)
 
+> **Corrected 2026-12-05 — issue 0039 was refuted as filed.** The probe fixture below declares
+> `registration.mode: 'async'`, but that is an UNDOCUMENTED channel for a folder module: the
+> published contract reserves `registration: { mode }` for the shipped built-ins, while a
+> folder/custom tool declares its policy with `tool({ mode })` (`knowledge.md` "Turn modes: sync vs
+> async (T2)"). The measured mechanism and the agreement/under-ping analysis below remain historical
+> facts about that probe; the "declared policy" premise is corrected here. The separate residual
+> discovered later — `cloneToolDefinition` dropping a documented `tool({ mode })` — is recorded in
+> 0007's refutation row, not in this task record.
+
 ### Finding 4, row 2: a folder entry is NOT an over-ping case — it is the opposite (measured)
 
 The Finding 4 row above ORIGINALLY read: a `toolFolders` entry (`origin: 'folder'`) "falls
