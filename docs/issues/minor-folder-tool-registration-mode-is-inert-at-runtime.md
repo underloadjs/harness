@@ -31,8 +31,8 @@ fixture `Temp/review-sleep/foldertool/asyncWait.tool.ts` (a folder entry declari
 `mode: 'async'`) were re-run on this tree on 2026-11-19 and reproduced all four numbers below.
 The async-ping plugin already carries the same result in its header
 (`src/plugins/async-ping.plugin.ts:57-79`) — an earlier claim there, that a folder entry "pings",
-was measured false and corrected in place — and the heartbeat task's own risk table still carries
-the stale version of it (see the last Evidence row).
+was measured false and corrected in place; the heartbeat task's risk table carried the same claim
+until that row was corrected too (whose evidence row is now closed — see the 2026-12-05 update).
 
 ## Gap
 
@@ -96,7 +96,6 @@ The header states the asymmetry it is protecting: over-pinging costs at most one
 | No shipped test covers the folder-mode contract | `src/harness.tool-folders.test.ts` has no `registration.mode` case (its `mode` hits at `:14`, `:335`, `:509`, `:581` are `persist: "runtime"` prose); `src/plugin/async-ping.test.ts` never names a folder entry (its only `tools` field is the fake registry at `:150`) |
 | The plugin header records the mechanism and the latent flip | `src/plugins/async-ping.plugin.ts:57-79` |
 | **The effective-mode precedence this row describes is no longer the WHOLE rule (2026-11-27).** A step now sits ABOVE the chain (the reserved per-call `async` switch, which overrides it in both directions) and one runs AFTER it (the `delegate`-only refinement), so `effectiveToolMode` answers what a call DEFAULTS to, not what it resolves to. Nothing here is invalidated: this entry's mechanism, its measurement and its proposal all concern the chain this row names, and the per-call switch does NOT fix the folder gap (a folder row's mode is still inert for an unswitched call). Line note: the cited sites have shifted since this row was written — `modeDefinitions` is `src/engine/harness.ts:2073`, `effectiveToolMode` `:2082-2083`, the switch step `:11940`/`:11946`, the refinement `:11960-11966`; the plugin's step 3 is now `src/engine/plugins/async-ping.plugin.ts:310-319` | `docs/tasks/2026-11-27-tool-call-mode-switch.md` Findings 1-2 and 6 |
-| The heartbeat task's risk table still states the stale version of this row | `docs/tasks/2026-11-19-heartbeat-async-only.md:79` has a folder entry falling through to "wake anyway" → **over-ping**; measured: a folder entry is a registry HIT with no row → step 3 → **no wake**. That table row needs the same correction the plugin header already got (that file is outside this entry's fix). |
 
 ## Proposal
 
@@ -170,3 +169,81 @@ without moving folder registration into the package scan.
   deliberate) or moving folder registration into the package scan.
 - The five shipped folder tools under `src/server/tools/shared/` — they declare no mode and must not
   start depending on one.
+
+## Update — 2026-12-05 (re-verification; one evidence row closed)
+
+**One evidence row closed and deleted** (the log rule: closed parts are removed, and the reduction
+is recorded here rather than left to rot). Its claim was that
+`docs/tasks/2026-11-19-heartbeat-async-only.md:79` still stated the stale "folder entry falls
+through to wake anyway → **over-ping**". That table row now carries the correction itself —
+"**corrected the same day; as first written this row claimed … which was measured false**" — and its
+measured columns agree with this entry line for line (folder entry = registry HIT with no row →
+step 3 → `'sync'` → **no wake**, 0 wakeups; harness side parks after 2 model requests). Nothing in
+this entry's fix touched that file; the demand was simply satisfied by the addendum. The Context
+paragraph that pointed at the deleted row was rewritten **line-count-neutrally**, because line `:98`
+of this file is cited BY LINE NUMBER from
+`docs/tasks/2026-11-27-tool-call-mode-switch.md:47` and `:58`: `:98` is byte-for-byte what it was
+(952 bytes, compared against the nested repo's HEAD).
+
+**The gap itself is unchanged — every mechanism re-read, nothing new binds a folder mode.**
+
+- The bind is still unique: `modeDefinitions` has exactly three code touches in the package — the
+  WeakMap at `src/engine/harness.ts:2250`, the read in `effectiveToolMode` at `:2260`, and the write
+  `if (descriptor.mode !== undefined) modeDefinitions.set(...)` at `:4499`, inside
+  `registerDescriptor` (`:4472`). Everything else in the tree that names it is a comment
+  (`src/engine/plugins/async-ping.plugin.ts:39`, `:66`, `src/engine/core/tool.ts:96`,
+  `src/engine/plugin/async-ping.test.ts:597`). No second bind site has appeared.
+- Folder registration still never reaches it: the ordering/attribution rule is the comment at
+  `src/engine/harness.ts:7453-7457` and the loop at `:7458-7461`
+  (`registerAtStartup({ sourcePath: folderSource })` at `:7461`), and `registerAtStartup` is still
+  `acceptTool(intent, { record: false }).prepared` (`:3550-3551`).
+- The precedence is still the three-step chain, comment at `src/engine/harness.ts:2252-2258`,
+  `effectiveToolMode` at `:2259-2260`.
+- Rows still carry a mode a runtime will not honour: folder rows are pushed at
+  `src/engine/core/tool-scan.ts:881-885`, the folder default declares no mode
+  (`FOLDER_REGISTRATION`, `:807-811`), the row shape still has `mode?`
+  (`src/engine/core/tool-metadata.ts:101-108`) with `ToolOrigin = 'package' | 'folder'` at `:61`,
+  folders still append after package rows (`src/engine/core/tool-discovery.ts:112-124`), and the
+  plugin's generated table is still package-only
+  (`BuiltinToolDescriptor = DiscoveredTool & { origin: 'package' }`, `src/engine/core/tool-metadata.ts:162`).
+- The plugin still answers step 3 for a folder name: table built from `BUILTIN_TOOL_DESCRIPTORS`
+  (`src/engine/plugins/async-ping.plugin.ts:191`, `:210-211`), steps documented at `:296-305`,
+  `return false` at `:318`, and the header still names under-pinging as the direction it is protecting
+  against (`:54`, folder case disclosed at `:68-72`).
+- Still nothing shipped is affected: none of the five `src/server/tools/shared/` folder tools
+  declares a mode — re-checked by grepping each file, every `mode` hit is prose in a comment or a
+  note body, never a `registration` key. And the harness's own `sleep` entry still spells its
+  policy out, at `src/engine/tools/runtime/sleep.tool.ts:216`.
+- Still no test: `src/engine/harness.tool-folders.test.ts` has no `registration.mode` case (its
+  `mode` hits are `:14`, `:335`, `:509`, `:581` — the `persist: "runtime"` prose, exactly as filed),
+  and `src/engine/plugin/async-ping.test.ts` contains zero occurrences of "folder".
+- Proposal 1's precedent is still one field and still unused on the folder path:
+  `harness({ tools })` copies the declared mode onto the wrapper definition at
+  `src/engine/harness.ts:7496`.
+
+**Two things filed here are now stale in their own right, recorded rather than edited away.**
+(a) The 2026-11-19 measurement cannot be re-run as filed: `Temp/review-sleep/probe10.ts` and
+`Temp/review-sleep/foldertool/asyncWait.tool.ts` are gone (`Temp/` is disposable). The four numbers
+stand as a 2026-11-19 measurement; what is re-established today is the mechanism, path by path,
+above. (b) Row `:98`'s own line note has drifted — it cites `modeDefinitions` at
+`src/engine/harness.ts:2073` and `effectiveToolMode` at `:2082-2083` (today: the WeakMap at `:2250`,
+`effectiveToolMode` at `:2259-2260`), the switch step at `:11940`/`:11946` (today: `switchMode` at
+`:13322`, resolution at `:13343`, key owned by `src/engine/core/tool.ts:88`), and the
+`delegate`-only refinement at `:11960-11966` (today: `loneDelegation` at `:13337-13341`). Row `:98`
+was not rewritten because it is cited by line number; this is the correction.
+
+**Path map for this file's `src/` cites** (the engine re-layout, not a behaviour change):
+`src/harness.ts` → `src/engine/harness.ts`; `src/core/tool-scan.ts`, `src/core/tool-metadata.ts`,
+`src/core/tool-discovery.ts`, `src/core/tool.ts` → `src/engine/core/…`;
+`src/plugins/async-ping.plugin.ts` → `src/engine/plugins/async-ping.plugin.ts`;
+`src/plugin/async-ping.test.ts` → `src/engine/plugin/async-ping.test.ts`;
+`src/harness.tool-folders.test.ts` → `src/engine/harness.tool-folders.test.ts`;
+`src/tools/runtime/sleep.tool.ts` → `src/engine/tools/runtime/sleep.tool.ts`.
+
+**Acceptance criteria today:** 1 **unmet**, 2 **unmet**, 3 **unmet**, 4 **holds** (nothing shipped
+changed, no package row moved), 5 **unmet, and its named target does not exist**: `registration.mode`
+appears ZERO times in `knowledge.md`, `README.md`, `src/harness-engine.md` and `docs/plugins.md`, so
+there is no paragraph there to annotate. The nearest live documentation of the chain is the table
+row at `src/harness-engine.md:292`, which itself still cites the stale
+`src/engine/harness.ts:2073`/`:2082-2083`. **Status stays Open**, severity unchanged: latent, not
+user-visible.

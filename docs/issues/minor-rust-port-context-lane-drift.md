@@ -358,3 +358,53 @@ a documentation pass; every Rust claim below is therefore symbol/grep evidence, 
 - **Status stays Open**, and the "Tests to add" list is unchanged: the four TypeScript lane cases
   still have no Rust mirror, and `tests/context_lane.rs` (11 tests) still covers carry/stamp/fold/
   publish only, never a bump.
+
+## Update — 2026-12-05 (re-verification)
+
+Documentation-only re-verification of the one open step, read from source (symbol reads and greps
+only — `cargo` was NOT run by this pass, and the crate was not rebuilt). The entry stays **Open**, stays
+the crate's only open lane gap, and stays cited in two live places: `packages/typecrate/harness/tests/context_lane.rs:1`
+(names this file in its header) and `packages/typecrate/harness/knowledge.md:2275`.
+
+- **The surviving gap is re-confirmed, piece by piece, on the current tree.** Nothing in the port can
+  RAISE a lane:
+  - `set_context_lane` is still **declaration plus no-op** — the trait method at `src/plugin/context.rs:340`,
+    the discarding body at `:404` (`fn set_context_lane(&self, _thread_id: &str, _lane: u64) {}`), and
+    `grep -rn set_context_lane src tests` still returns those two lines and nothing else: **no caller**;
+  - `NullRuntime` is still the ONLY `impl PluginRuntime` in the workspace
+    (`grep -rn "impl PluginRuntime" src tests` → one hit, `src/plugin/context.rs:391`), so a hook that did
+    fire would bump a lane that does not exist;
+  - the host is still **unintegrated**: `PluginHost::run` is declared at `src/plugin/host.rs:493` and has
+    **no caller under `src/`** (the only `.run(` in the store is `executor.run` at `src/store/turns.rs:723`,
+    a different type); `src/plugin/mod.rs` still declares exactly one policy module, `async_ping`
+    (`:52`), with no `context_trimmer` / `context_compaction` module to register;
+  - the lane-raising greps are still empty: `grep -rnE "lane.*(\+ 1|saturating_add)" src tests` → **0 hits**;
+  - `context_lane_of` — the single read source a future writer must go through — has moved to
+    `src/store/mod.rs:1963` (this file cited `:1678`); its own behaviour is unchanged.
+- **Correction to this file's own ask: the three crate-knowledge sentences are now ⅔ done.** The 2026-11-16
+  pass above asked that all three "NO plugin hook executes / the plugin HOST is the third unported half"
+  sentences be rewritten to "the host is ported and unintegrated". One of the three was rewritten since:
+  the **stage map** item is now the re-verified text at `knowledge.md:61-71` ("The plugin host is NO
+  LONGER unported — `src/plugin/` carries the bus, the dispatch loop and the context seam — but no hook
+  runs in production either: nothing in `src/` calls `PluginHost::run`, the only runtime is `NullRuntime` …").
+  The other two remain as first written, each **annotated but not rewritten**: `knowledge.md:2137` still
+  reads "There is no plugin host in this crate" inside the `No hook executes here.` bullet (the
+  2026-11-27 status note above it carries the correction, and `knowledge.md:2510` calls the sentence
+  superseded), and the lane follow-up at `knowledge.md:2382-2385` ("Proposal step 5, blocked not skipped
+  … no plugin hook executes in this build (T10, 'NO plugin hook executes')") still quotes the retired
+  premise as its reason. The CONCLUSION in all three survives; the reason given in those two does not.
+- **Drift note for the TypeScript half of the comparison (this file's cites are pre-reorg).** The
+  behaviour a Rust port must mirror did not change, but the paths moved: `bumpLane` is
+  `src/engine/plugins/context-compaction.plugin.ts:2032` (this file cites `:1062-1083` under the old
+  `src/plugins/…`) and the replay-side reader is `laneOfEvent` at `src/server/turn-projector.ts:2293`
+  (cited here as `src/server/turn-projector.ts:1409-1449`) — note the projector stayed under `src/server/`,
+  only the plugin tree moved under `src/engine/plugins/`.
+- **Verification state, honestly stated.** No `cargo` command was run by this documentation pass, so the
+  **"414 passed, 16 failed"** figure two sections up remains the last executed state RECORDED IN THIS FILE.
+  It is not necessarily the crate's current state: 0007's 2026-11-26 second-wave record ran the crate and
+  reports `cargo test` → 22 suites / 486 tests passed, 0 failed with `cargo check --tests` exit **0**, which
+  post-dates the figure here. Whoever lands step 5 should re-run `cargo test` and replace the stale number
+  rather than argue from either record.
+- **Status stays Open**, severity and scope unchanged, and the "Tests to add" list is unchanged: the four
+  TypeScript lane cases still have no Rust mirror, and a Rust test that RAISES a lane is still the only
+  thing that closes this entry.
