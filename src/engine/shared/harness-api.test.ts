@@ -117,9 +117,14 @@ describe('harness contract root and headers', () => {
 });
 
 describe('harness contract route tables', () => {
-    it('covers all 52 spec paths', () => {
-        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(52);
-        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(52);
+    it('covers all 53 spec paths', () => {
+        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(53);
+        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(53);
+        // W1: the regenerate operation is a POST on the thread's own message address; its
+        // builder takes the same two ids, in the same path order, as every other thread child.
+        expect(HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdRegenerate('ses_1', 'thr_3')).toBe(
+            '/v1/harness/sessions/ses_1/threads/thr_3/regenerate',
+        );
         // R1: the stop's counterpart is addressable with the same two ids, in the same
         // order, so a client builds it exactly the way it builds `cancel`.
         expect(HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdResume('ses_1', 'thr_3')).toBe(

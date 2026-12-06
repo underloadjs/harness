@@ -68,10 +68,15 @@ info:
     resource is in when it is processed, it never carries a precondition, and the response's `revision` is the
     number the write landed at. Revisions elsewhere in this contract are READ reconciliation - the tool for
     ordering a read against a subscription - and are never a conditional-write token. Exactly one resource offers
-    an optimistic lock, because exactly one resource is edited as a whole document by a human: the transcript
-    replacement accepts `if_revision`, and a stale value is refused with 409 naming the current revision with
-    nothing written. A lifecycle guard is a different thing from a lock and stays a 409 wherever it applies (a
-    busy session cannot be reset, a running conversation cannot be deleted, a busy session cannot take a manual
+    a CLIENT-SUPPLIED optimistic lock, because exactly one resource is edited as a whole document by a human: the
+    transcript replacement accepts `if_revision`, and a stale value is refused with 409 naming the current revision
+    with nothing written. The regenerate operation uses the same transcript counter as a SERVER-OBSERVED guard: it
+    captures the revision before generation starts and, if a concurrent write moved it before the generated entry
+    is committed, refuses with a `transcript-conflict` frame and writes nothing - the caller supplies no revision
+    and never overwrites a concurrent edit. The server also tracks an in-memory transcript generation so a write
+    that has already applied but is still awaiting its durable save is still observed. A lifecycle guard is a different thing from a lock and stays a 409
+    wherever it applies (a busy session cannot be reset, a running conversation cannot be deleted, a busy session
+    cannot take a manual
     tool call); those refusals are about server state, not about a client's copy being out of date.
 
 
@@ -146,7 +151,7 @@ info:
 
 
     ERRORS. Every failure answers `{ "error": { "message": string } }` with one of 400, 403, 404, 405,
-    409, 413, 415, 429, 500, 502, 503. A 405 names the methods that path accepts, and any method a path
+    409, 413, 415, 422, 429, 500, 502, 503. A 405 names the methods that path accepts, and any method a path
     item does not declare is a 405 even where the response is not repeated inline. 403 is always a
     policy refusal stated by the route, and NO capability flag produces one: of the nine advertised
     capabilities only `websocket_stream` is ever consulted (the stream route refuses when it is false),
@@ -2929,6 +2934,66 @@ paths:
                 $ref: '#/components/schemas/TranscriptDocumentResponse'
         '404':
           $ref: '#/components/responses/NotFound'
+  /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/ThreadId'
+    post:
+      tags: [Transcript]
+      operationId: regenerateThreadMessage
+      summary: Regenerate one assistant transcript entry in place
+      description: >-
+        Rewrites ONE assistant entry of a conversation, identified by its stable `message_id`, using ONLY the
+        canonical transcript prefix before that entry as model context. The target entry and every later entry
+        are withheld from the model, so a mid-conversation regeneration cannot read its own old answer or any
+        turn the user has since added, and later turns stay untouched. This is a coordinator-side PREVIEW
+        generation, not a recorded turn: it creates no `SessionTurn`, appends no display ops, runs no tools, and
+        keeps no version history. The target must be an ASSISTANT entry with NO tool calls; regenerating a
+        tool-calling turn alone would break call/result pairing, so it is refused with 422 rather than
+        guessed at. An unreadable transcript (its live value is the placeholder) is refused with 422 as well.
+        A RUNNING conversation is refused with 409 before streaming; a deployment whose session store promised
+        worker-lane thread execution is refused with 409 too, because this operation runs the agent on the
+        coordinator and would silently violate that isolation promise.
+        THE RESPONSE IS `text/event-stream`, one JSON object per `data:` frame, and it starts only after every
+        validation above has passed; those failures are ordinary JSON error envelopes with the status named
+        here. Frames are `{ type: 'delta', delta }` text as it arrives, `{ type: 'reset' }` when an attempt
+        failed and the client must discard the deltas accumulated so far, `{ type: 'done', revision, message }`
+        after the one durable write, and `{ type: 'error', error: { message, code? } }` for a failure that
+        began after the headers were sent. The one expected post-stream error is `code: 'transcript-conflict'`:
+        the revision captured before generation is re-checked immediately before the write, and a concurrent
+        transcript edit wins with NOTHING overwritten (an HTTP status cannot change once streaming has begun).
+        A provider/engine failure emits `code: 'provider-failed'` (or `context-overflow`), an empty generated
+        answer emits `code: 'empty-answer'`, and a consumer disconnect aborts the turn with NO write.
+        THE WRITE replaces exactly that one raw transcript entry in place. It keeps the target's `messageId`
+        and its `included: false` / `reasoningIncluded: false` flags, drops any old `toolCalls` (the target was
+        required to have none), stores the new `reasoning` when the model produced one, and preserves every
+        later raw entry and every earlier entry by value and stable id. The document is re-read through the
+        transcript validator, so object identity is not promised - only the fields and ids. `revision` in `done` is the transcript
+        revision after the write; `message` is the same content/model/usage the frame carries, so a client can
+        render the new answer without re-reading the page. An optional `model` in the request overrides the
+        model for THIS generation only on the preview brain; it never changes the session's settings or any
+        other request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegenerateThreadMessageRequest'
+      responses:
+        '200':
+          description: SSE stream of the regenerated answer, the reset/done boundaries, or a late error frame.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/RegenerateStreamFrame'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
   /v1/harness/sessions/{session_id}/turns:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -4001,6 +4066,27 @@ components:
               value:
                 error:
                   message: 'Query parameter "cursor" is stale or foreign; restart from the first page.'
+    UnprocessableEntity:
+      description: >-
+        The request is well formed and the addressed resource exists, but THAT resource cannot perform the
+        operation. The one route that answers this status is the regenerate operation: its target must be an
+        assistant transcript entry with no tool calls, because regenerating a tool-calling entry alone would
+        break provider call/result pairing, and an unreadable transcript has no live entry to address at all.
+        Nothing is written. This is deliberately not a 409: no concurrent state change makes the operation
+        possible - the caller has to choose a different entry (or repair the transcript) first.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+          examples:
+            not-an-assistant:
+              value:
+                error:
+                  message: 'Message "msg-2" is not an assistant message; only an assistant entry can be regenerated.'
+            tool-call-entry:
+              value:
+                error:
+                  message: 'Message "msg-3" has tool calls; regenerating it alone would break tool pairing.'
     Forbidden:
       description: >-
         The request is well formed and this server refuses it as a matter of policy. The complete set of
@@ -4081,8 +4167,11 @@ components:
         while a session still belongs to it (the message names the count and the sessions must be deleted
         first, one at a time - there is no bulk session delete and no cascade); a tool or agent write
         that needs the session idle while a run or queued work holds it; a busy session being reset; a
-        transcript write whose `if_revision` is stale or whose session has no replaceable transcript; and
-        an action request that was already answered or has expired. Two things are NOT conflicts in this
+        transcript write whose `if_revision` is stale or whose session has no replaceable transcript; a
+        regenerate operation on a running conversation, or on a worker-lane deployment whose isolation promise
+        a coordinator-side generation cannot honour (its late revision check is the ONE conflict reported as an
+        SSE `transcript-conflict` frame, because that response has already started); and an action request that
+        was already answered or has expired. Two things are NOT conflicts in this
         build, whatever an older draft promised: an unconfigured tool is a 200 carrying `ok: false`, and
         retiring an agent that definitions still reference succeeds with 200. A tool registration past
         the created-tool budget is a 400, and a thread write past the thread budget is a 429 or a 500
@@ -8480,6 +8569,105 @@ components:
               type: string
             document:
               type: string
+    RegenerateThreadMessageRequest:
+      type: object
+      description: >-
+        The two fields a regeneration needs: the stable address of the assistant entry to replace, and an
+        optional model override for this one generation. Neither field is a transcript revision: the server
+        captures the revision itself before generation and refuses a write that raced a concurrent edit.
+      required: [message_id]
+      additionalProperties: false
+      properties:
+        message_id:
+          type: string
+          minLength: 1
+          description: >-
+            The `messageId` the transcript read reports for ONE assistant entry. It is stable across restarts
+            and forks and is never a raw array index, so a client addresses the turn it is showing even after
+            an earlier edit changed positions.
+        model:
+          type: string
+          minLength: 1
+          description: >-
+            Optional model id used for THIS generation only, set on the preview brain. It never changes the
+            session's settings, the agent's configured model, or any later request.
+    RegenerateStreamFrame:
+      description: >-
+        One `data:` frame of the regenerate SSE response, discriminated by `type`. `delta` text accumulates
+        into the visible answer; a `reset` means the previous attempt failed and every delta since the last
+        `done`/`reset` boundary must be discarded; `done` is emitted exactly once, AFTER the one durable
+        transcript write, and carries the new revision plus the answer a client renders; `error` is terminal
+        and means nothing was written (except that the error itself may be a late `transcript-conflict`, in
+        which case the concurrent writer's value stays in place).
+      oneOf:
+        - type: object
+          required: [type, delta]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [delta]
+            delta:
+              type: string
+              description: The next fragment of the answer text, in model order.
+        - type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [reset]
+          description: >-
+            A retry boundary. The attempt that just failed is abandoned by the runtime, so a client discards
+            every delta it accumulated for this response and keeps the connection open for the next attempt.
+        - type: object
+          required: [type, revision, message]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [done]
+            revision:
+              type: integer
+              minimum: 0
+              description: The transcript revision AFTER the in-place write landed.
+            message:
+              type: object
+              required: [content]
+              additionalProperties: false
+              properties:
+                content:
+                  type: string
+                  description: The complete regenerated answer text (the final attempt only).
+                reasoning:
+                  type: string
+                  description: The regenerated reasoning/thinking text, when the model produced any.
+                model:
+                  type: string
+                  description: The model that actually produced this answer.
+                usage:
+                  $ref: '#/components/schemas/HarnessUsage'
+        - type: object
+          required: [type, error]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [error]
+            error:
+              type: object
+              required: [message]
+              additionalProperties: false
+              properties:
+                message:
+                  type: string
+                  description: Human-readable failure; never a stack trace and never a credential.
+                code:
+                  type: string
+                  description: >-
+                    Machine class when one is known: `transcript-conflict` (a concurrent transcript edit won,
+                    nothing overwritten), `thread-running`, `transcript-unsupported`, `provider-failed`,
+                    `context-overflow`, `empty-answer`, or another engine class.
     # ---------------------------------------------------------------------
     # Turn records
     # ---------------------------------------------------------------------

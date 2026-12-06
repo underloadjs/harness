@@ -96,6 +96,7 @@ export const HARNESS_PATH_TEMPLATES = {
     sessionsBySessionIdThreadsByThreadIdTranscript: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript',
     sessionsBySessionIdThreadsByThreadIdTranscriptMessages: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/messages',
     sessionsBySessionIdThreadsByThreadIdTranscriptDocument: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document',
+    sessionsBySessionIdThreadsByThreadIdRegenerate: '/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate',
     sessionsBySessionIdTurns: '/v1/harness/sessions/{session_id}/turns',
     sessionsBySessionIdTurnsByTurnId: '/v1/harness/sessions/{session_id}/turns/{turn_id}',
     sessionsBySessionIdTurnsByTurnIdDisplay: '/v1/harness/sessions/{session_id}/turns/{turn_id}/display',
@@ -196,6 +197,8 @@ export const HARNESS_ROUTES = {
     sessionsBySessionIdThreadsByThreadIdTranscriptMessages: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/transcript/messages`,
     /** `/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document` */
     sessionsBySessionIdThreadsByThreadIdTranscriptDocument: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/transcript/document`,
+    /** `/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate` */
+    sessionsBySessionIdThreadsByThreadIdRegenerate: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/regenerate`,
     /** `/v1/harness/sessions/{session_id}/turns` */
     sessionsBySessionIdTurns: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/turns`,
     /** `/v1/harness/sessions/{session_id}/turns/{turn_id}` */
@@ -3386,6 +3389,40 @@ export interface TranscriptWriteReceipt {
       document?: string;
       };
 }
+
+/**
+ * The two fields a regeneration needs: the stable address of the assistant entry to replace, and an optional
+ * model override for this one generation. Neither field is a transcript revision: the server captures the
+ * revision itself before generation and refuses a write that raced a concurrent edit.
+ * Closed object: the server sends no property outside this set (additionalProperties: false).
+ */
+export interface RegenerateThreadMessageRequest {
+    /**
+     * The `messageId` the transcript read reports for ONE assistant entry. It is stable across restarts and
+     * forks and is never a raw array index, so a client addresses the turn it is showing even after an earlier
+     * edit changed positions.
+     */
+    message_id: string;
+    /**
+     * Optional model id used for THIS generation only, set on the preview brain. It never changes the session's
+     * settings, the agent's configured model, or any later request.
+     */
+    model?: string;
+}
+
+/**
+ * One `data:` frame of the regenerate SSE response, discriminated by `type`. `delta` text accumulates into the
+ * visible answer; a `reset` means the previous attempt failed and every delta since the last `done`/`reset`
+ * boundary must be discarded; `done` is emitted exactly once, AFTER the one durable transcript write, and
+ * carries the new revision plus the answer a client renders; `error` is terminal and means nothing was written
+ * (except that the error itself may be a late `transcript-conflict`, in which case the concurrent writer's
+ * value stays in place).
+ */
+export type RegenerateStreamFrame = 
+    | { type: "delta"; /** The next fragment of the answer text, in model order. */ delta: string; }
+    | { type: "reset"; }
+    | { type: "done"; /** The transcript revision AFTER the in-place write landed. */ revision: number; message: { /** The complete regenerated answer text (the final attempt only). */ content: string; /** The regenerated reasoning/thinking text, when the model produced any. */ reasoning?: string; /** The model that actually produced this answer. */ model?: string; usage?: HarnessUsage; }; }
+    | { type: "error"; error: { /** Human-readable failure; never a stack trace and never a credential. */ message: string; /** * Machine class when one is known: `transcript-conflict` (a concurrent transcript edit won, nothing * overwritten), `thread-running`, `transcript-unsupported`, `provider-failed`, `context-overflow`, * `empty-answer`, or another engine class. */ code?: string; }; };
 
 /**
  * One attachment WITHOUT its bytes: identity, the prompt marker that positions it, and the size the bytes would

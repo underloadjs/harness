@@ -1421,6 +1421,12 @@ export type ThreadTranscriptResponse = {
 export type UpdateThreadTranscriptResult = {
     session: SessionSnapshot;
     transcript: ThreadTranscriptResponse;
+    // W1/C2: present ONLY when the caller passed a `revisionOf` accessor to
+    // `updateThreadTranscript` (the regenerate commit). It is read synchronously after THIS
+    // write's `transcript.updated` signal, so it names the revision this write landed at
+    // rather than whatever the hub reads when the caller resumes. The PUT receipt keeps
+    // building its own figure and is unchanged.
+    revision?: number;
 };
 
 // Body of POST /api/sessions/:id/actions/:requestId/answer (N4).

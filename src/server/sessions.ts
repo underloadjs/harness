@@ -300,7 +300,7 @@ import type {
 // is the SYNCHRONOUS opener: the store constructor cannot await, and the client registers
 // every operation issued before the handshake and releases it in call order once the worker
 // answers (`./workers/io-client.ts`, "THE INTEGRATION CONTRACT").
-import { openHarnessIoClient } from './workers';
+import { digestMemoryValue, openHarnessIoClient } from './workers';
 import type { HarnessIoClient, IoCloseSummary } from './workers';
 import { HarnessPersistenceError } from './persistence';
 // F7: THE ONE PLACE a session's downloads folder is spelled. `create` and `restoreSession` hand it
@@ -1186,10 +1186,16 @@ const ROLLBACK_REASON_RESUMED = 'The attempt was rolled back so this turn could 
 const ROLLBACK_REASON_LIMIT = 240;
 
 // An error with an HTTP status, so the request layer can stay a thin mapper.
+//
+// `code` is OPTIONAL and additive: the regenerate operation is a streaming route, so a
+// refusal that happens AFTER the response has started cannot change the HTTP status. It
+// carries the machine code the SSE frame reports instead (`transcript-conflict`,
+// `thread-running`). Every existing two-argument construction keeps its exact shape.
 export class SessionError extends Error {
     constructor(
         readonly status: number,
-        message: string
+        message: string,
+        readonly code?: string
     ) {
         super(message);
         this.name = 'SessionError';
@@ -2076,6 +2082,24 @@ export const validateAttachmentsForSubmit = (value: unknown): HarnessAttachment[
 
 export class SessionStore {
     private readonly sessions = new Map<string, Session>();
+
+    // W1/C2 — THE IN-MEMORY TRANSCRIPT GENERATION, one counter per conversation.
+    //
+    // WHY IT EXISTS. The API hub's `transcript` revision is bumped only AFTER a write is
+    // durable (the store's `transcript.updated` signal is emitted after `persistOrThrow`),
+    // so it lags a mutation that has already replaced the live array while its save is
+    // pending. The regenerate commit compares THAT revision, which let an in-flight manual
+    // edit be overwritten in memory while its persistence await was still outstanding
+    // (worse in worker mode, where the await is an IPC round trip).
+    //
+    // THE RULE. Every store-owned transcript mutation advances the counter SYNCHRONOUSLY in
+    // the same block that installs the array (`updateThreadTranscript`,
+    // `releaseRecordedRootInput`). A guarded commit captures the counter before generation
+    // and compares it with no `await` before the apply, then the write path advances it in
+    // the same synchronous block — so a change that has landed in memory is observed even
+    // when its durable write is still pending. A WeakMap keyed by the live Session keeps the
+    // counter off the persisted record shape and drops it with the session object.
+    private readonly transcriptGenerations = new WeakMap<Session, Map<string, number>>();
 
     // IN-FLIGHT SESSION REMOVALS, keyed by session id → canonical harness owner (T11/R1).
     //
@@ -12498,6 +12522,11 @@ export class SessionStore {
 
         try {
             harness.setThreadMessages(threadId, transcript.slice(0, transcript.length - 1));
+            // W1/C2: this is a store-owned transcript mutation too (it removes the retained
+            // root prompt before a resume), so it must move the same in-memory generation a
+            // guarded regeneration captured — otherwise that write would be invisible until
+            // its own save landed.
+            this.advanceTranscriptGeneration(session, threadId);
         } catch {
             // See the header: the historical re-append is the fallback.
         }
@@ -12616,6 +12645,64 @@ export class SessionStore {
         );
     }
 
+    // W1/C2 — THE GUARD A REGENERATION CAPTURES BEFORE IT GENERATES.
+    //
+    // Two observations of the SAME live transcript, captured in one synchronous read:
+    //   - `generation` is the store-owned counter every store transcript write advances
+    //     synchronously with the in-memory apply (see `transcriptGenerations`). It is the
+    //     primary CAS token: it moves even when the writer's `persistOrThrow` is still
+    //     pending, i.e. in exactly the window the API revision lags.
+    //   - `fingerprint` is `digestMemoryValue` (./workers/lane-memory.ts) of the canonical
+    //     messages. It is the safety net for a transcript write that BYPASSES the store
+    //     (the compaction plugin writes through `harness.setThreadMessages` /
+    //     `api.threads.replaceMessages`), which no counter here can see.
+    //
+    // The commit re-reads both with `replaceThreadTranscriptEntry` synchronously before it
+    // applies anything. A caller must pass the pair back verbatim; the values are opaque.
+    threadTranscriptGuard(id: string, threadId: string): { generation: number; fingerprint: string } {
+        const session = this.require(id);
+
+        return {
+            generation: this.transcriptGenerationOf(session, threadId),
+            fingerprint: digestMemoryValue(session.harness.threadMessages(threadId))
+        };
+    }
+
+    /** This conversation's in-memory transcript generation (0 for a thread never written). */
+    private transcriptGenerationOf(session: Session, threadId: string): number {
+        return this.transcriptGenerations.get(session)?.get(threadId) ?? 0;
+    }
+
+    /** Advance the counter in the same synchronous block as the array install; returns the new value. */
+    private advanceTranscriptGeneration(session: Session, threadId: string): number {
+        const generations = this.transcriptGenerationsOf(session);
+        const next = (generations.get(threadId) ?? 0) + 1;
+
+        generations.set(threadId, next);
+
+        return next;
+    }
+
+    /** Put a rolled-back write's counter back exactly as it was (0 is the default, so drop the key). */
+    private restoreTranscriptGeneration(session: Session, threadId: string, value: number): void {
+        const generations = this.transcriptGenerationsOf(session);
+
+        if (value === 0) generations.delete(threadId);
+        else generations.set(threadId, value);
+    }
+
+    private transcriptGenerationsOf(session: Session): Map<string, number> {
+        const existing = this.transcriptGenerations.get(session);
+
+        if (existing !== undefined) return existing;
+
+        const created = new Map<string, number>();
+
+        this.transcriptGenerations.set(session, created);
+
+        return created;
+    }
+
     // C4: one thread's transcript in the shape the visualiser edits.
     //
     //   - readable thread  → `messages` is the live transcript and `raw` is its
@@ -12677,12 +12764,33 @@ export class SessionStore {
     async updateThreadTranscript(
         id: string,
         threadId: string,
-        messages: unknown
+        messages: unknown,
+        options?: {
+            /**
+             * W1/C2 — restore the pre-write array when the durable save fails. The regenerate
+             * commit asks for this so its SSE `error` frame's "nothing was written" stays
+             * true; the shared PUT path passes nothing and keeps its historical
+             * "applied, 500 reported" behaviour (a failed save there leaves the edit live,
+             * which the operator can see and re-save).
+             */
+            rollbackOnPersistFailure?: boolean;
+            /**
+             * W1/C2 — read the live transcript revision synchronously after THIS write's
+             * `transcript.updated` signal, so the regenerate `done` frame reports the
+             * revision this write landed at instead of a figure a later concurrent write
+             * may already have moved.
+             */
+            revisionOf?: () => number;
+        }
     ): Promise<UpdateThreadTranscriptResult> {
         const session = this.require(id);
 
         if (!this.transcriptSupported(session)) {
-            throw new SessionError(409, `This session's harness does not support replacing a thread transcript.`);
+            throw new SessionError(
+                409,
+                `This session's harness does not support replacing a thread transcript.`,
+                'transcript-unsupported'
+            );
         }
 
         const record = session.harness.thread(threadId);
@@ -12700,8 +12808,21 @@ export class SessionStore {
         // only the live state a stop cannot release (a `threadSend` revival this
         // server has no row for). See `deleteThread` / `markDeletedThread`.
         if (record.status === 'running' || session.lanes.get(threadId)?.active !== undefined) {
-            throw new SessionError(409, `Thread "${threadId}" is running; stop it before replacing its transcript.`);
+            throw new SessionError(
+                409,
+                `Thread "${threadId}" is running; stop it before replacing its transcript.`,
+                'thread-running'
+            );
         }
+
+        // W1/C2 — THE ROLLBACK SNAPSHOT. Captured SYNCHRONOUSLY before the apply below, so it
+        // is exactly the value this write is about to replace. Only the regenerate commit
+        // asks for it; the shared PUT path does not pay for the clone.
+        const rollback = options?.rollbackOnPersistFailure === true;
+        const previousMessages = rollback ? session.harness.threadMessages(threadId) : undefined;
+        const previousInvalid = rollback ? session.invalidThreads.get(threadId) : undefined;
+        const previousUpdatedAt = session.updatedAt;
+        const generationBefore = this.transcriptGenerationOf(session, threadId);
 
         // One validation attempt, using the reader the runtime itself enforces. A
         // refusal is data here, not a failure: it becomes `transcript.invalid`.
@@ -12713,6 +12834,8 @@ export class SessionStore {
         } catch (error) {
             reason = messageOf(error);
         }
+
+        let generation: number;
 
         try {
             if (validated !== undefined) {
@@ -12734,18 +12857,69 @@ export class SessionStore {
                     agent: record.agent
                 });
             }
+
+            // W1/C2 — THE CAS TOKEN MOVES WITH THE ARRAY, in this same synchronous block and
+            // BEFORE the first `await` below. A guarded commit that captured the previous
+            // counter therefore observes THIS write immediately, even while its save is
+            // pending (the API revision cannot: it is bumped only after `persistOrThrow`).
+            generation = this.advanceTranscriptGeneration(session, threadId);
         } catch (error) {
             // Unreachable for validation (already checked) or an unknown id (already
             // resolved). The one live case is the runtime's own running refusal — a
             // run that started between the check above and this call — so the
             // caller's 409 stays honest instead of becoming a 500.
-            throw new SessionError(409, messageOf(error));
+            throw new SessionError(409, messageOf(error), 'thread-running');
         }
+
+        // Fingerprint of the value INSTALLED by this write, used only by a rollback-capable
+        // caller: if a compaction (a write that never touches this counter) lands while the
+        // save is pending, the diff below sees it and refuses to roll over it.
+        const appliedFingerprint = rollback
+            ? digestMemoryValue(session.harness.threadMessages(threadId))
+            : undefined;
 
         session.core = session.harness.snapshot();
         session.updatedAt = Date.now();
 
-        await this.persistOrThrow();
+        try {
+            await this.persistOrThrow();
+        } catch (error) {
+            // W1/C2 — ROLLBACK FOR THE REGENERATE COMMIT. The stream's error frame promises the
+            // transcript was not changed; without this the array stayed replaced after a failed
+            // save. The restore is attempted ONLY while this write is still the live value:
+            // a later store write advanced the counter (its own memory is the truth), and a
+            // bypass writer (compaction) changed the digest. In both cases the newer value
+            // wins and nothing is rolled over.
+            if (
+                rollback &&
+                previousMessages !== undefined &&
+                this.transcriptGenerationOf(session, threadId) === generation &&
+                appliedFingerprint !== undefined &&
+                digestMemoryValue(session.harness.threadMessages(threadId)) === appliedFingerprint
+            ) {
+                try {
+                    session.harness.setThreadMessages(threadId, previousMessages);
+
+                    if (previousInvalid === undefined) session.invalidThreads.delete(threadId);
+                    else session.invalidThreads.set(threadId, previousInvalid);
+
+                    session.core = session.harness.snapshot();
+                    session.updatedAt = previousUpdatedAt;
+                    // The memory is the pre-write value again, so the generation it exposes is
+                    // the pre-write generation: a concurrent guarded write captured before this
+                    // attempt must not be refused by a write that never happened.
+                    this.restoreTranscriptGeneration(session, threadId, generationBefore);
+                } catch {
+                    // Best effort by contract: the runtime can refuse the restore (a run that
+                    // started while the save was pending). Leaving the applied value is the
+                    // honest fallback — the route still reports the save failure and a client
+                    // re-reads canonical state.
+                }
+            }
+
+            throw error;
+        }
+
         this.publish(session, { type: 'snapshot', session: this.snapshot(session) });
 
         // T16: the transcript's counts/revision moved (valid draft or unreadable raw), which is
@@ -12753,10 +12927,196 @@ export class SessionStore {
         // editor re-pages the messages route instead of receiving them.
         this.notifyStream({ kind: 'transcript.updated', sessionId: session.id, threadId, at: Date.now() });
 
+        // W1/C2: read synchronously after the signal THIS write just emitted, so `done.revision`
+        // names the counter value this write produced. Without an accessor the result keeps its
+        // historical shape (the PUT receipt reads the hub itself).
+        const revision = options?.revisionOf?.();
+
         return {
             session: this.snapshot(session),
-            transcript: this.threadTranscript(id, threadId)
+            transcript: this.threadTranscript(id, threadId),
+            ...(revision === undefined ? {} : { revision })
         };
+    }
+
+    // REGENERATE (W1/C2): replace exactly ONE assistant transcript entry, guarded by the
+    // live transcript state the generation was started from.
+    //
+    // WHY THIS IS A STORE OPERATION AND NOT A CHECK IN THE ROUTE:
+    // the regenerate route streams for as long as the model takes, so its "read the
+    // transcript, generate, write" sequence has a real gap. A check performed by the
+    // route before this call would be a check-then-await-then-write race: a concurrent
+    // transcript write can land in that gap and the generation would overwrite it. This
+    // method resolves the target entry, compares, builds the next array and calls the
+    // existing write path with NO `await` in between — JavaScript cannot interleave
+    // another request's mutation across that synchronous run — so the comparison is
+    // immediately before the apply.
+    //
+    // THREE GUARDS, because one is not enough:
+    //   1. the hub's transcript revision (`expectedRevision`) — the public optimistic
+    //      counter a client can read. It is bumped only AFTER a write is durable, so it
+    //      cannot see a write whose save is still pending;
+    //   2. the store-owned in-memory GENERATION (`expectedGeneration`) — advanced
+    //      synchronously with every store transcript apply, which is what closes that
+    //      pending-persistence window (and is the only guard that does so in worker mode);
+    //   3. the transcript FINGERPRINT (`expectedFingerprint`) — a canonical digest of the
+    //      live messages, which also catches a write that bypasses the store (the
+    //      compaction plugin's `replaceMessages`).
+    // All three are read synchronously after the last await and compared before the apply.
+    //
+    // IT DELEGATES TO `updateThreadTranscript` ON PURPOSE. That is the ONE durable
+    // transcript write: it validates through `readHarnessMessages`, refuses a running
+    // conversation, replaces the live array in place, advances the generation in the
+    // same block, persists before returning, publishes `transcript.updated`, and (when
+    // asked) rolls the array back on a failed save. Re-implementing any of that here
+    // would create a second writer whose semantics could drift. The next array is a copy
+    // with ONE index replaced; every later entry is PRESERVED BY VALUE AND ID after
+    // `readHarnessMessages` normalizes the whole document, not by object identity (the
+    // reader builds fresh entry objects).
+    //
+    // WHAT THE CALLER MUST HAVE ALREADY DECIDED (the route does these before streaming):
+    //   - the target is an assistant entry with no tool calls (regenerating a
+    //     tool-calling turn alone would break the call/result pairing);
+    //   - the conversation is not running (re-checked here and again by the write path);
+    //   - the replacement preserves the target's `messageId` and its `false` flags.
+    //
+    // ERRORS: 404 unknown session/thread/message, 409 running conversation
+    // (`thread-running`), a stale revision/generation/digest (`transcript-conflict`) or a
+    // harness without the transcript write (`transcript-unsupported`), 422 a target that
+    // stopped being a tool-free assistant entry (`transcript-unsupported`). The route maps
+    // the code onto its SSE error frame; every refusal happens before any mutation.
+    async replaceThreadTranscriptEntry(
+        id: string,
+        threadId: string,
+        write: {
+            /** The stable address (`messageId`) the caller resolved before generating. */
+            messageId: string;
+            /** The complete replacement entry, identity flags included. */
+            replacement: HarnessMessage;
+            /** The hub transcript revision captured BEFORE generation started. */
+            expectedRevision: number;
+            /** The in-memory transcript generation captured BEFORE generation started. */
+            expectedGeneration: number;
+            /** The canonical transcript digest captured BEFORE generation started. */
+            expectedFingerprint: string;
+            /** The live revision accessor (the API event hub's `transcript` counter). */
+            revisionOf: () => number;
+        }
+    ): Promise<UpdateThreadTranscriptResult> {
+        const session = this.require(id);
+
+        if (!this.transcriptSupported(session)) {
+            throw new SessionError(
+                409,
+                `This session's harness does not support replacing a thread transcript.`,
+                'transcript-unsupported'
+            );
+        }
+
+        const record = session.harness.thread(threadId);
+
+        if (record === undefined) {
+            throw new SessionError(404, `Unknown thread "${threadId}".`);
+        }
+
+        // The same live-work gate the whole-document write applies. It is repeated here
+        // so the streaming caller can report `thread-running` as its own code instead of
+        // the write path's generic 409 sentence.
+        if (record.status === 'running' || session.lanes.get(threadId)?.active !== undefined) {
+            throw new SessionError(
+                409,
+                `Thread "${threadId}" is running; stop it before regenerating a message.`,
+                'thread-running'
+            );
+        }
+
+        // ONE synchronous read of the LIVE transcript, never the snapshot the generation was
+        // started from. It feeds both the CAS digest and the target lookup, so the two can
+        // never disagree about which document they described.
+        const messages = session.harness.threadMessages(threadId);
+
+        // THE CAS. Synchronous, immediately before the write path applies the value; the
+        // revision is checked first so the public optimistic-lock message keeps its exact
+        // wording, then the two in-memory guards close the window that counter cannot see.
+        const currentRevision = write.revisionOf();
+
+        if (currentRevision !== write.expectedRevision) {
+            throw new SessionError(
+                409,
+                `This transcript is at revision ${currentRevision}; the regeneration expected ${write.expectedRevision}. Re-read before regenerating.`,
+                'transcript-conflict'
+            );
+        }
+
+        // W1/C2 — THE IN-MEMORY GENERATION. A store write that already applied its array
+        // but is still awaiting persistence bumped this counter synchronously; comparing it
+        // here (no await since the capture) makes that write win instead of being overwritten.
+        const currentGeneration = this.transcriptGenerationOf(session, threadId);
+
+        if (currentGeneration !== write.expectedGeneration) {
+            throw new SessionError(
+                409,
+                `This transcript changed during the regeneration (generation ${currentGeneration}, expected ${write.expectedGeneration}). Re-read before regenerating.`,
+                'transcript-conflict'
+            );
+        }
+
+        // W1/C2 — THE FINGERPRINT. The generation only moves for store-owned writes; a
+        // compaction writes through the harness directly, so the canonical digest is the
+        // one check that observes it. Same synchronous read as the target lookup below.
+        const currentFingerprint = digestMemoryValue(messages);
+
+        if (currentFingerprint !== write.expectedFingerprint) {
+            throw new SessionError(
+                409,
+                `This transcript changed during the regeneration; re-read before regenerating.`,
+                'transcript-conflict'
+            );
+        }
+
+        // The transcript this commit will replace is the one all three guards just approved,
+        // so a concurrent write is reported as a conflict above instead of as a missing or
+        // reshaped target below.
+        const index = messages.findIndex((entry) => entry.messageId === write.messageId);
+
+        if (index === -1) {
+            throw new SessionError(404, `Unknown message "${write.messageId}" in session "${id}".`);
+        }
+
+        const target = messages[index];
+
+        // The route enforced both rules before streaming; re-checking here closes the
+        // window where a direct runtime edit (one that moves no counter this store owns)
+        // could have changed the entry. A refusal is still no mutation. The code is the
+        // honest remedy: the transcript's SHAPE is unsupported, not its revision.
+        if (target.role !== 'assistant') {
+            throw new SessionError(
+                422,
+                `Message "${write.messageId}" is not an assistant message; only an assistant entry can be regenerated.`,
+                'transcript-unsupported'
+            );
+        }
+
+        if ((target.toolCalls?.length ?? 0) > 0) {
+            throw new SessionError(
+                422,
+                `Message "${write.messageId}" has tool calls; regenerating it alone would break tool pairing.`,
+                'transcript-unsupported'
+            );
+        }
+
+        // One copy, one replaced index. No `await` between the checks above and this call:
+        // `updateThreadTranscript` performs its validation and `setThreadMessages` in the
+        // synchronous prefix of its async body, before its own first `await`. The rollback
+        // option is what lets the route's `error` frame honestly say nothing was written,
+        // and `revisionOf` returns the counter value THIS write lands at.
+        const next = messages.slice();
+        next[index] = write.replacement;
+
+        return this.updateThreadTranscript(id, threadId, next, {
+            rollbackOnPersistFailure: true,
+            revisionOf: write.revisionOf
+        });
     }
 
     // Rows in `session.turns` that still describe queued/running work for one of the

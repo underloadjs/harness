@@ -165,6 +165,9 @@ import type {
     PluginSummary,
     ProviderDefaults,
     QueuedTaskPage,
+    // W1: the regenerate request body and the ONE SSE frame union the route emits.
+    RegenerateStreamFrame,
+    RegenerateThreadMessageRequest,
     ResetSessionResult,
     ServiceCapabilities,
     ServiceInfo,
@@ -206,7 +209,7 @@ import type {
     UsageByThread
 } from '../engine/shared/harness-api';
 import type { StreamResourceKind, WsUpdateKind } from '../engine/shared/harness-stream';
-import type { HarnessAttachment, HarnessMessage } from '../engine/harness';
+import type { HarnessAssistantMessage, HarnessAttachment, HarnessMessage } from '../engine/harness';
 // T5 (R2/R3): the plugin catalogue types (domain models, re-exported by the library root) and
 // the status-carrying error the settings store throws at the write edge.
 import type { HarnessPluginMetadata, HarnessPluginSettingDescriptor } from '../engine/harness';
@@ -256,7 +259,7 @@ import type { ContextBlock, TurnSection } from '../engine/shared/turn-display';
 // prefix subresource reports the LIVE band (what the next turn sends), so the dispatcher reads it
 // through the same seam the server's write goes through — never by re-deriving it from the stored
 // maps, which would let the read and the write disagree after a runtime refusal.
-import { agentPrefixOf, readHarnessMessages, THREAD_AGENT_PREFIX } from '../engine/core';
+import { agentPrefixOf, createThreadAgent, readHarnessMessages, THREAD_AGENT_PREFIX } from '../engine/core';
 // The rank vocabulary is the one authority scale: the PATCH edge names the same letters the
 // store validator accepts, so a client never has to hold two spellings.
 import { AGENT_RANKS } from '../engine/types';
@@ -278,6 +281,9 @@ import { HttpError, capabilityDenied } from './api-errors';
 import { HARNESS_RUNTIME_EPOCH, createHarnessEventHub, resourceKeyOf } from './api-events';
 import type { HarnessEventHub } from './api-events';
 import { decodeCursor, encodeCursor, pageMeta, resolveLimit, slicePage } from './api-paging';
+// W1: the pure half of the regenerate route — the prefix projection, the identity-preserving
+// replacement builder, and the total engine-error mapper (see ./regenerate.ts).
+import { projectRegeneratePrefix, regenerateErrorOf, regenerateReplacementOf } from './regenerate';
 import {
     agentModelsOf,
     agentProfileOf,
@@ -430,8 +436,19 @@ export type HarnessApiRequest = {
     bootstrapRoot?: boolean;
 };
 
-/** Push a stream item to the client (the realtime transport's writer; REST routes never stream). */
-export type HarnessApiEmit = (item: SessionStreamItem | SessionViewStreamItem) => void | Promise<void>;
+/**
+ * Push a stream item to the client.
+ *
+ * Two families share this writer: the realtime transport's store frames
+ * (`SessionStreamItem` / `SessionViewStreamItem`) and, since W1, the ONE REST route that
+ * streams — `POST .../regenerate` emits `RegenerateStreamFrame` objects down the same
+ * `createHarnessSseResponse` path (./service.ts). The writer JSON-encodes whatever it is
+ * handed, so widening the union is the whole integration; every consumer that only knows
+ * the store frames can keep ignoring the extra arm.
+ */
+export type HarnessApiEmit = (
+    item: SessionStreamItem | SessionViewStreamItem | RegenerateStreamFrame
+) => void | Promise<void>;
 
 /** A stream that has already passed validation (a status line may already be sent). */
 export type HarnessApiStream = (emit: HarnessApiEmit, signal: AbortSignal) => Promise<void>;
@@ -5621,6 +5638,322 @@ export const createHarnessApi = ({
         return json(200, receipt, revision);
     };
 
+    // ---- regenerate -------------------------------------------------------------
+
+    // W1: regenerate ONE assistant transcript entry, in place, from the prefix before it.
+    //
+    // WHAT THIS ROUTE IS, EXACTLY:
+    //   - a coordinator-side PREVIEW generation. It builds a HISTORY-FREE sibling brain of
+    //     the conversation's registered agent (`record.harness.agents[thread.agent]`, see
+    //     `createThreadAgent` in ../engine/core/thread.ts), overrides the model for this
+    //     one generation when the body names one, and calls the public `Agent.turn` with
+    //     `{ transcript: prefix, tools: [], signal }`. `transcript` replaces the request's
+    //     message list for THIS request only, which is how "only the prefix is model
+    //     context" is enforced without touching the source conversation. The sibling is
+    //     born from the owner's configuration (model, transport, retry, instructions,
+    //     prefix) with an EMPTY conversation, so it never materializes the owner's full
+    //     history — `Agent.fork()` did, and the 8 MiB fork-history cap made a large thread
+    //     with a small prefix fail for no reason. It commits its answer to its own detached
+    //     history and creates no harness branch record, so the source thread is untouched
+    //     until the final write;
+    //   - not a recorded turn: no `SessionTurn`, no display ops, no journal, no tool loop.
+    //     The brief explicitly rules those out; the one visible effect is the transcript
+    //     entry swap;
+    //   - replace-only: no version history and no delete. An empty answer is an error,
+    //     never a removal of the row.
+    //
+    // VALIDATION HAPPENS BEFORE `kind: 'stream'` IS RETURNED, so these are ordinary JSON
+    // errors with a status:
+    //   - 400 malformed body / unknown field / blank `message_id` / blank `model`;
+    //   - 404 unknown session, thread, or `message_id` in this thread;
+    //   - 409 a running thread, or a deployment that promised worker-lane execution (this
+    //     operation would run the agent on the coordinator and silently violate it);
+    //   - 422 an unreadable transcript, a target that is not an assistant entry, or a
+    //     target with tool calls (regenerating one half of a call/result pair would leave
+    //     the provider an unpairable request).
+    // Everything after that point is a frame, because the status line is already sent:
+    // a retry emits `reset`, a provider failure emits `error`, a concurrent transcript
+    // edit emits `error` with `code: 'transcript-conflict'`, and a consumer disconnect
+    // aborts the turn before the write. The model answer is committed with ONE call to
+    // `store.replaceThreadTranscriptEntry`, whose guards are synchronous directly before
+    // the durable write (see ./sessions.ts): the hub revision, the store's in-memory
+    // transcript generation, and a canonical digest of the live messages. A failed durable
+    // save rolls the in-memory replacement back, so the `error` frame's "nothing was
+    // written" stays true for this operation (the shared PUT keeps its historical
+    // applied-despite-500 behaviour).
+    const postThreadRegenerate: Handler = async (ctx) => {
+        const record = requireSession(ctx.params.session_id);
+        const threadId = ctx.params.thread_id;
+        const body = requireObjectBody<RegenerateThreadMessageRequest>(await ctx.body());
+
+        requireKnownFields(body, ['message_id', 'model']);
+
+        if (typeof body.message_id !== 'string' || body.message_id.trim().length === 0) {
+            throw new HttpError(400, 'A regenerate request requires a non-empty "message_id" string.');
+        }
+
+        if (body.model !== undefined && (typeof body.model !== 'string' || body.model.trim().length === 0)) {
+            throw new HttpError(400, '"model" must be a non-empty string when present.');
+        }
+
+        const thread = requireThread(record, threadId);
+
+        // A thread that exists only in the unreadable map has no live transcript to
+        // address; `requireThread` answers undefined for it without throwing.
+        if (thread === undefined) {
+            throw new HttpError(
+                422,
+                `Thread "${threadId}" has an unreadable transcript; repair it before regenerating a message.`
+            );
+        }
+
+        if (record.invalidThreads.has(threadId)) {
+            throw new HttpError(
+                422,
+                `Thread "${threadId}" has an unreadable transcript; repair it before regenerating a message.`
+            );
+        }
+
+        // Worker-mode isolation is a deployment promise: the store runs every thread body
+        // in a lane worker. A preview generation on the coordinator would break that promise
+        // silently, so refuse instead of falling back (see `SessionStore.workerExecution`).
+        if (store.workerExecution) {
+            throw new HttpError(
+                409,
+                'Regenerating a message requires inline thread execution; this deployment runs threads in worker lanes.'
+            );
+        }
+
+        // The same live-work gate the whole-document transcript PUT applies. A queued run
+        // is allowed (the write lands before it starts, exactly like a PUT), but a running
+        // one owns the transcript and must be stopped first.
+        if (thread.status === 'running' || record.lanes.get(threadId)?.active !== undefined) {
+            throw new HttpError(409, `Thread "${threadId}" is running; stop it before regenerating a message.`);
+        }
+
+        // Resolve the address against the LIVE transcript, matching the read routes: the
+        // target must be an assistant entry with no tool calls. There is deliberately no
+        // fallback to "the last assistant" or to an index.
+        const messages = record.harness.threadMessages(threadId);
+        const targetIndex = messages.findIndex((entry) => entry.messageId === body.message_id);
+
+        if (targetIndex === -1) {
+            throw missing('message', body.message_id, record.id);
+        }
+
+        const target = messages[targetIndex];
+
+        if (target.role !== 'assistant') {
+            throw new HttpError(
+                422,
+                `Message "${body.message_id}" is not an assistant message; only an assistant entry can be regenerated.`
+            );
+        }
+
+        if ((target.toolCalls?.length ?? 0) > 0) {
+            throw new HttpError(
+                422,
+                `Message "${body.message_id}" has tool calls; regenerating it alone would break tool pairing.`
+            );
+        }
+
+        const brain = record.harness.agents[thread.agent];
+
+        if (brain === undefined) {
+            throw new HttpError(
+                422,
+                `Thread "${threadId}" names agent "${thread.agent}", which is not registered in this session.`
+            );
+        }
+
+        // The prefix is a snapshot taken now. If another write changes the transcript
+        // before the generated answer is committed, the guards refuse the write rather than
+        // merging into a document this generation never saw.
+        const prefix = projectRegeneratePrefix(messages.slice(0, targetIndex));
+        const key = threadKey(record.id, threadId);
+        const expectedRevision = events.getRevision('transcript', key);
+        // W1/C2: the revision above lags a write whose durable save is pending, so capture
+        // the store's synchronous in-memory generation and a canonical digest of the live
+        // transcript at the same instant. All three are compared again immediately before
+        // the commit; any mismatch is a `transcript-conflict` with nothing overwritten.
+        const transcriptGuard = store.threadTranscriptGuard(record.id, threadId);
+        const model = body.model === undefined ? undefined : body.model.trim();
+
+        return {
+            kind: 'stream',
+            start: async (emit, signal) => {
+                // The response headers may already be out by the time this runs, so every
+                // refusal from here on is a frame. Re-check the live gate first: the
+                // thread can have started between the handler's check and this call.
+                if (signal.aborted) return;
+
+                const liveThread = record.harness.thread(threadId);
+
+                if (liveThread === undefined || liveThread.status === 'running' || record.lanes.get(threadId)?.active !== undefined) {
+                    await emit({
+                        type: 'error',
+                        error: {
+                            message:
+                                liveThread === undefined
+                                    ? `Unknown thread "${threadId}".`
+                                    : `Thread "${threadId}" is running; stop it before regenerating a message.`,
+                            code: liveThread === undefined ? 'unknown-thread' : 'thread-running'
+                        }
+                    });
+                    return;
+                }
+
+                // W1/C2: a HISTORY-FREE sibling, not `fork()`. `createThreadAgent` builds a
+                // fresh brain from the owner's configuration — same model, transport, retry
+                // policy, instructions and preset prefix — with an EMPTY conversation. The
+                // `transcript` supplied to `turn()` is the whole request context anyway, so
+                // cloning the owner's live history (which `fork()` did, under an 8 MiB cap)
+                // bought nothing and made a large thread with a small prefix fail. No harness
+                // branch record is created: this is a transient preview brain, and its answer
+                // commits to its own throwaway history.
+                let preview: ReturnType<typeof createThreadAgent>;
+
+                try {
+                    preview = createThreadAgent(brain);
+
+                    // The override lives on the preview brain only. No session setting, agent
+                    // profile, or later request observes it.
+                    if (model !== undefined) preview.model(model);
+                } catch (error) {
+                    if (signal.aborted) return;
+
+                    await emit({ type: 'error', error: regenerateErrorOf(error) });
+                    return;
+                }
+
+                let doneMessage: HarnessAssistantMessage | undefined;
+
+                try {
+                    // `tools: []` disables the tool loop for this generation: this route
+                    // never executes tools, and the target was required to be tool-free.
+                    // `turn` THROWS on a failed request (it does not yield `error`), so the
+                    // catch below is the terminal branch; a `retry` event is the runtime
+                    // telling the consumer to discard the failed attempt's deltas.
+                    for await (const event of preview.turn({ transcript: prefix, tools: [], signal })) {
+                        if (signal.aborted) return;
+
+                        if (event.type === 'text') {
+                            await emit({ type: 'delta', delta: event.delta });
+                            continue;
+                        }
+
+                        if (event.type === 'retry') {
+                            // Every delta since the last reset/done belongs to the attempt
+                            // that just failed. The frame union intentionally carries no
+                            // attempt numbers; `reset` is the whole instruction.
+                            await emit({ type: 'reset' });
+                            continue;
+                        }
+
+                        if (event.type === 'done') {
+                            // The `done` payload is the final attempt's complete answer;
+                            // the deltas are only for live painting.
+                            doneMessage = event.message;
+                            continue;
+                        }
+
+                        // `reasoning` deltas and tool-composition `progress` have no frame
+                        // in this union (tools are off, and the done payload carries the
+                        // complete reasoning text). Ignoring them is deliberate.
+                    }
+                } catch (error) {
+                    // A consumer disconnect aborts the turn through `signal`; the run
+                    // throws an abort error, but there is nobody to tell and NOTHING may
+                    // be written. Every other failure is a real frame.
+                    if (signal.aborted) return;
+
+                    await emit({ type: 'error', error: regenerateErrorOf(error) });
+                    return;
+                }
+
+                if (signal.aborted) return;
+
+                if (doneMessage === undefined) {
+                    await emit({
+                        type: 'error',
+                        error: { message: 'The model completed without producing an answer.', code: 'generation-failed' }
+                    });
+                    return;
+                }
+
+                // An empty answer is an ERROR, never a delete: the visible block must not
+                // disappear because the model refused to speak, and the transcript must
+                // stay exactly as it was.
+                if (doneMessage.content.trim().length === 0) {
+                    await emit({
+                        type: 'error',
+                        error: {
+                            message: 'The model returned an empty answer; the transcript was not changed.',
+                            code: 'empty-answer'
+                        }
+                    });
+                    return;
+                }
+
+                const replacement = regenerateReplacementOf(target, doneMessage);
+
+                let committed: Awaited<ReturnType<typeof store.replaceThreadTranscriptEntry>>;
+
+                try {
+                    // ONE durable write, guarded by the revision, generation and digest
+                    // captured before the model call. `replaceThreadTranscriptEntry`
+                    // re-checks all three synchronously immediately before applying, so a
+                    // concurrent write that landed in memory — even one whose persistence
+                    // await is still pending — wins with no overwrite. Its commit path also
+                    // rolls the array back when the durable save fails.
+                    committed = await store.replaceThreadTranscriptEntry(record.id, threadId, {
+                        messageId: body.message_id,
+                        replacement,
+                        expectedRevision,
+                        expectedGeneration: transcriptGuard.generation,
+                        expectedFingerprint: transcriptGuard.fingerprint,
+                        revisionOf: () => events.getRevision('transcript', key)
+                    });
+                } catch (error) {
+                    if (signal.aborted) return;
+
+                    // The store's CAS/running/unsupported refusals are `SessionError`s, not
+                    // `HarnessError`s, so their code is passed explicitly (a 409 with no code
+                    // keeps the historical `transcript-conflict` fallback). An unknown
+                    // failure keeps the engine's own code (or none) and never a 4xx/5xx
+                    // status, because the response status already committed to 200.
+                    const fallbackCode = isInstanceOf(error, SessionError)
+                        ? (error.code ?? (error.status === 409 ? 'transcript-conflict' : undefined))
+                        : undefined;
+
+                    await emit({ type: 'error', error: regenerateErrorOf(error, fallbackCode) });
+                    return;
+                }
+
+                // W1/C2/C6: the conversation ROW is the REST-owned counter for a content
+                // change, exactly as `putTranscript` bumps it after the store write. The
+                // transcript revision itself already moved inside the store's signal.
+                events.bumpRevision('thread', key);
+
+                // W1/C2: the store reads the counter synchronously after THIS write's
+                // signal, so `done.revision` names the revision this write landed at. The
+                // hub fallback covers a harness with no stream observer (a direct store).
+                const revision = committed.revision ?? events.getRevision('transcript', key);
+
+                await emit({
+                    type: 'done',
+                    revision,
+                    message: {
+                        content: doneMessage.content,
+                        ...(doneMessage.reasoning.length === 0 ? {} : { reasoning: doneMessage.reasoning }),
+                        model: doneMessage.model,
+                        ...(doneMessage.usage === undefined ? {} : { usage: doneMessage.usage })
+                    }
+                });
+            }
+        };
+    };
+
     // ---- turns ------------------------------------------------------------------
 
     const getSessionTurns: Handler = (ctx) => {
@@ -6208,6 +6541,9 @@ export const createHarnessApi = ({
         sessionsBySessionIdThreadsByThreadIdTranscript: { GET: getTranscriptMetadata, PUT: putTranscript },
         sessionsBySessionIdThreadsByThreadIdTranscriptMessages: { GET: getTranscriptMessages },
         sessionsBySessionIdThreadsByThreadIdTranscriptDocument: { GET: getTranscriptDocument },
+        // W1: the one REST route that streams. The POST is validation-first; the stream
+        // arm is created by `postThreadRegenerate` and sent through `createHarnessSseResponse`.
+        sessionsBySessionIdThreadsByThreadIdRegenerate: { POST: postThreadRegenerate },
         sessionsBySessionIdTurns: { GET: getSessionTurns },
         sessionsBySessionIdTurnsByTurnId: { GET: getSessionTurn },
         sessionsBySessionIdTurnsByTurnIdDisplay: { GET: getSessionTurnDisplay },
