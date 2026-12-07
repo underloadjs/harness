@@ -59,7 +59,6 @@ export * from './static';
 // the browser client owns the client-facing copy (it keeps `agents` optional so
 // an older server still boots), so exporting both would collide at the root.
 export {
-    MAX_API_BODY_BYTES,
     SERVICE_MOUNT,
     STANDALONE_MOUNT,
     HttpError,

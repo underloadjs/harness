@@ -1,10 +1,10 @@
 // Server-side attachment contract (T3) — queue, persistence, reload, dispatch,
-// validation ordering, and the route-aware body caps.
+// validation ordering, and the unbounded request body.
 //
 // Everything runs offline against a scripted preset and (where durability matters)
 // a REAL database root under the repo-root Temp/ directory. No provider, no
-// network. The body-cap tests use the in-process service adapter and a fake
-// IncomingMessage/ServerResponse so the Node stream cap is exercised without
+// network. The body-size tests use the in-process service adapter and a fake
+// IncomingMessage/ServerResponse so the Node stream reader is exercised without
 // opening a socket.
 //
 // Coverage map (acceptance evidence for R3/R4/R5):
@@ -15,7 +15,7 @@
 //   - malformed, wrong-signature, and oversized attachments are rejected with
 //     400/415/413 BEFORE any turn is created;
 //   - legacy text-only bodies keep their exact old shape (no `attachments` key);
-//   - the ONE submit route gets the 16 MiB body cap; every other route keeps the 1 MB cap.
+//   - request bodies are unbounded; only attachment content limits still refuse a submit.
 //
 // T35 MIGRATION NOTE: `/messages` and the `/api` mount are gone, so a submit is proved on
 // `POST /v1/harness/sessions/{id}/tasks` and its answer is a 202 `TaskReceipt`. A turn read
@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { agent, harness } from '../engine/harness';
 import type { HarnessAttachment, HarnessMessage, HarnessStreamEvent } from '../engine/harness';
-import { MAX_ATTACHMENT_BYTES, MAX_SUBMIT_BODY_BYTES } from '../engine/shared/attachments';
+import { MAX_ATTACHMENT_BYTES } from '../engine/shared/attachments';
 import { createHarnessHandler } from './handler';
 import { createHarnessRegistry } from './harnesses';
 import type { HarnessPreset, RunnerSettings } from './harnesses/types';
@@ -42,7 +42,6 @@ import { SessionError } from './sessions';
 // v2 layout reader (./persistence-test-helpers.ts): this suite pins that attachment bytes reach
 // the persisted session shard, which is a different file than the v1 whole-document state.
 import { readPersistedDocument } from './persistence-test-helpers';
-import { MAX_API_BODY_BYTES, bodyLimitFor } from './api';
 import type { SessionSnapshot } from './protocol';
 // T35: canonical transport — one mount, a 202 receipt for the submit, and one named read per
 // heavy member (turn metadata, attachment bytes). Composition lives in ./canonical-reads.
@@ -655,7 +654,7 @@ describe('attachment validation rejects before mutation', () => {
 });
 
 // ---------------------------------------------------------------------------
-// HTTP contract and the route-aware body cap
+// HTTP contract and request-body reading
 // ---------------------------------------------------------------------------
 
 describe('submit routes over HTTP', () => {
@@ -794,65 +793,13 @@ describe('submit routes over HTTP', () => {
     });
 });
 
-describe('route body caps', () => {
-    it('gives ONLY the canonical submit route the 16 MiB cap', () => {
-        // T13: one mount, one submit route. `/messages` is gone from the surface, so the
-        // clip-sized cap belongs to `POST /v1/harness/sessions/{id}/tasks` alone.
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/tasks', '/v1/harness')).toBe(
-            MAX_SUBMIT_BODY_BYTES
-        );
-
-        // A retired path shape keeps the ordinary cap: it is not a submit any more, it is an
-        // unknown route (routing answers 404; the cap never gets to matter).
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/messages', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-
-        // Everything else keeps the legacy 1 MB cap, including siblings and GET.
-        expect(bodyLimitFor('POST', '/v1/harness/models', '/v1/harness')).toBe(MAX_API_BODY_BYTES);
-        expect(bodyLimitFor('POST', '/v1/harness/sessions', '/v1/harness')).toBe(MAX_API_BODY_BYTES);
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/reset', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-        expect(bodyLimitFor('GET', '/v1/harness/sessions/abc/tasks', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-
-        // The cap is computed from the MOUNT-RELATIVE path, so it follows the path shape and
-        // not the prefix: an unknown stale prefix still classifies by shape, and routing is
-        // what refuses it. A sibling of the submit is not a submit.
-        expect(bodyLimitFor('POST', '/api/sessions/abc/tasks', '/api')).toBe(MAX_SUBMIT_BODY_BYTES);
-        expect(bodyLimitFor('POST', '/api/sessions/abc/tasks/extra', '/api')).toBe(MAX_API_BODY_BYTES);
-    });
-
-    it('enforces the submit cap and the legacy cap in the service adapter', async () => {
-        const runtime = runtimeOf(recordingPreset('media', []));
-
-        const submit = await callService(runtime, 'POST', '/v1/harness/sessions/abc/tasks', {
-            body: {},
-            headers: { 'content-length': String(MAX_SUBMIT_BODY_BYTES + 1) }
-        });
-        expect(submit).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${MAX_SUBMIT_BODY_BYTES} bytes.` } }
-        });
-
-        const general = await callService(runtime, 'POST', '/v1/harness/models', {
-            body: {},
-            headers: { 'content-length': String(MAX_API_BODY_BYTES + 1) }
-        });
-        expect(general).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${MAX_API_BODY_BYTES} bytes.` } }
-        });
-    });
-
-    it('streams a >1 MB submit body through the Node adapter but still caps it at 16 MiB', async () => {
+describe('request body size', () => {
+    it('streams a >1 MB submit body through the Node adapter with no upper bound', async () => {
         const runtime = runtimeOf(recordingPreset('media', []));
         const session = await createSession(runtime, 'media');
         const call = callOf(runtime);
 
-        // ~1.2 MiB decoded → ~1.6 MB JSON: above the legacy 1 MB cap, below 16 MiB.
+        // ~1.2 MiB decoded → ~1.6 MB JSON: above the retired 1 MB ordinary-route cap.
         const large = imageAttachment({
             size: 1_200_000,
             data: pngData(1_200_000)
@@ -877,33 +824,23 @@ describe('route body caps', () => {
             attachments: [descriptorOf(large)]
         });
 
-        // One byte over the submit cap is refused while streaming (the request
-        // body is not buffered first).
-        const oversized = await runNodeHandler(
+        // The retired 16 MiB submit cap no longer answers 413 before parsing: a 17 MB stream
+        // reaches the JSON parser, and its 400 is the proof the transport accepted every byte.
+        const overOldCap = await runNodeHandler(
             runtime,
             'POST',
             `/v1/harness/sessions/${session.id}/tasks`,
-            [Buffer.alloc(MAX_SUBMIT_BODY_BYTES + 1, 0x20)]
+            [Buffer.alloc(17_000_000, 0x20)]
         );
-        expect(oversized).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${MAX_SUBMIT_BODY_BYTES} bytes.` } }
-        });
-
-        // A non-submit route keeps the old 1 MB streamed cap.
-        const general = await runNodeHandler(runtime, 'POST', '/v1/harness/models', [
-            Buffer.alloc(MAX_API_BODY_BYTES + 1, 0x20)
-        ]);
-        expect(general).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${MAX_API_BODY_BYTES} bytes.` } }
+        expect(overOldCap).toEqual({
+            status: 400,
+            body: { error: { message: 'The request body must be valid JSON.' } }
         });
 
         // T13: a stale prefix is not mounted, and the Node adapter goes further than the
         // dispatcher — it does not answer at all, leaving the request to the host app (the
         // fake response above therefore records no status write). The in-process dispatcher
-        // is what answers 404 and NAMES the canonical root (see the service-adapter case in
-        // `enforces the submit cap...`, and ./transcript.test.ts for the 404 body).
+        // is what answers 404 and NAMES the canonical root (see ./transcript.test.ts).
         const stale = await runNodeHandler(runtime, 'POST', `/api/sessions/${session.id}/tasks`, [
             Buffer.from(JSON.stringify({ input: 'stale' }))
         ]);
@@ -911,5 +848,16 @@ describe('route body caps', () => {
         expect(stale.status).toBe(0);
         expect(stale.body).toBeUndefined();
         expect(runtime.store.get(session.id).turns.map((turn) => turn.prompt)).not.toContain('stale');
+    });
+
+    it('ignores content-length in the service adapter', async () => {
+        const runtime = runtimeOf(recordingPreset('media', []));
+        const session = await createSession(runtime, 'media');
+
+        const submit = await callService(runtime, 'POST', `/v1/harness/sessions/${session.id}/tasks`, {
+            body: { input: 'x'.repeat(2_000) },
+            headers: { 'content-length': String(17_000_000) }
+        });
+        expect(submit.status).toBe(202);
     });
 });

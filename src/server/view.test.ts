@@ -930,35 +930,6 @@ describe('the canonical session surface (R3)', () => {
         expect(JSON.stringify(frames)).not.toContain('"events"');
     });
 
-    it('gives the canonical submit the attachment body bound and nothing else does', async () => {
-        const { MAX_SUBMIT_BODY_BYTES } = await import('../engine/shared/attachments');
-        const { MAX_API_BODY_BYTES, bodyLimitFor } = await import('./api');
-
-        // The one submit route, on the one mount.
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/tasks', '/v1/harness')).toBe(
-            MAX_SUBMIT_BODY_BYTES
-        );
-
-        // Every sibling and every other verb keeps the legacy cap.
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/cancel', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-        expect(bodyLimitFor('GET', '/v1/harness/sessions/abc/tasks', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/messages', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-        expect(bodyLimitFor('POST', '/v1/harness/sessions/abc/turns/x/steps/0', '/v1/harness')).toBe(
-            MAX_API_BODY_BYTES
-        );
-
-        // `bodyLimitFor` classifies the MOUNT-RELATIVE path, so the same submit shape under a
-        // stale prefix still classifies as a submit — that prefix is refused by ROUTING
-        // (`dispatch` answers 404 and names the canonical root), never by a different cap.
-        expect(bodyLimitFor('POST', '/api/sessions/abc/tasks', '/api')).toBe(MAX_SUBMIT_BODY_BYTES);
-    });
-
     // -----------------------------------------------------------------------
     // The ONE context bar (T10): metadata-only segments on the wire, and one click
     // for the EXACT recorded bytes of any segment (R6/R8).

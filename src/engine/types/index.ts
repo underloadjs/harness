@@ -62,9 +62,9 @@ export type HarnessAttachment = {
 // TWO profiles exist because the two sources of bytes have different trust and
 // different transport paths, and they must not be conflated:
 //
-//   UPLOAD   — a browser composer / HTTP submit. Public input: bounded hard,
-//              because the base64 arrives inside a JSON request body that the
-//              server has to buffer (`MAX_SUBMIT_BODY_BYTES`).
+//   UPLOAD   — a browser composer / HTTP submit. Public input: bounded per file
+//              and per turn, because the base64 arrives inside a JSON request
+//              body the server reads to the end.
 //   DOWNLOAD — bytes this process fetched itself through the `download` tool.
 //              Trusted-side, streamed and capped at the source, and it never
 //              enters a submit body, so a single file may be five times larger.

@@ -45,9 +45,9 @@
 //   - `null` is meaningful in exactly three places, each stated below: `title`,
 //     `agent_models[...]`-free session fields (`title: null` clears), and `settings.*` on
 //     `/config` (reset to the shipped default);
-//   - byte bounds live in the adapters, which call `bodyLimitFor` so one route cannot get a
-//     different cap per mount: 1 MB everywhere, the shared 16 MiB submit cap on
-//     `POST /sessions/:id/tasks` only (raw base64 rides inside that JSON body).
+//   - the request body has NO byte-size bound: the adapters read whatever arrives and only
+//     JSON validity is checked. Content bounds (task input characters, attachment bytes) are
+//     separate values enforced by the routes that own them, not by the transport.
 //
 // STATUS POLICY
 // -------------
@@ -244,7 +244,6 @@ import { HarnessRegistryError, requirePrefixTurns } from './harnesses/registry';
 import { AgentStateError } from './harnesses/agent-state';
 import type { AgentProfilePatch } from './harnesses/agent-state';
 import { writeHarnessAgentRecords } from './persistence';
-import { MAX_SUBMIT_BODY_BYTES } from '../engine/shared/attachments';
 import { SessionError, SessionStore, recordedStreamText, validateAttachmentsForSubmit, validateBindingRank } from './sessions';
 import type { EnqueuedTask, SessionRecord, ThreadLaneInfo } from './sessions';
 // R7 (T4b): the display-route inclusion stamp writes the bar's own field, so it is typed with the
@@ -333,11 +332,6 @@ import type { ReadContext } from './api-reads';
 // ---------------------------------------------------------------------------
 // Constants kept for the adapters (./handler.ts, ./service.ts, ./index.ts)
 // ---------------------------------------------------------------------------
-
-const MAX_BODY_BYTES = 1_000_000;
-
-/** The body cap every route except the submit route uses. */
-export const MAX_API_BODY_BYTES = MAX_BODY_BYTES;
 
 // T13 removed the second mount: standalone and service deployments serve the SAME
 // canonical root. Both names stay exported (an adapter imports one of them by name today),
@@ -809,24 +803,6 @@ const relativeSegments = (pathname: string, mount: string): string[] | undefined
                 return segment;
             }
         });
-};
-
-/**
- * Maximum bytes for one request body, per route. Only the submit route carries raw base64
- * media inside JSON, so only it gets the shared 16 MiB cap; every other route keeps 1 MB.
- * Both adapters MUST call this before reading a body so a route cannot get a different bound
- * per mount.
- */
-export const bodyLimitFor = (method: string, pathname: string, mount: string): number => {
-    if (method.toUpperCase() !== 'POST') return MAX_BODY_BYTES;
-
-    const segments = relativeSegments(pathname, mount);
-
-    if (segments !== undefined && segments.length === 3 && segments[0] === 'sessions' && segments[2] === 'tasks') {
-        return MAX_SUBMIT_BODY_BYTES;
-    }
-
-    return MAX_BODY_BYTES;
 };
 
 // ---------------------------------------------------------------------------

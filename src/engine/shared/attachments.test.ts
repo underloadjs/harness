@@ -19,7 +19,6 @@ import {
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS_PER_TURN,
     MAX_DOWNLOAD_ATTACHMENT_BYTES,
-    MAX_SUBMIT_BODY_BYTES,
     MAX_TOTAL_ATTACHMENT_BYTES,
     UPLOAD_ATTACHMENT_LIMITS,
     attachmentKindOfMime,
@@ -69,7 +68,6 @@ describe('constants', () => {
         expect(MAX_ATTACHMENTS_PER_TURN).toBe(4);
         expect(MAX_ATTACHMENT_BYTES).toBe(4 * 1024 * 1024);
         expect(MAX_TOTAL_ATTACHMENT_BYTES).toBe(8 * 1024 * 1024);
-        expect(MAX_SUBMIT_BODY_BYTES).toBe(16 * 1024 * 1024);
         expect(MAX_DOWNLOAD_ATTACHMENT_BYTES).toBe(20 * 1024 * 1024);
     });
 

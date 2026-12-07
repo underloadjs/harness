@@ -11,8 +11,8 @@
 // What is proven here and what is not:
 //   PROVEN: the loader's new upgrade tier reaches an endpoint-declared `upgrade`, the handshake and
 //   subprotocol negotiation work through a third-party client, the broker lives in the root-keyed
-//   runtime the gateway already uses, and the loader's `body: 'raw'` mode enforces the route cap
-//   instead of pre-buffering (the 413 case) while normal REST keeps working.
+//   runtime the gateway already uses, and the loader's `body: 'raw'` mode reads the body without a
+//   byte cap instead of pre-buffering, while normal REST keeps working.
 //   NOT PROVEN (and asserted as the interim contract instead): `unknown_resource` for a session id
 //   the store does not know. The store owner (T13) has not exposed `streamExists`/`hasSession` yet,
 //   so `src/server/stream/mount.ts` accepts the id rather than guessing — the expectation below
@@ -655,23 +655,23 @@ describeService('gateway-mounted update stream', () => {
         expect(body.error?.message).toContain('WebSocket upgrade');
     });
 
-    it('enforces the route body cap while streaming (loader body: raw) and leaves REST working', async () => {
+    it('reads an over-1MB body while streaming (loader body: raw) and leaves REST working', async () => {
         const health = await fetch(`${base}/v1/harness/health`);
         expect(health.status).toBe(200);
 
-        // 1 MB is the cap for a non-submit route. Over it must be 413 — and that only happens if the
-        // loader skipped its own pre-parse, because the pre-parse would accept the body first.
+        // There is no body cap: a >1 MB PATCH is read by the raw reader and reaches the
+        // dispatcher, which rejects the unknown field on its own merits (400, not 413).
         const oversized = await fetch(`${base}/v1/harness/config`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ note: 'x'.repeat(1_000_001) })
         });
 
-        expect(oversized.status).toBe(413);
+        expect(oversized.status).toBe(400);
         const rejected = (await oversized.json()) as { error?: { message?: string } };
-        expect(rejected.error?.message).toContain('1000000');
+        expect(rejected.error?.message).toContain('Unknown field "note"');
 
-        // Under the cap, the raw reader parses and the dispatcher answers on its own merits.
+        // A legal body still parses and the dispatcher answers on its own merits.
         const accepted = await fetch(`${base}/v1/harness/config`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },

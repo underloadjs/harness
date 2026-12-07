@@ -9325,13 +9325,13 @@ arrays, and primitives are `400`. An execution body is a wrapper object and
 (`src/server/api.ts:2579-2583`). CORRECTED IN PLACE 2026-11-11: this paragraph used to
 say `POST /tools/:name` *requires* a `parameters` property, "so an empty body cannot run
 a tool" — that was the deleted route's rule. An unknown tool name is `404` whatever the
-body looks like. Bounds: the Node adapter stops a streamed body over
-1,000,000 bytes with `413` (`MAX_API_BODY_BYTES`, `src/server/api.ts:312-315`); the
-service adapter checks declared `content-length`
-and the serialized parsed body before dispatch. The service loader parses JSON
-before the endpoint runs, so it cannot prevent that upstream allocation and a
-parse failure arrives as `{}` — a documented residual, not something this package
-can fix.
+body looks like. Bounds: there is NO request-body byte cap. The Node adapter
+reads the stream to its end and parses it (`readJson`, `src/server/handler.ts`);
+the service adapter does the same (`readJsonBody`, `src/server/service.ts`).
+Content bounds (task input characters, attachment bytes) live on the routes that
+own them. The service loader parses JSON before the endpoint runs, so it cannot
+prevent that upstream allocation and a parse failure arrives as `{}` — a
+documented residual, not something this package can fix.
 
 **R13: the manual route validates and bounds like the model path.**
 

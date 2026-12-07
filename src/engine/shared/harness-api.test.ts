@@ -210,8 +210,7 @@ describe('harness contract route tables', () => {
 describe('harness contract published numbers', () => {
     it('publishes the exact ServiceLimits block from the boot document', () => {
         expect(HARNESS_SERVICE_LIMITS).toEqual({
-            body_bytes: 1000000,
-            submit_body_bytes: 16777216,
+            // No body_bytes/submit_body_bytes: request bodies have no byte-size cap.
             input_chars: 200000,
             pending_tasks: 100,
             thread_records: 256,

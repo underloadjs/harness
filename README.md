@@ -4998,7 +4998,7 @@ create sessions and drive tools, so use this only on a trusted network.
     "harness_definition_writes": true, "agent_writes": true, "persistent_threads": true
   },
   "limits": {
-    "body_bytes": 1000000, "submit_body_bytes": 16777216, "input_chars": 200000,
+    "input_chars": 200000,
     "pending_tasks": 100, "thread_records": 256, "attachments_per_turn": 4,
     "attachment_bytes": 4194304, "total_attachment_bytes": 8388608,
     "result_references": 16, "pending_actions": 10, "steer_records": 64,
@@ -5048,11 +5048,9 @@ cancellable must wire its own abort from `context.req.raw.signal` and pass it in
 one line is what decides whether a disconnect stops a run or only stops a socket. The
 other thing the loader does quietly is pre-parse a JSON body with no cap, which is why
 `src/server/endpoint/harness/service-route.ts` declares `body: 'raw'`: the endpoint then
-streams the body through the route-aware cap in `bodyLimitFor` (`src/server/api.ts:744`)
-— **16 MiB** (`MAX_SUBMIT_BODY_BYTES`) for `POST /v1/harness/sessions/:id/tasks`, the one
-route that carries base64 attachments, and **1,000,000 bytes** (`MAX_API_BODY_BYTES`) for
-every other route — rejecting an over-sized payload before the whole thing is in memory.
-Pinned by `src/server/sse-writer.test.ts`.
+reads the body itself, with **no byte-size cap** — it only rejects a payload that is not
+valid JSON, after the stream ends and the single parse runs. Pinned by
+`src/server/sse-writer.test.ts`.
 
 ### Persistence (`DATABASE_ROOT`)
 
@@ -5726,13 +5724,12 @@ created against another endpoint cannot exfiltrate the server credential.
 **Body policy and bounds.** Action endpoints that read a body require a JSON
 *object* (`null`, arrays, and primitives are `400`). A direct tool call must carry
 a `parameters` property (`{ "parameters": {} }` is a valid argument-less call), so
-an empty body cannot execute a tool. The Node adapter rejects a streamed body over
-1,000,000 bytes with `413`. The service adapter additionally rejects a declared
-`content-length` and a serialized parsed body over the same cap before dispatch —
-but the service loader parses JSON *before* the endpoint runs, so it cannot
-prevent that upstream allocation, and a malformed body arrives as `{}`. That
-residual is documented in `src/server/service.ts`; fixing it belongs in the loader,
-not in this package.
+an empty body cannot execute a tool. There is NO request-body byte cap: the Node
+adapter reads the stream to its end, and the service adapter does the same for the
+unparsed `body: 'raw'` stream. The service loader parses JSON *before* the endpoint
+runs when an older host ignores that mode, so it cannot prevent that upstream
+allocation, and a malformed body arrives as `{}`. That residual is documented in
+`src/server/service.ts`; fixing it belongs in the loader, not in this package.
 
 **Sessions and reloads.** The server, not the browser, owns the transcript. Each
 task is a turn with stable `id`/`index`, and every streamed event names its turn

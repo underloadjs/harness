@@ -2,7 +2,7 @@
 # Underload Harness - REST + WebSocket contract
 #
 # Codegrounded sources this document is read off (it describes the build, not a wish):
-#   src/server/api.ts        - route dispatcher, envelopes, field allowlists, status codes, body caps
+#   src/server/api.ts        - route dispatcher, envelopes, field allowlists, status codes
 #   src/server/protocol.ts   - wire types (session, turn, thread, tool, model, transcript, action)
 #   src/server/sessions.ts   - store semantics, queue, threads, transcripts, pending actions, limits
 #   src/server/config.ts     - provider defaults, credential rule, runtime configuration
@@ -130,8 +130,8 @@ info:
 
 
     LIMITS (the same numbers travel to a client in `GET /v1/harness`, so they are contract, not
-    folklore). Request body 1,000,000 bytes; a task submit may reach 16,777,216 bytes because base64
-    media rides inside the JSON. Task input 200,000 characters. At most 100 pending (queued) tasks per
+    folklore). There is NO request-body byte cap: the server reads whatever the client sends. Task
+    input 200,000 characters. At most 100 pending (queued) tasks per
     session, 429 beyond that. At most 256 persistent thread records per session - the cap answers 429
     when a task submit has to open a conversation for it, and 500 on `POST .../threads`, where the
     runtime's refusal is not classified into a status. At most 4 attachments per turn, 4,194,304 bytes
@@ -283,8 +283,6 @@ paths:
                   agent_writes: true
                   persistent_threads: true
                 limits:
-                  body_bytes: 1000000
-                  submit_body_bytes: 16777216
                   input_chars: 200000
                   pending_tasks: 100
                   thread_records: 256
@@ -1526,9 +1524,8 @@ paths:
         the run prompt carries its recorded content or, when the run left none, a note naming the label as
         unavailable, and a target that has not settled yet binds too and is read at execution once it
         completes. Typed `#LABEL` tokens inside `input` are also resolved server-side, so a client
-        without metadata still works. Validation is complete up front: an oversized body is 413 - this route
-        alone gets the 16 MiB media cap, every other route 1 MB, and a task over 200,000 characters is 413
-        whatever the JSON weighs - an unusable media type or a kind that disagrees with its MIME is 415, and
+        without metadata still works. Validation is complete up front: a task over 200,000 characters is
+        413 whatever the JSON weighs, an unusable media type or a kind that disagrees with its MIME is 415, and
         nothing is mutated by a refusal. Two refusals are BACKPRESSURE rather than bad input, so both answer
         429: the pending-task cap of 100 is counted across EVERY conversation lane at once (a running turn is
         not in a queue, so one task per lane may execute while 100 wait, and spreading work over more threads
@@ -2620,8 +2617,8 @@ paths:
         asymmetry worth planning around, not a transient fault: the same capacity limit is a retryable 429 when
         an unfocused SUBMIT opens the thread (the store maps it), and the same label rules are a 400 wherever
         the store validates the body, so a 500 on this route generally means fix the request, not retry it. A
-        body over 1 MB is 413, and a session at the budget keeps answering 500 until a terminal conversation is
-        deleted. The label is display-only: it grants no authority and is not an identifier.
+        session at the budget keeps answering 500 until a terminal conversation is deleted. The label is
+        display-only: it grants no authority and is not an identifier.
       requestBody:
         required: true
         content:
@@ -4203,11 +4200,11 @@ components:
                     after all of its sessions are deleted.
     PayloadTooLarge:
       description: >-
-        The body exceeds the route's declared byte budget: 1,000,000 bytes for an ordinary request, or
-        16,777,216 bytes for a task submit, which carries base64 media inside JSON. On a submit the same
-        status also covers one attachment above 4,194,304 bytes or a per-turn total above 8,388,608 bytes.
-        The general cap is decimal bytes and the media caps are binary mebibytes; the contract states bytes
-        so the two are never conflated.
+        A content bound declared by the route is exceeded. On a task submit this is a task over 200,000
+        characters, one attachment above 4,194,304 bytes, or a per-turn total above 8,388,608 bytes;
+        other routes use the status for their own character bounds. The request body itself has NO
+        byte-size cap. The media caps are binary mebibytes; the contract states bytes so the two are
+        never conflated.
       content:
         application/json:
           schema:
@@ -4440,8 +4437,6 @@ components:
         where a runtime refusal is not classified into a status of its own, `thread_records` on
         `POST /sessions/{session_id}/threads`.
       required:
-        - body_bytes
-        - submit_body_bytes
         - input_chars
         - pending_tasks
         - thread_records
@@ -4457,14 +4452,6 @@ components:
         - page_limit_max
       additionalProperties: false
       properties:
-        body_bytes:
-          type: integer
-          minimum: 1
-          description: Ordinary request body cap in bytes (decimal).
-        submit_body_bytes:
-          type: integer
-          minimum: 1
-          description: Task submit body cap in bytes, higher because base64 media rides inside the JSON.
         input_chars:
           type: integer
           minimum: 1
@@ -7065,9 +7052,9 @@ components:
         module_text:
           type: string
           description: >-
-            Full editable module source for a module revision. Mutually exclusive with `source`; the only
-            request-level bound is this route's 1 MB body cap, and a module that fails to compile or load is a
-            400 whose diagnostics leave the previous registration callable.
+            Full editable module source for a module revision. Mutually exclusive with `source`; there is no
+            request-body byte cap, and a module that fails to compile or load is a 400 whose diagnostics leave
+            the previous registration callable.
         source_path:
           type: string
           maxLength: 512
@@ -7294,10 +7281,10 @@ components:
           description: >-
             The captured entry module, and this read carries NO character cap of its own: a path-shaped revision
             reports the whole entry file as the kernel read it from disk, so the text can be longer than anything
-            an HTTP body could have uploaded. The write side is bounded differently: `module_text` on the create
-            and update bodies has no length bound either, so only this route's 1,000,000-byte body cap applies to
-            it. The 32,768-byte figure elsewhere in this contract is the model-facing tool RESULT bound and has
-            nothing to do with source text in either direction.
+            an HTTP body could have uploaded. The write side has no length bound either: `module_text` on the
+            create and update bodies is limited only by what the client sends, because there is no request-body
+            byte cap. The 32,768-byte figure elsewhere in this contract is the model-facing tool RESULT bound and
+            has nothing to do with source text in either direction.
         source:
           type: string
           maxLength: 20000

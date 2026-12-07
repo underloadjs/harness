@@ -26,8 +26,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MAX_API_BODY_BYTES } from './api';
-import { MAX_SUBMIT_BODY_BYTES } from '../engine/shared/attachments';
 // T18: paths, envelopes, and statuses are stated from the GENERATED contract module, so this suite
 // pins the target wire (canonical `/v1/harness`, paged catalogues, 202 submit receipts, the executions
 // route for a direct tool call) instead of the legacy adapter shapes it grew.
@@ -443,8 +441,9 @@ describeService('service endpoint discovery and canonical API', () => {
         expect(document.api_root).toBe(HARNESS_API_ROOT);
         expect(document.epoch).toBeTruthy();
         expect(document.capabilities.websocket_stream).toBe(true);
-        expect(document.limits.body_bytes).toBe(MAX_API_BODY_BYTES);
-        expect(document.limits.submit_body_bytes).toBe(MAX_SUBMIT_BODY_BYTES);
+        // The boot document publishes no request-body byte cap: bodies are unbounded.
+        expect(document.limits).not.toHaveProperty('body_bytes');
+        expect(document.limits).not.toHaveProperty('submit_body_bytes');
         expect(document.limits.input_chars).toBe(200_000);
         expect(document.links.stream).toBe(HARNESS_ROUTES.stream());
 
@@ -771,21 +770,20 @@ describeService('service endpoint discovery and canonical API', () => {
         if (emptyResult.ok) expect((emptyResult.result as { timezone: unknown }).timezone).toBe('UTC');
     });
 
-    it('rejects an over-sized parsed body with 413 through the real loader', async () => {
-        // The loader has already buffered and parsed this JSON before the adapter
-        // sees it (documented residual: the allocation is upstream of this
-        // package). The adapter's serialized-size bound still refuses to dispatch.
-        const huge = JSON.stringify({ settings: { apiKey: 'x'.repeat(1_050_000) } });
-        const response = await fetch(`${base}/v1/harness/models`, {
+    it('accepts a body above the old 1 MB cap through the real loader', async () => {
+        // The loader has already buffered and parsed this JSON before the adapter sees it
+        // (documented residual: the allocation is upstream of this package). There is no
+        // transport bound, so the dispatcher receives the value; `timeNow` then refuses its
+        // own oversized label as TOOL DATA (200, `ok: false`), never as a 413.
+        const huge = JSON.stringify({ parameters: 'x'.repeat(1_050_000) });
+        const response = await fetch(`${base}${HARNESS_ROUTES.toolsByToolIdExecutions('timeNow')}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: huge
         });
 
-        expect(response.status).toBe(413);
-        expect(await response.json()).toEqual({
-            error: { message: `A request body cannot exceed ${MAX_API_BODY_BYTES} bytes.` }
-        });
+        expect(response.status).toBe(200);
+        expect((await response.json() as { ok: boolean }).ok).toBe(false);
     });
 
     it('blocks foreign browser origins but allows loopback dev origins', async () => {

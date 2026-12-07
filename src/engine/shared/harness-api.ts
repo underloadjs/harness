@@ -219,8 +219,6 @@ export const HARNESS_ROUTES = {
 
 /** Contract limits published by `GET ${HARNESS_API_ROOT}` (spec example = the numbers in force). */
 export const HARNESS_SERVICE_LIMITS = {
-    body_bytes: 1000000,
-    submit_body_bytes: 16777216,
     input_chars: 200000,
     pending_tasks: 100,
     thread_records: 256,
@@ -404,10 +402,6 @@ export interface ServiceCapabilities {
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface ServiceLimits {
-    /** Ordinary request body cap in bytes (decimal). */
-    body_bytes: number;
-    /** Task submit body cap in bytes, higher because base64 media rides inside the JSON. */
-    submit_body_bytes: number;
     /** Trimmed task input cap in characters. */
     input_chars: number;
     /** Queued tasks allowed per session before a submit answers 429. */
@@ -2327,9 +2321,9 @@ export interface CreateSessionToolRequest {
      */
     source?: string;
     /**
-     * Full editable module source for a module revision. Mutually exclusive with `source`; the only
-     * request-level bound is this route's 1 MB body cap, and a module that fails to compile or load is a 400
-     * whose diagnostics leave the previous registration callable.
+     * Full editable module source for a module revision. Mutually exclusive with `source`; there is no
+     * request-body byte cap, and a module that fails to compile or load is a 400 whose diagnostics leave the
+     * previous registration callable.
      */
     module_text?: string;
     /**
@@ -2507,8 +2501,8 @@ export interface SessionToolSourceResponse {
     /**
      * The captured entry module, and this read carries NO character cap of its own: a path-shaped revision
      * reports the whole entry file as the kernel read it from disk, so the text can be longer than anything an
-     * HTTP body could have uploaded. The write side is bounded differently: `module_text` on the create and
-     * update bodies has no length bound either, so only this route's 1,000,000-byte body cap applies to it. The
+     * HTTP body could have uploaded. The write side has no length bound either: `module_text` on the create and
+     * update bodies is limited only by what the client sends, because there is no request-body byte cap. The
      * 32,768-byte figure elsewhere in this contract is the model-facing tool RESULT bound and has nothing to do
      * with source text in either direction.
      */

@@ -47,26 +47,20 @@
 // 127.0.0.1 in its start options if the port is reachable from untrusted
 // networks.
 //
-// BODY BOUNDS — and their honest limit. The service loader's DEFAULT mode calls
+// BODY READING — no byte bound. The service loader's DEFAULT mode calls
 // `context.req.json()` BEFORE this handler exists (see
 // packages/underload/service/src/server/start.ts), so a large JSON body has
 // already been buffered and parsed by the time we see it, and a parse failure has
 // already been swallowed into `{}`. This endpoint module therefore declares
 // `body: 'raw'`, which asks the loader to skip that pre-buffer; the body then arrives
-// UNPARSED and `readBoundedBody` streams it through the ROUTE cap, rejecting an
-// over-sized payload before the whole thing is in memory — the same streaming rule the
-// Node adapter implements (`./handler.ts` `readJson`).
+// UNPARSED and `readJsonBody` reads it to the end. There is no size cap: the same
+// rule the Node adapter implements (`./handler.ts` `readJson`).
 //
 // When a host runs an OLDER loader that ignores `body: 'raw'`, `parameters.body` is still
-// pre-parsed; the adapter detects that and falls back to the two checks it can do at this layer:
-//   - reject a declared `content-length` over the ROUTE limit with 413 before any
-//     dispatcher work;
-//   - reject a parsed body whose serialized size exceeds the same limit with 413.
-// The route limit comes from api.ts bodyLimitFor: the task submit route
-// (POST /sessions/:id/tasks) is the only one that carries base64 attachments, so it alone
-// gets the shared 16 MiB MAX_SUBMIT_BODY_BYTES and every other route keeps the 1 MB default. A malformed body stays the dispatcher's
-// problem to reject (it requires an object body for action endpoints and a `parameters`
-// property for tool calls), which is what keeps a swallowed parse failure from executing a tool.
+// pre-parsed and is handed to the dispatcher unchanged. A malformed body stays the
+// dispatcher's problem to reject (it requires an object body for action endpoints and a
+// `parameters` property for tool calls), which is what keeps a swallowed parse failure
+// from executing a tool.
 //
 // THE STREAM (T15). `GET /v1/harness/stream` is the WebSocket upgrade on the SAME host, port and
 // root as the REST mount — no extra port, no second listener. The loader cannot answer an upgrade
@@ -92,7 +86,7 @@
 //   - ./api.ts     — routes, body policy, bootstrap document
 //   - ../../service/src/server/start.ts — endpoint contract and registration
 
-import { bodyLimitFor, SERVICE_MOUNT } from './api';
+import { SERVICE_MOUNT } from './api';
 import type { HarnessApi, HarnessApiEmit, HarnessApiStream } from './api';
 import { isLoopbackHostname, isPagesOrigin } from '../engine/shared/origin';
 import type { HarnessRuntime } from './runtime';
@@ -358,75 +352,26 @@ const rootFromVariables = (variables: Record<string, unknown> | undefined): stri
     return normalizeHarnessDatabaseRoot(variables.root as string | null | undefined);
 };
 
-// Same sentence the Node adapter uses for a streamed body, so both mounts answer
-// an over-sized request identically (the number is the ROUTE limit).
-const bodyTooLargeMessage = (limit: number): string =>
-    `A request body cannot exceed ${limit} bytes.`;
+type ReadBody = { body: unknown; error?: undefined } | { body?: undefined; error: { status: number; message: string } };
 
-// Serialized size of the already-parsed body. JSON.parse output always
-// serializes; a multipart File value does not, and returns undefined so the
-// dispatcher's object check decides instead of a bogus 413. `TextEncoder` is used
-// instead of `Buffer` because the file already encodes SSE frames with it.
-const bodyEncoder = new TextEncoder();
-
-const serializedBodyBytes = (body: unknown): number | undefined => {
-    try {
-        const text = JSON.stringify(body);
-        return text === undefined ? undefined : bodyEncoder.encode(text).byteLength;
-    } catch {
-        return undefined;
-    }
-};
-
-// Bounds the request twice: the declared length (a client that tells the truth is
-// rejected before the body is inspected) and the serialized parsed body (the
-// loader may have accepted a chunked or lying request). `limit` is the ROUTE cap
-// from bodyLimitFor. Only the FALLBACK path needs this: in `body: 'raw'` mode the
-// streaming reader below enforces the cap as bytes arrive.
-const exceedsBodyLimit = (
-    context: ServiceEndpointContext,
-    body: unknown,
-    limit: number
-): boolean => {
-    const declared = Number.parseInt(context.req.header('content-length') ?? '', 10);
-
-    if (Number.isFinite(declared) && declared > limit) return true;
-
-    const serialized = serializedBodyBytes(body);
-
-    return serialized !== undefined && serialized > limit;
-};
-
-type BoundedBody = { body: unknown; error?: undefined } | { body?: undefined; error: { status: number; message: string } };
-
-// T15: stream the request body through the ROUTE cap instead of trusting a pre-parsed object. This
-// is the fix for the loader's pre-buffer: with `body: 'raw'` declared on the endpoint module, the
-// first byte of a 200 MB submit is read only as far as the cap allows, and the request is rejected
-// at the cap rather than after the whole payload has been allocated and JSON-parsed.
+// Read the request body instead of trusting a pre-parsed object. This is the fix for the loader's
+// pre-buffer: with `body: 'raw'` declared on the endpoint module, the stream arrives unread and is
+// consumed to its end here — with NO byte-size bound.
 //
 // A request with no body (every GET, and a DELETE) has a null/absent stream and yields `{}` — the
 // same value the legacy pre-parse produced, so the dispatcher's "object body" rules are unchanged.
-const readBoundedBody = async (context: ServiceEndpointContext, limit: number): Promise<BoundedBody> => {
+const readJsonBody = async (context: ServiceEndpointContext): Promise<ReadBody> => {
     const stream = context.req.raw?.body;
 
     if (stream === undefined || stream === null) return { body: {} };
 
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
-    let size = 0;
 
     for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value === undefined) continue;
-
-        size += value.byteLength;
-
-        if (size > limit) {
-            // Stop the transfer rather than drain a body nobody will read.
-            await reader.cancel().catch(() => undefined);
-            return { error: { status: 413, message: bodyTooLargeMessage(limit) } };
-        }
 
         chunks.push(value);
     }
@@ -569,28 +514,10 @@ export const createHarnessServiceHandler = (
         // the dispatcher can reject it as a non-object instead of treating it as
         // an empty body (`?? {}` used to hide that difference).
         const body = parameters?.body === undefined ? {} : parameters.body;
-        // Route-aware cap (T3): submit routes carry base64 media and get 16 MiB;
-        // every other route keeps 1 MB. Resolved with the SAME helper the Node
-        // adapter uses, before any runtime work.
-        const method = context.req.raw?.method ?? 'GET';
-        const limit = bodyLimitFor(method, pathname, SERVICE_MOUNT);
-
-        // The loader skipped its pre-parse for this endpoint (T15): read the stream under the cap.
+        // The loader skipped its pre-parse for this endpoint (T15): read the stream to its end.
         // `parameters.body === undefined` is the signal — a loader that pre-parses always sets it
         // (to `{}` at worst), so the two modes are distinguishable without a capability handshake.
         const streamingBody = parameters?.body === undefined;
-
-        if (!streamingBody && exceedsBodyLimit(context, body, limit)) {
-            return { status: 413, response: { error: { message: bodyTooLargeMessage(limit) } } };
-        }
-
-        // A declared length over the cap is rejected before a single byte is read, in BOTH modes:
-        // it costs nothing and stops an honest client's oversized submit at the door.
-        const declared = Number.parseInt(context.req.header('content-length') ?? '', 10);
-
-        if (Number.isFinite(declared) && declared > limit) {
-            return { status: 413, response: { error: { message: bodyTooLargeMessage(limit) } } };
-        }
 
         // T7: the knowledge base is awaited BEFORE the runtime is resolved, because resolving the
         // runtime is what restores every saved session and builds its harness — and a harness
@@ -646,13 +573,13 @@ export const createHarnessServiceHandler = (
             }
         }
 
-        // T15: in raw mode the body has NOT been read yet; bound it here, after the runtime exists
-        // (a 413 must not require a store, but reading a stream needs no store either — the order
-        // only matters because a rejected runtime creation should answer before any body work).
+        // T15: in raw mode the body has NOT been read yet; read it here, after the runtime exists
+        // (a parse failure needs no store, but the order only matters because a rejected runtime
+        // creation should answer before any body work).
         let parsedBody: unknown = body;
 
         if (streamingBody) {
-            const read = await readBoundedBody(context, limit);
+            const read = await readJsonBody(context);
 
             if (read.error !== undefined) {
                 return { status: read.error.status, response: { error: { message: read.error.message } } };
@@ -669,7 +596,7 @@ export const createHarnessServiceHandler = (
             // `?limit=&cursor=&q=` mean anything on this mount. Without it a gateway client silently
             // gets the default page while believing it asked for a size of its own.
             ...(parameters?.query === undefined ? {} : { searchParams: parameters.query }),
-            // Raw mode: the bounded stream read above. Legacy mode: the loader's pre-parsed body,
+            // Raw mode: the stream read above. Legacy mode: the loader's pre-parsed body,
             // handed over unchanged.
             readBody: async <T>() => parsedBody as T,
             // GET /v1/harness is the canonical bootstrap document.

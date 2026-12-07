@@ -53,11 +53,6 @@ export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 // Decoded size of every attachment in one turn together: 8 MiB.
 export const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
-// Whole JSON submit body bound (base64 grows ~4/3 plus multiple attachments).
-// The server uses this when reading a request body; the composer uses it as the
-// client-side ceiling. Kept here so both sides quote one number.
-export const MAX_SUBMIT_BODY_BYTES = 16 * 1024 * 1024;
-
 // The public UPLOAD profile. These are the numbers a browser composer and the
 // HTTP submit route enforce, and they are the DEFAULT of `validateAttachments`,
 // so every existing caller (composer, submit route, agent, snapshot, transport)

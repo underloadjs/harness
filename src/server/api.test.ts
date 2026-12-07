@@ -23,7 +23,7 @@
 //   6. EXECUTION       - global `POST /tools/{id}/executions` vs session-scoped
 //                        `POST /sessions/{id}/tools/{id}/executions`; the gate is advertised on the
 //                        detail read, and a 403 is a policy refusal rather than an absence.
-//   7. ADAPTER         - origin gate, route-aware body caps, loader query forwarding, and the
+//   7. ADAPTER         - origin gate, unbounded body reading, loader query forwarding, and the
 //                        epoch/revision headers the contract stamps on every response.
 //
 // Determinism: every status, key list, count, and message below is an EXACT value taken from the
@@ -80,7 +80,6 @@ import {
     TOOL_CREATE_GUIDELINE,
     WEB_SEARCH_GUIDELINE
 } from '../engine/agents/guidelines';
-import { MAX_API_BODY_BYTES, bodyLimitFor } from './api';
 import type { HarnessApiResult } from './api';
 import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
@@ -4237,12 +4236,8 @@ describe('manual tool execution', () => {
     });
 });
 
-// Request policy at the adapter: what a body may be, and how large it may be.
-//
-// The caps are now ROUTE-aware: every route 1 MB, the submit route 16 MiB for base64 media
-// (`bodyLimitFor`, shared with the Node adapter). The old single-constant 413 message quoted the
-// same figure for everything; the target message quotes the cap of the route that answered.
-describe('body policy and bounds', () => {
+// Request policy at the adapter: what a body may be. There is NO byte-size bound.
+describe('body policy and reading', () => {
     it('requires a JSON object body on every action endpoint', async () => {
         const runtime = createRuntime();
         const session = await createDemo(runtime);
@@ -4268,53 +4263,28 @@ describe('body policy and bounds', () => {
         }
     });
 
-    it('resolves the cap per route and quotes it in the refusal', async () => {
+    it('accepts any declared content-length and any pre-parsed body size', async () => {
         const runtime = createRuntime();
         const session = await createDemo(runtime);
 
-        // Unit pin of the shared resolver both adapters call.
-        expect(MAX_API_BODY_BYTES).toBe(HARNESS_SERVICE_LIMITS.body_bytes);
-        expect(bodyLimitFor('POST', HARNESS_ROUTES.sessionsBySessionIdTasks('x'), MOUNT)).toBe(
-            HARNESS_SERVICE_LIMITS.submit_body_bytes
-        );
-        expect(bodyLimitFor('POST', HARNESS_ROUTES.models(), MOUNT)).toBe(HARNESS_SERVICE_LIMITS.body_bytes);
-        expect(bodyLimitFor('POST', HARNESS_ROUTES.toolsByToolIdExecutions('timeNow'), MOUNT)).toBe(
-            HARNESS_SERVICE_LIMITS.body_bytes
-        );
-
-        // Honest content-length: rejected before the dispatcher inspects anything.
-        const declared = await callHandler(runtime, 'POST', HARNESS_ROUTES.models(), {
-            body: {},
-            headers: { 'content-length': String(HARNESS_SERVICE_LIMITS.body_bytes + 1) }
-        });
-        expect(await jsonOf(declared)).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${HARNESS_SERVICE_LIMITS.body_bytes} bytes.` } }
-        });
-
-        // The loader pre-parses JSON, so this body is already in memory by the time the adapter
-        // runs (documented residual); the adapter still refuses to dispatch it.
-        const oversized = await callHandler(runtime, 'POST', HARNESS_ROUTES.models(), {
-            body: { settings: { api_key: 'x'.repeat(HARNESS_SERVICE_LIMITS.body_bytes + 1_000) } }
-        });
-        expect((await jsonOf(oversized)).status).toBe(413);
-
-        // On the submit route the SAME declared length is legal (16 MiB cap), and the payload stays
-        // inside the task's own character budget so the route's answer is the receipt, not a 413.
-        const submit = await callHandler(runtime, 'POST', HARNESS_ROUTES.sessionsBySessionIdTasks(session.id), {
+        // The adapter no longer reads `content-length`: a header above the old caps is ignored,
+        // and the route answers on its own rules.
+        const declared = await callHandler(runtime, 'POST', HARNESS_ROUTES.sessionsBySessionIdTasks(session.id), {
             body: { input: 'x'.repeat(2_000) },
-            headers: { 'content-length': String(HARNESS_SERVICE_LIMITS.body_bytes + 1) }
+            headers: { 'content-length': String(32_000_000) }
         });
-        expect(submit.status).toBe(202);
+        expect(declared.status).toBe(202);
 
-        const submitTooBig = await callHandler(runtime, 'POST', HARNESS_ROUTES.sessionsBySessionIdTasks(session.id), {
-            body: { input: 'x'.repeat(2_000) },
-            headers: { 'content-length': String(HARNESS_SERVICE_LIMITS.submit_body_bytes + 1) }
+        // A pre-parsed body above the old 1 MB / 16 MiB caps reaches the dispatcher. The tool's
+        // own label bound refuses the huge value, but that is a tool answer (200, `ok: false`),
+        // never a transport 413.
+        const oversized = await callHandler(runtime, 'POST', HARNESS_ROUTES.toolsByToolIdExecutions('timeNow'), {
+            body: { parameters: 'x'.repeat(17_000_000) },
+            headers: { 'content-length': String(17_000_000) }
         });
-        expect(await jsonOf(submitTooBig)).toEqual({
-            status: 413,
-            body: { error: { message: `A request body cannot exceed ${HARNESS_SERVICE_LIMITS.submit_body_bytes} bytes.` } }
-        });
+        const result = await jsonOf(oversized);
+        expect(result.status).toBe(200);
+        expect(result.body.ok).toBe(false);
     });
 
     it('forwards the loader query channel and stamps the contract headers', async () => {

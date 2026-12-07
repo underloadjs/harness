@@ -34,10 +34,8 @@ import type { RunnerSettings } from './harnesses/types';
 import type { ProviderTimeoutConfiguration, ServerRuntimeConfiguration } from './config';
 import { SessionStore } from './sessions';
 import {
-    bodyLimitFor,
     createHarnessApi,
     HttpError,
-    MAX_API_BODY_BYTES,
     STANDALONE_MOUNT
 } from './api';
 import type { HarnessApiResult } from './api';
@@ -106,25 +104,16 @@ const sendJson = (response: ServerResponse, status: number, body: unknown, heade
     response.end(JSON.stringify(body));
 };
 
-// Read a JSON body while STREAMING, so an over-sized request is rejected before
-// the whole payload is buffered. `limitBytes` comes from api.ts bodyLimitFor: the
-// submit routes carry base64 media and get 16 MiB, every other route keeps the
-// 1 MB legacy cap. The same helper feeds service.ts, so the two mounts agree.
-const readJson = <T>(request: IncomingMessage, limitBytes = MAX_API_BODY_BYTES): Promise<T> =>
+// Read a JSON body while STREAMING. There is no byte-size bound: every chunk the
+// client sends is buffered and the payload is parsed once the stream ends. The
+// same rule is applied by service.ts, so the two mounts agree.
+const readJson = <T>(request: IncomingMessage): Promise<T> =>
     new Promise<T>((resolve, reject) => {
-        let size = 0;
         const chunks: Buffer[] = [];
         let settled = false;
 
         request.on('data', (chunk: Buffer) => {
             if (settled) return;
-
-            size += chunk.length;
-            if (size > limitBytes) {
-                settled = true;
-                reject(new HttpError(413, `A request body cannot exceed ${limitBytes} bytes.`));
-                return;
-            }
 
             chunks.push(chunk);
         });
@@ -292,13 +281,7 @@ export const createHarnessHandler = ({
                 // parameter (`limit`, `cursor`, `q`, `since`) is silently dropped and a bounded page
                 // degrades to the default while the client believes it asked for another size.
                 searchParams: url.searchParams,
-                // Route-aware cap resolved BEFORE reading: only POST submit routes
-                // may stream a base64 body up to MAX_SUBMIT_BODY_BYTES.
-                readBody: () =>
-                    readJson(
-                        request,
-                        bodyLimitFor(request.method ?? 'GET', url.pathname, STANDALONE_MOUNT)
-                    )
+                readBody: () => readJson(request)
             });
 
             if (result.kind === 'json') {
