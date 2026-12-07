@@ -381,6 +381,122 @@ describe('turn.before interception', () => {
         ]);
     });
 
+    it('reports the live roster status and lets an earlier handler reserve request weight for later handlers', async () => {
+        const observed: Array<{ iteration: number; status: string | undefined; estimated: number; current: number }> = [];
+
+        const writer = harness({
+            agents: { writer: brain(scripted([answer('ok')])) },
+            plugins: [
+                {
+                    name: 'before-reserve',
+                    setup: (api) => {
+                        api.on(
+                            'turn.before',
+                            (context) => {
+                                observed.push({
+                                    iteration: context.iteration,
+                                    status: context.threadStatus,
+                                    estimated: context.estimatedTokens,
+                                    current: context.currentEstimatedTokens()
+                                });
+                            },
+                            { priority: 100 }
+                        );
+                    }
+                },
+                {
+                    name: 'reserver',
+                    setup: (api) => {
+                        api.on(
+                            'turn.before',
+                            (context) => {
+                                // Request-only weight another (later) handler will append.
+                                // 100 is not a transcript change, so only the estimates move.
+                                context.reserveRequestTokens(100);
+                            },
+                            { priority: 50 }
+                        );
+                    }
+                },
+                {
+                    name: 'after-reserve',
+                    setup: (api) => {
+                        api.on(
+                            'turn.before',
+                            (context) => {
+                                observed.push({
+                                    iteration: context.iteration,
+                                    status: context.threadStatus,
+                                    estimated: context.estimatedTokens,
+                                    current: context.currentEstimatedTokens()
+                                });
+                            },
+                            { priority: -50 }
+                        );
+                    }
+                }
+            ]
+        });
+
+        await writer('go');
+
+        // Both handlers ran in the same round and saw the SAME projection; the only
+        // difference is the declared 100-token request-only reserve. The status is the
+        // live roster record ('running' while the run is attached), and the two live
+        // views agree because nothing wrote the transcript.
+        expect(observed).toHaveLength(2);
+        expect(observed[0].iteration).toBe(1);
+        expect(observed[1].iteration).toBe(1);
+        expect(observed[0].status).toBe('running');
+        expect(observed[1].status).toBe('running');
+        expect(observed[0].estimated).toBe(observed[0].current);
+        expect(observed[1].estimated).toBe(observed[1].current);
+        expect(observed[1].estimated).toBe(observed[0].estimated + 100);
+    });
+
+    it('reports paused to a later handler while a plugin owns the turn boundary', async () => {
+        const statuses: Array<string | undefined> = [];
+        const writer = harness({
+            agents: { writer: brain(scripted([answer('ok')])) },
+            plugins: [
+                {
+                    name: 'parker',
+                    setup: (api) => {
+                        // Awaited on purpose: the park must land before the next handler's
+                        // context is built, exactly as compaction's summarize pass does.
+                        api.on(
+                            'turn.before',
+                            async (context) => {
+                                await context.pause();
+                            },
+                            { priority: 100 }
+                        );
+                    }
+                },
+                {
+                    name: 'observer',
+                    setup: (api) => {
+                        api.on(
+                            'turn.before',
+                            (context) => {
+                                statuses.push(context.threadStatus);
+                            },
+                            { priority: -50 }
+                        );
+                    }
+                }
+            ]
+        });
+
+        const thread = writer.createThread('writer');
+
+        await writer.sendThreadInput(thread.id, 'go');
+
+        expect(statuses).toEqual(['paused']);
+
+        writer.dispose();
+    });
+
     it('last non-empty override wins, and committed history is unchanged without replaceHistory', async () => {
         const seen: HarnessStreamRequest[] = [];
 

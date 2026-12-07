@@ -624,6 +624,8 @@ import type {
     HarnessWildcardHandler,
     HarnessPluginApi,
     HarnessPluginMetadata,
+    HarnessPreviewTranscriptContext,
+    HarnessPreviewTranscriptResult,
     HarnessTurnBeforeContext,
     // T2 — the run-level decision a `turn.before` round returns, consumed in requestTurn.
     HarnessTurnDecision,
@@ -1769,6 +1771,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
     // enabled (the default) is what registers threadFork.
     const forks = resolveForks(configuration.forks);
     const interaction = configuration.interaction;
+
+    // T1: the preview request shaper is a HOST callback, so a mistyped one must fail
+    // construction with a sentence rather than crash the regenerate route when a user asks
+    // for it. Undefined is the historical behaviour (identity, handled by the handle member).
+    if (configuration.previewTranscript !== undefined && typeof configuration.previewTranscript !== 'function') {
+        throw new HarnessError('HarnessConfiguration.previewTranscript must be a function when present.');
+    }
 
     const agentNames = Object.keys(configuration.agents ?? {});
     if (agentNames.length === 0) {
@@ -16062,6 +16071,25 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // built context below.
         let override: readonly HarnessMessage[] | undefined;
 
+        // REQUEST-ONLY OVERLAY WEIGHT (T1/C3). A handler that will append hidden
+        // messages at a LOWER priority declares their estimated size here (see
+        // `HarnessTurnBeforeContext.reserveRequestTokens`). It participates in both
+        // estimates the budget plugins read, so `context-compaction` measures the
+        // request that will actually go out even though the overlay is not in
+        // `messages` when it runs. Round-scoped: declared fresh per `emitTurnBefore`,
+        // so a later request never inherits a previous overlay's weight.
+        let requestReserve = 0;
+
+        const reserveRequestTokens = (tokens: number): void => {
+            if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0) {
+                throw new HarnessError(
+                    `turn.before reserveRequestTokens needs a finite, non-negative token count; received ${shownValue(tokens)}.`
+                );
+            }
+
+            requestReserve += Math.ceil(tokens);
+        };
+
         // ------------------------------------------------------------------
         // Stage 1b — canonical context control (`entries` / `setIncluded`).
         //
@@ -16727,6 +16755,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 // `branchId: undefined` one, so an ordinary round's context carries no key
                 // that snapshot/JSON-shaped consumers would have to special-case.
                 ...(run.branch === undefined ? {} : { branchId: run.branch.branchId }),
+                // THE ROSTER STATUS AT ENTRY (T1/C1). A plugin-owned park is the one state
+                // in which this round is an AUXILIARY request for a plugin's own work
+                // (compaction's summarize pass is the shipped case), so a request-only
+                // overlay policy can skip it and let the final target boundary see the
+                // overlay again. Absent, not `undefined`, for a run with no conversation —
+                // the same omit-the-key rule `branchId` follows.
+                ...(threadState === undefined ? {} : { threadStatus: threadState.record.status }),
                 // The PROJECTION AT HANDLER ENTRY (see `context` above): stable for the
                 // whole handler, and the value the round started from.
                 messages: messagesAtEntry,
@@ -16770,12 +16805,17 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                 // size of the projection this handler was ENTERED with (`messagesAtEntry`
                 // — which already includes every earlier handler's writes, because the
                 // context is rebuilt for each handler).
-                estimatedTokens: estimateContextTokensHybrid(
-                    messagesAtEntry,
-                    brain.instructions,
-                    anchorAtEntry,
-                    { toolSchemaChars: toolSchemaBytes() }
-                ),
+                // Plus the round's declared request-only overlay weight (`requestReserve`):
+                // an earlier handler that will append hidden messages at a lower priority
+                // states their size here, so a budget policy measures the request that
+                // actually leaves the process. Zero is the historical value.
+                estimatedTokens:
+                    estimateContextTokensHybrid(
+                        messagesAtEntry,
+                        brain.instructions,
+                        anchorAtEntry,
+                        { toolSchemaChars: toolSchemaBytes() }
+                    ) + requestReserve,
                 // THE LIVE VIEW OF THE SAME NUMBER (context T5). `estimatedTokens` above
                 // stays entry-time on purpose — the shipped compactor's limit and cooldown
                 // checks must not move underneath the transcript they measured — so this is
@@ -16792,12 +16832,16 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
                         brain.instructions,
                         anchorAtEntry,
                         { toolSchemaChars: toolSchemaBytes() }
-                    ),
+                    ) + requestReserve,
                 signal: run.signal ?? alwaysActiveSignal,
                 api: api ?? hostPluginApi,
                 setTranscript: (messages): void => {
                     override = messages;
                 },
+                // The request-only accounting half (T1/C3): see `requestReserve` above and
+                // `HarnessTurnBeforeContext.reserveRequestTokens`. It writes NO transcript
+                // and no canonical state; later handlers simply see a larger estimate.
+                reserveRequestTokens,
                 // Context inclusion control (Stage 1b, per-entry since R8). Mutates ONE
                 // canonical entry in place, re-projects for this same
                 // request, and notifies persistence. See `HarnessTurnBeforeContext`.
@@ -21095,6 +21139,13 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // R2/R3: the declared catalogue behind those names (title, description,
         // version, tags, hooks, settings) for the server/UI plugin view.
         pluginMetadata: pluginCatalogue,
+        // T1: the host's request-only preview shaper, total for a harness that has none.
+        // A copy of the input protects the caller's projected array from a host that later
+        // mutates the returned value, and keeps the identity default byte-identical.
+        previewTranscript: (context: HarnessPreviewTranscriptContext): HarnessPreviewTranscriptResult =>
+            configuration.previewTranscript === undefined
+                ? { transcript: [...context.transcript] }
+                : configuration.previewTranscript(context),
         // The single kernel registration operation. Runtime source revisions and
         // the model-facing toolRegistry both go through this exact function.
         registerTool,

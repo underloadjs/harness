@@ -15,6 +15,8 @@ import type {
     HarnessKnowledge,
     HarnessPlugin,
     HarnessPluginSettingsProvider,
+    HarnessPreviewTranscriptContext,
+    HarnessPreviewTranscriptResult,
     HarnessProgress,
     HarnessStateChangeEvent,
     HarnessToolSettingsProvider,
@@ -238,6 +240,22 @@ export type HarnessPresetReport = {
     // the documented limit of every field here, and it is why the shipped factory path
     // (`createToolboxHarness`) forwards it.
     plugins?: readonly HarnessPlugin[];
+    // THE DEPLOYMENT'S REGENERATE-REQUEST SHAPER (T1/C2). The online regenerate route
+    // bypasses `turn.before`; a host that owns request-only context must therefore shape the
+    // preview transcript too, or it silently omits that context on regenerate while normal
+    // sends apply the policy. This is the RESOLVED shaper (the store calls its factory with
+    // the per-session `pluginSettings` provider before reporting), and
+    // `createToolboxHarness` forwards it verbatim into
+    // `HarnessConfiguration.previewTranscript`.
+    //
+    // THE SUPPORTED-PRESET HALF IS NOT THIS FIELD. A factory (the `chat` card) that wires its
+    // own supported shaper must install that one directly, because only the factory knows
+    // whether it can expand the setting; this report field is the deployment's default for
+    // every OTHER preset, whose only correct policy is fail-clear. A factory that ignores it
+    // keeps the library identity default, the documented limit of every report member.
+    previewTranscript?: (
+        context: HarnessPreviewTranscriptContext
+    ) => HarnessPreviewTranscriptResult;
     // Slash commands this deployment registers on every harness it builds, in the same
     // additive-report style. Absent means none. `createToolboxHarness` forwards the list
     // into `HarnessConfiguration.commands`, AFTER the harness's own built-in commands, so

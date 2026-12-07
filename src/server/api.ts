@@ -209,7 +209,7 @@ import type {
     UsageByThread
 } from '../engine/shared/harness-api';
 import type { StreamResourceKind, WsUpdateKind } from '../engine/shared/harness-stream';
-import type { HarnessAssistantMessage, HarnessAttachment, HarnessMessage } from '../engine/harness';
+import type { Harness, HarnessAssistantMessage, HarnessAttachment, HarnessMessage } from '../engine/harness';
 // T5 (R2/R3): the plugin catalogue types (domain models, re-exported by the library root) and
 // the status-carrying error the settings store throws at the write edge.
 import type { HarnessPluginMetadata, HarnessPluginSettingDescriptor } from '../engine/harness';
@@ -5803,6 +5803,40 @@ export const createHarnessApi = ({
                     return;
                 }
 
+                // T1: THE REQUEST-ONLY PREVIEW SHAPER, BEFORE THE BRAIN EXISTS. A host that
+                // injects hidden context (chat preload) shapes the prefix here because this
+                // route bypasses `turn.before` — it creates a history-free preview brain and
+                // calls `turn()` directly. `{ stop }` is the refusal channel: it becomes a
+                // terminal error frame and NO provider request is made, so a missing source
+                // can never reach the model as a silent omission. A shaper that throws is a
+                // host bug and maps through the same engine-error frame beside it.
+                let previewRequest: ReturnType<Harness['previewTranscript']>;
+
+                try {
+                    // T1/C2: the STORE resolves deployment policy first. A preset that did
+                    // not forward the report's preview shaper (a custom card, or one written
+                    // before the member existed) must still be held to the deployment's
+                    // fail-clear rule instead of silently regenerating without its context.
+                    previewRequest = store.previewTranscriptFor(record, {
+                        agent: thread.agent,
+                        threadId,
+                        transcript: prefix
+                    });
+                } catch (error) {
+                    if (signal.aborted) return;
+
+                    await emit({ type: 'error', error: regenerateErrorOf(error) });
+                    return;
+                }
+
+                if ('stop' in previewRequest) {
+                    await emit({
+                        type: 'error',
+                        error: { message: previewRequest.stop, code: 'preload-unavailable' }
+                    });
+                    return;
+                }
+
                 // W1/C2: a HISTORY-FREE sibling, not `fork()`. `createThreadAgent` builds a
                 // fresh brain from the owner's configuration — same model, transport, retry
                 // policy, instructions and preset prefix — with an EMPTY conversation. The
@@ -5834,7 +5868,7 @@ export const createHarnessApi = ({
                     // `turn` THROWS on a failed request (it does not yield `error`), so the
                     // catch below is the terminal branch; a `retry` event is the runtime
                     // telling the consumer to discard the failed attempt's deltas.
-                    for await (const event of preview.turn({ transcript: prefix, tools: [], signal })) {
+                    for await (const event of preview.turn({ transcript: previewRequest.transcript, tools: [], signal })) {
                         if (signal.aborted) return;
 
                         if (event.type === 'text') {

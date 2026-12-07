@@ -1147,6 +1147,15 @@ export const createToolboxHarness = (
         // built per plugin calls `provider.get` on every read (src/plugin/settings.ts:145-153),
         // so a value written after this harness was constructed is what its next turn sees.
         ...(observer?.pluginSettings === undefined ? {} : { pluginSettings: observer.pluginSettings }),
+        // THE REGENERATE REQUEST SHAPER (T1/C2). The regenerate route bypasses
+        // `turn.before`, so a deployment that owns request-only context needs the same
+        // policy on this path or it silently disappears. The store resolves the factory
+        // against THIS session's provider before reporting, so the shaper is already
+        // session-scoped; forwarding it verbatim is the whole wiring. Absent keeps the
+        // library identity default, exactly like every other optional report member.
+        ...(observer?.previewTranscript === undefined
+            ? {}
+            : { previewTranscript: observer.previewTranscript }),
         // R3: the host's live GLOBAL tool provider, on the identical rule (it is a
         // HarnessConfiguration field, src/types/index.ts `HarnessConfiguration.toolSettings`).
         // Presence means the harness honours the operator's disabled set at the three tool

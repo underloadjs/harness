@@ -6581,6 +6581,25 @@ export type HarnessConfiguration = {
     // declared setting defaults, with `wakeIntervalMs` mapped onto the `async-ping`
     // plugin's `intervalMs` so the legacy configuration field keeps working.
     pluginSettings?: HarnessPluginSettingsProvider;
+    // A HOST-SUPPLIED, REQUEST-ONLY SHAPER FOR PREVIEW GENERATIONS (T1, chat preload).
+    //
+    // WHY THIS EXISTS. The online regenerate route (src/server/api.ts `postThreadRegenerate`)
+    // creates a history-free preview brain and calls `brain.turn({ transcript: prefix })`.
+    // That path deliberately bypasses a full run, so it also bypasses the plugin bus — the
+    // `turn.before` hook a host plugin uses to inject hidden context never fires. This field
+    // is the generic seam those previews use: the route calls the harness handle's
+    // `previewTranscript(context)` and sends the result to the preview brain instead of the
+    // raw prefix. Nothing else reads it, no run path changes, and a harness built without it
+    // returns the input transcript unchanged (the historical behaviour, byte-identical).
+    //
+    // CONTRACT. Synchronous, total, and request-only: it must not write committed state
+    // (regeneration is one in-place transcript write of the answer, guarded elsewhere), and
+    // its input/output are plain `HarnessMessage[]` values the caller already projected.
+    // Returning `{ stop }` refuses the generation: the route emits a terminal error frame and
+    // NO provider request is made, which is the preview half of the `turn.before` stop rule.
+    previewTranscript?: (
+        context: HarnessPreviewTranscriptContext
+    ) => HarnessPreviewTranscriptResult;
     // The host's GLOBAL tool switch (R3): one live provider over the tool names this
     // deployment has disabled for every session. Presence means the harness consults it
     // at the three tool-availability decisions (declarations, the launch gate, and
@@ -6817,6 +6836,14 @@ export type Harness = {
     // function, so it is JSON-serializable as-is. A programmatic plugin without
     // `metadata` gets the synthesized `{ name, title: name, builtin: false }`.
     readonly pluginMetadata: readonly HarnessPluginMetadata[];
+    // THE PREVIEW REQUEST SHAPER (T1). A total, synchronous forward onto
+    // `HarnessConfiguration.previewTranscript`: a harness built without the field answers
+    // `{ transcript: [...context.transcript] }`, so every existing caller keeps the exact
+    // request it had. The online regenerate route calls this before asking the preview brain
+    // for an answer and treats `{ stop }` as a terminal refusal (see the config field's note
+    // and `HarnessPreviewTranscriptContext`). Request-only by contract: this handle never
+    // writes committed state and no other run path consults it.
+    previewTranscript: (context: HarnessPreviewTranscriptContext) => HarnessPreviewTranscriptResult;
     // A complete, JSON-serializable core-state snapshot (R3a). See HarnessSnapshot
     // for what is and is not included. Safe to call DURING an active run (T16):
     // it synchronously captures the committed transcript, discovery, created-tool
@@ -7726,6 +7753,30 @@ export type HarnessContextEditPatch = {
     reasoning?: string;
 };
 
+// Everything a PREVIEW generation (the online regenerate route) hands the host before the
+// preview brain is asked for an answer. This is NOT a run and NOT `turn.before`: the route
+// builds a history-free sibling brain and sends a literal transcript prefix, so no run
+// context exists. Kept deliberately small — identity plus the request — because the route
+// already did the projection (tool pairing, inclusion, reasoning withholding) and the host's
+// only job is to add request-only context it owns.
+export type HarnessPreviewTranscriptContext = {
+    // The thread's agent (registry name), display spelling like every request surface.
+    agent: string;
+    // The host thread being regenerated. Regeneration has no branch form.
+    threadId: string;
+    // The projected transcript the preview brain would receive without a host shaper.
+    // Read-only by contract: return a new array, never mutate this one.
+    transcript: readonly HarnessMessage[];
+};
+
+// What a `previewTranscript` shaper may return: the request to send, or a stop sentence that
+// refuses the generation before any provider request is made. An empty transcript is a legal
+// value (the caller decides what it means); `stop` is the only failure channel, so a shaper
+// never throws into the route.
+export type HarnessPreviewTranscriptResult =
+    | { transcript: HarnessMessage[] }
+    | { stop: string };
+
 // Everything `turn.before` hands a plugin: the exact request that is about to go out,
 // a token estimate for the context limit, and the controls that make a hook able to
 // ACT rather than only observe.
@@ -7754,6 +7805,19 @@ export type HarnessTurnBeforeContext = {
     // transcript that is about to be incorporated into its owner checks THIS, not
     // `threadId`.
     branchId?: string;
+    // THE CONVERSATION'S ROSTER STATUS at handler entry (`HarnessThreadRecord.status`),
+    // absent for a run with no persistent conversation (a fork/autoanswer branch).
+    //
+    // Exposed because a PLUGIN-PARKED conversation is not a normal target for request
+    // policy: `context-compaction` parks the thread with `pause()` before it commits its
+    // summarization instruction and sends the auxiliary request, and keeps it parked
+    // through a tool loop until the answer arrives. A request-only overlay (the chat
+    // preload) must not ride on that auxiliary request — the model's summary would absorb
+    // it into canonical history — so it skips while the status is 'paused' and resumes on
+    // the next ordinary boundary (the compaction answer un-parks the thread in
+    // `turn.after`, before the final target turn). This is deliberately the GENERIC roster
+    // status, not a compaction-specific phase: any plugin-held park has the same meaning.
+    threadStatus?: HarnessThreadStatus;
     // The PROJECTED transcript (committed history plus a placeholder for every
     // still-running tool call, with every disabled entry already filtered out) — the
     // array the provider was about to receive WHEN THIS HANDLER WAS ENTERED. It is a
@@ -7983,6 +8047,36 @@ export type HarnessTurnBeforeContext = {
     // NOT touch committed history: the next turn projects the real transcript again
     // unless every turn rewrites it. Last non-empty value written wins.
     setTranscript: (messages: readonly HarnessMessage[]) => void;
+    // DECLARE REQUEST WEIGHT THAT IS NOT IN `messages` YET (T1/C3 — the chat preload).
+    //
+    // A request-only overlay that another handler will append later in the SAME round
+    // (normally at a lower priority, so it sees the final projection) is invisible to
+    // every budget check that runs before it. `context-compaction` measures
+    // `estimatedTokens`/`currentEstimatedTokens()` BEFORE such a handler and would trigger
+    // late, compact the wrong amount, or never see why the provider refused the request.
+    // This call adds `tokens` to BOTH estimates for every LATER handler in the round, so
+    // the policy measures the request that is actually going to leave the process.
+    //
+    // WHAT IT DOES NOT DO: it never changes `messages`, the projection, or committed state.
+    // The caller still performs its own request-only write (the preload's `setTranscript`),
+    // which is why the amount is stated once, by the handler that knows it, before the
+    // budget policy runs. Additive within the round (two overlays add); zero is a no-op;
+    // the round resets it, so the next request starts at zero. A finite, non-negative
+    // number is required — a budget hint that is NaN/Infinity/negative would silently
+    // disable the very check it exists to inform, so it throws a `HarnessError` instead.
+    //
+    // The value is in the same token currency as `estimatedTokens` (the harness's
+    // published estimator); a handler that measures its overlay with
+    // `estimateContextTokens` adds it in that currency exactly.
+    //
+    // ANCHORED ESTIMATES ALREADY CONTAIN THE PREVIOUS REQUEST. Once a request reported
+    // `usage`, `estimatedTokens` is anchored on that request's provider count, so a
+    // handler that repeats the SAME overlay would double-count it by reserving its whole
+    // size again. This API does not try to infer that: the caller owns the delta (reserve
+    // the increase, or nothing when the overlay is unchanged) and must clear its own
+    // bookkeeping whenever a round does not carry the overlay. Over-reserving is the safe
+    // direction (an early compaction), never an overflow.
+    reserveRequestTokens: (tokens: number) => void;
     // Rewrite the thread's COMMITTED transcript through the existing
     // `setThreadMessages` path (validated, notifies `agent_message`). Use when the
     // history itself is too big, not just this request. Throws for a transcript the

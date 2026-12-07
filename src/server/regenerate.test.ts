@@ -37,7 +37,9 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { agent, harness } from '../engine/harness';
 import type {
     HarnessAttachment,
+    HarnessConfiguration,
     HarnessMessage,
+    HarnessPreviewTranscriptContext,
     HarnessProgress,
     HarnessStreamEvent,
     HarnessStreamRequest,
@@ -153,9 +155,15 @@ type Scripted = {
  * scenario is deterministic and fast; the terminal classes (`provider-rejected`) still make only
  * one request, which the provider-failure test asserts.
  */
+type ScriptedOptions = {
+    // T1: the generic host seam the online regenerate route applies to its prefix.
+    previewTranscript?: HarnessConfiguration['previewTranscript'];
+};
+
 const scriptedPreset = (
     name: string,
-    script: (request: HarnessStreamRequest, attempt: number) => AsyncIterable<HarnessStreamEvent>
+    script: (request: HarnessStreamRequest, attempt: number) => AsyncIterable<HarnessStreamEvent>,
+    options: ScriptedOptions = {}
 ): Scripted => {
     const requests: SeenRequest[] = [];
 
@@ -190,6 +198,7 @@ const scriptedPreset = (
                 },
                 entry: name,
                 presets: false,
+                ...(options.previewTranscript === undefined ? {} : { previewTranscript: options.previewTranscript }),
                 report: { progress }
             })
     };
@@ -312,19 +321,23 @@ const call = async (
     return { status: result.status, body: result.body as Record<string, any> };
 };
 
-const createSession = async (runtime: HarnessRuntime, messages: HarnessMessage[] = SEED): Promise<string> => {
-    const created = await call(runtime, 'POST', HARNESS_ROUTES.sessions(), { harness: 'regen', messages });
+const createSession = async (
+    runtime: HarnessRuntime,
+    messages: HarnessMessage[] = SEED,
+    harness = 'regen'
+): Promise<string> => {
+    const created = await call(runtime, 'POST', HARNESS_ROUTES.sessions(), { harness, messages });
 
     expect(created.status).toBe(201);
 
     return created.body.session.id as string;
 };
 
-const transcriptOf = async (runtime: HarnessRuntime, sessionId: string): Promise<HarnessMessage[]> => {
+const transcriptOf = async (runtime: HarnessRuntime, sessionId: string, threadId = THREAD): Promise<HarnessMessage[]> => {
     const page = await call(
         runtime,
         'GET',
-        `${HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdTranscriptMessages(sessionId, THREAD)}?limit=100`
+        `${HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdTranscriptMessages(sessionId, threadId)}?limit=100`
     );
 
     expect(page.status).toBe(200);
@@ -332,10 +345,15 @@ const transcriptOf = async (runtime: HarnessRuntime, sessionId: string): Promise
     return page.body.items as HarnessMessage[];
 };
 
-const regenerateCall = (runtime: HarnessRuntime, sessionId: string, body: Record<string, unknown>) =>
+const regenerateCall = (
+    runtime: HarnessRuntime,
+    sessionId: string,
+    body: Record<string, unknown>,
+    threadId = THREAD
+) =>
     runtime.api({
         method: 'POST',
-        pathname: HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdRegenerate(sessionId, THREAD),
+        pathname: HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdRegenerate(sessionId, threadId),
         mount: '/v1/harness',
         readBody: async <T>() => body as T
     });
@@ -1398,5 +1416,74 @@ describe('regenerate commit refusals (store)', () => {
         } finally {
             harness.setThreadMessages = original;
         }
+    });
+});
+
+describe('regenerate previewTranscript seam (T1)', () => {
+    it('sends the host-shaped request and writes only the regenerated entry', async () => {
+        const contexts: HarnessPreviewTranscriptContext[] = [];
+        const scripted = scriptedPreset('regen-shaped', respond(['shaped answer']), {
+            previewTranscript: (context) => {
+                contexts.push(context);
+
+                return {
+                    transcript: [{ role: 'system', content: 'injected preload' }, ...context.transcript]
+                };
+            }
+        });
+        const runtime = runtimeOf(tempRoot('shaped'), scripted.preset);
+        const threadId = `agent:${scripted.preset.name}`;
+        const sessionId = await createSession(runtime, SEED, 'regen-shaped');
+
+        const frames = await runStream(await regenerateCall(runtime, sessionId, { message_id: 'msg-3' }, threadId));
+
+        // The request carries the host block before the target's prefix, and the shaper saw the
+        // exact thread identity + projected prefix the route had.
+        expect(plain(scripted.requests[0]?.messages ?? [])).toEqual([
+            { role: 'system', content: 'injected preload' },
+            { role: 'system', content: 'sys' },
+            { role: 'user', content: 'question one' }
+        ]);
+        expect(contexts).toEqual([
+            {
+                agent: 'regen-shaped',
+                threadId,
+                transcript: [
+                    { role: 'system', content: 'sys' },
+                    { role: 'user', content: 'question one' }
+                ]
+            }
+        ]);
+        expect(frames[frames.length - 1]).toMatchObject({
+            type: 'done',
+            message: { content: 'shaped answer' }
+        });
+
+        // The committed transcript is unchanged except for the ONE regenerated entry.
+        expect(plain(await transcriptOf(runtime, sessionId, threadId))).toEqual([
+            { role: 'system', content: 'sys' },
+            { role: 'user', content: 'question one' },
+            { role: 'assistant', content: 'shaped answer' },
+            { role: 'user', content: 'question two' },
+            { role: 'assistant', content: 'old answer two' }
+        ]);
+    });
+
+    it('refuses the generation before any provider request when the shaper stops', async () => {
+        const scripted = scriptedPreset('regen-stop', respond(['never used']), {
+            previewTranscript: () => ({ stop: '[test] the selected source is gone' })
+        });
+        const runtime = runtimeOf(tempRoot('stop'), scripted.preset);
+        const threadId = `agent:${scripted.preset.name}`;
+        const sessionId = await createSession(runtime, SEED, 'regen-stop');
+        const before = plain(await transcriptOf(runtime, sessionId, threadId));
+
+        const frames = await runStream(await regenerateCall(runtime, sessionId, { message_id: 'msg-3' }, threadId));
+
+        expect(frames).toEqual([
+            { type: 'error', error: { message: '[test] the selected source is gone', code: 'preload-unavailable' } }
+        ]);
+        expect(scripted.requests).toEqual([]);
+        expect(plain(await transcriptOf(runtime, sessionId, threadId))).toEqual(before);
     });
 });

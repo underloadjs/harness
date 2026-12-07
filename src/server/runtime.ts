@@ -45,6 +45,7 @@ import type { ServerRuntimeConfiguration } from './config';
 import { loadEnvironmentFile } from './environment';
 import type { HarnessIndex } from './protocol';
 import { SessionStore } from './sessions';
+import type { SessionStoreOptions } from './sessions';
 // T15: the realtime stream. The runtime owns ONE broker per database root, so the epoch, the
 // addressed revision counters, and the live subscriptions are the same objects the HTTP API and
 // the WebSocket conversation report on. The stream module never imports this file, so there is no
@@ -163,6 +164,14 @@ export type HarnessRuntimeOptions = {
     // NOTE (same singleton rule as `settings`): the first call for a root builds the
     // runtime, so a later call for that root cannot change the execution model.
     runtime?: Partial<ServerRuntimeConfiguration>;
+    // THE DEPLOYMENT'S REGENERATE-REQUEST SHAPER FACTORY (T1/C2), forwarded verbatim to
+    // `SessionStoreOptions.previewTranscript`. The online regenerate route bypasses
+    // `turn.before`; a deployment that owns request-only context must shape the preview
+    // transcript too, or the context silently disappears on regenerate. The factory is called
+    // per session with that session's live plugin-settings provider, so one runtime serves
+    // every conversation without a shared mutable shaper. Omitted keeps the library identity
+    // default for every preset that reads the report.
+    previewTranscript?: SessionStoreOptions['previewTranscript'];
     // Override the key-free defaults advertised to clients.
     defaults?: HarnessIndex['defaults'];
     // Inject a prebuilt catalogue/store (tests). A supplied store still owns its
@@ -380,6 +389,11 @@ export const createHarnessRuntime = (options: HarnessRuntimeOptions = {}): Harne
                 // R1/R3: the store gets the RESOLVED runtime, so the execution model it
                 // enforces is the one this process reported - never a second guess.
                 runtime,
+                // T1/C2: the deployment's regenerate shaper factory, resolved per session by
+                // `buildHarness` and forwarded through the preset report.
+                ...(options.previewTranscript === undefined
+                    ? {}
+                    : { previewTranscript: options.previewTranscript }),
                 // T7: THE KNOWLEDGE ACCESSOR, on the same one-per-root rule as `pluginSettings`
                 // and the tool switch above. It is a FUNCTION, not the value, for one reason:
                 // the store builds harnesses inside its own constructor (a restored session,

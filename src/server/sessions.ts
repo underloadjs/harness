@@ -167,6 +167,9 @@ import type {
     HarnessMessage,
     HarnessPlugin,
     HarnessPluginMetadata,
+    HarnessPluginSettingsProvider,
+    HarnessPreviewTranscriptContext,
+    HarnessPreviewTranscriptResult,
     HarnessSnapshot,
     HarnessStateChangeEvent,
     HarnessThreadRecord,
@@ -1038,6 +1041,27 @@ export type SessionStoreOptions = {
     // execution model is a deployment property, and a session cannot opt into a promise the
     // process did not make.
     runtime?: ServerRuntimeConfiguration;
+    // THE DEPLOYMENT'S REGENERATE-REQUEST SHAPER FACTORY (T1/C2). The regenerate route
+    // bypasses `turn.before`, so a host that owns request-only context needs a policy on
+    // that path too. The factory is called for EVERY harness build with THAT SESSION's live
+    // `pluginSettings` provider; its result rides `HarnessPresetReport.previewTranscript`
+    // into a shipped/toolbox preset, which forwards it to
+    // `HarnessConfiguration.previewTranscript`. Absent keeps the library identity default,
+    // and a preset that ignores the report keeps it too (the documented report limit).
+    //
+    // A FACTORY, not a value: the shaper must read the session's own `source_id`/`enabled`
+    // values, and a session's provider does not exist until `buildHarness` is running. The
+    // second argument is the frozen preset name, so a deployment can return `undefined` for
+    // the preset whose factory installs its own SUPPORTED shaper (the `chat` card) and a
+    // fail-clear default for every other preset. The returned function is synchronous and
+    // request-only by the engine contract.
+    //
+    // The ROUTE reads this through `SessionStore.previewTranscriptFor`, so the policy also
+    // applies to a custom preset whose factory ignored `HarnessPresetReport.previewTranscript`.
+    previewTranscript?: (
+        provider: HarnessPluginSettingsProvider,
+        preset: string
+    ) => ((context: HarnessPreviewTranscriptContext) => HarnessPreviewTranscriptResult) | undefined;
     // D4: the IO worker client that owns this store's durable writes. Normally LEFT OUT and
     // created by the constructor when `runtime.ioExecution === 'worker'` (one client per
     // database root). Supplying one is the explicit override: a host that owns the thread's
@@ -2205,6 +2229,14 @@ export class SessionStore {
     // list so a host can inject a catalogue without a matching runtime plugin (a fixture),
     // and so the boot seams can derive it once (./harnesses/boot.ts) instead of twice.
     private readonly pluginDescriptors: readonly HarnessPluginMetadata[] | undefined;
+    // T1/C2: the deployment's regenerate-request shaper factory. Captured once by reference
+    // (see `SessionStoreOptions.previewTranscript`); `undefined` keeps the library identity.
+    private readonly previewTranscriptOf:
+        | ((
+              provider: HarnessPluginSettingsProvider,
+              preset: string
+          ) => ((context: HarnessPreviewTranscriptContext) => HarnessPreviewTranscriptResult) | undefined)
+        | undefined;
 
     private host?: LaneHost;
 
@@ -2275,6 +2307,9 @@ export class SessionStore {
         this.harnessPlugins = options.plugins;
         this.harnessCommands = options.harnessCommands;
         this.pluginDescriptors = options.pluginDescriptors;
+        // T1/C2: the regenerate shaper factory, resolved per build against that session's
+        // live provider. A deployment with no shaper leaves the library identity default.
+        this.previewTranscriptOf = options.previewTranscript;
 
         // T16: the operator's saved GLOBAL provider defaults (base URL + model). Read straight
         // from the document the host already loaded, so a `PATCH /config` survives a restart
@@ -3134,6 +3169,11 @@ export class SessionStore {
         // at all). One read, one object: `create` and every later turn of this session use the
         // SAME engine, so a store that lands mid-build cannot split the session in two.
         const knowledge = this.knowledgeOf();
+        // T1/C2: resolve the deployment's regenerate shaper for THIS build. The factory reads
+        // the session's live provider, so a `PATCH .../plugins/chat-preload` reaches the next
+        // regenerate without rebuilding the harness. A preset that does not forward the report
+        // member keeps the library identity default (the documented report limit).
+        const previewTranscript = this.previewTranscriptOf?.(plugins.provider, preset.name);
 
         const harness = preset.create(settings, progress, {
             stateChange,
@@ -3149,6 +3189,11 @@ export class SessionStore {
             // schedule a whole-document save on its own (src/types/index.ts
             // `HarnessDiagnosticEvent`, and `notePluginDiagnostic` below for the journal rule).
             diagnostic: (event: HarnessDiagnosticEvent): void => this.notePluginDiagnostic(current(), event),
+            // T1/C2: the deployment's regenerate shaper, already resolved against this
+            // session's provider above. Forwarded by `createToolboxHarness` into
+            // `HarnessConfiguration.previewTranscript`; the supported chat card installs its
+            // own shaper directly and deliberately does not read this member.
+            ...(previewTranscript === undefined ? {} : { previewTranscript }),
             // T5 (R2/R3) + R4: THIS SESSION'S live plugin settings provider. Every build path
             // lands here — `create` (a fresh session, seeded by copying the template store
             // down) and the restore path (a session rebuilt from its own persisted copy) — so
@@ -4996,6 +5041,16 @@ export class SessionStore {
             // edited the template and restarted — the exact coupling R4 removes. `?? {}` keeps
             // the rule one-sided: the session's own copy is the only source.
             const plugins = createPluginSettingsStore({
+                // T1: THE RESTORE CATALOGUE IS THE DEPLOYMENT'S, NOT THE SHIPPED MANIFEST.
+                // A session-scoped plugin row (and its durable `pluginSettings` shard) is
+                // validated against the descriptors this process booted with. Without this
+                // line, restoreSession fell back to BUILTIN_PLUGIN_DESCRIPTORS and dropped
+                // every HOST plugin setting as an unknown key — an operator's selected
+                // `chat-preload.source_id` vanished on the first restart even though the
+                // session file still carried it. Create-time wiring always passed the
+                // descriptors (`copyPluginSettingsStore(this.plugins)` shares them), so this
+                // is the missing restore twin, not a new scope rule.
+                ...(this.pluginDescriptors === undefined ? {} : { descriptors: this.pluginDescriptors }),
                 ...(record.pluginSettings === undefined ? {} : { values: record.pluginSettings })
             });
 
@@ -12701,6 +12756,45 @@ export class SessionStore {
         this.transcriptGenerations.set(session, created);
 
         return created;
+    }
+
+    /**
+     * T1/C2 — THE REGENERATE REQUEST SHAPER FOR THIS SESSION, installed policy first.
+     *
+     * The deployment factory is resolved against the session's own preset/provider, so a
+     * preset that never forwarded `HarnessPresetReport.previewTranscript` (a custom card,
+     * or a card written before that report member existed) still receives the deployment's
+     * fail-clear policy on the preview path. This is deliberately the ROUTE's read:
+     * `harness.previewTranscript` remains the per-built configuration for direct library
+     * callers, while the server path cannot silently omit a deployment policy because a
+     * preset factory ignored a report field.
+     *
+     * THE BUILT HARNESS'S SHAPER WINS WHEN IT DID ANYTHING. The supported `chat` card (and
+     * a custom card wired through the same helper) installs a real shaper; its `{ stop }` or
+     * non-identity transcript is authoritative, so the deployment default never overrides or
+     * duplicates it. Only an IDENTITY answer (the library default, or a policy that chose to
+     * do nothing) falls through to the deployment factory, whose purpose is exactly the
+     * fail-clear a preset that ignored the report member would otherwise miss. The identity
+     * test compares message REFERENCES, which every shipped identity shaper preserves
+     * (`[...context.transcript]`), so a real re-projection is never mistaken for "no policy".
+     */
+    previewTranscriptFor(
+        session: Session,
+        context: HarnessPreviewTranscriptContext
+    ): HarnessPreviewTranscriptResult {
+        const installed = session.harness.previewTranscript(context);
+
+        if ('stop' in installed) return installed;
+
+        const identity =
+            installed.transcript.length === context.transcript.length &&
+            installed.transcript.every((message, index) => message === context.transcript[index]);
+
+        if (!identity) return installed;
+
+        const deployment = this.previewTranscriptOf?.(session.plugins.provider, session.preset.name);
+
+        return deployment === undefined ? installed : deployment(context);
     }
 
     // C4: one thread's transcript in the shape the visualiser edits.

@@ -38,6 +38,7 @@ import { STANDALONE_MOUNT } from './api';
 import type { RunnerSettings } from './harnesses/types';
 import type { HarnessIndex } from './protocol';
 import { SessionStore } from './sessions';
+import type { SessionStoreOptions } from './sessions';
 // T15: the update stream. This listener owns its own broker (one epoch for this process), attaches
 // it to the SAME http.Server that answers the REST mount — no second port, no second root — and
 // closes it before the listener tears down. The hub beside it is the single source of the epoch and
@@ -101,6 +102,14 @@ export type StartServerOptions = {
     // refused by this build until the lane coordinator lands, and the refusal is an
     // error rather than a silent inline fallback.
     runtime?: Partial<ServerRuntimeConfiguration>;
+    // THE DEPLOYMENT'S REGENERATE-REQUEST SHAPER FACTORY (T1/C2), forwarded verbatim to
+    // `SessionStoreOptions.previewTranscript`. The online regenerate route bypasses
+    // `turn.before`; a deployment that owns request-only context must shape the preview
+    // transcript too, or the context silently disappears on regenerate. The factory is called
+    // per session with that session's live plugin-settings provider, so one listener can serve
+    // every conversation without a shared mutable shaper. Omitted keeps the library identity
+    // default for every preset that reads the report.
+    previewTranscript?: SessionStoreOptions['previewTranscript'];
     // T15: inject the update-stream mount (an embedder that already owns a broker, or a test with a
     // fixed epoch). Omitted means "create one for this listener", which is the normal case: the
     // standalone process then has exactly one epoch and one subscription set, shared by REST and WS.
@@ -307,6 +316,11 @@ export const startHarnessServer = async (options: StartServerOptions = {}): Prom
             // reports on `startHarnessServer().runtime`, so an operator's
             // HARNESS_THREAD_EXECUTION=worker is what the sessions actually get.
             runtime,
+            // T1/C2: the deployment's regenerate shaper factory, resolved per session by
+            // `buildHarness` and forwarded through the preset report.
+            ...(options.previewTranscript === undefined
+                ? {}
+                : { previewTranscript: options.previewTranscript }),
             // T7: one base, EVERY session. This is the line that makes a knowledge article
             // written by session A readable from session B and from the next restart, and the
             // line a session deletion cannot undo (the base belongs to the listener, not to a

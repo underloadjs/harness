@@ -270,6 +270,34 @@ describe('R-boot 2 — explicit configuration is honoured', () => {
         expect(boot.toolbox).toEqual({ sharedToolbox: false, extraTools: { probeTool } });
     });
 
+    it('forwards the report preview shaper into the built harness, and keeps identity when absent', () => {
+        const configuration = {
+            agents: agentsFromProfiles(['instruct'], SETTINGS),
+            entry: 'instruct',
+            ranks: { instruct: 'A' as const }
+        };
+        const shaper = () => ({ stop: 'preview policy' } as const);
+        const shaped = createToolboxHarness(configuration, SETTINGS, progress, {
+            previewTranscript: shaper
+        });
+        const plain = createToolboxHarness(configuration, SETTINGS, progress);
+
+        expect(
+            shaped.previewTranscript({
+                agent: 'instruct',
+                threadId: 'thread-1',
+                transcript: [{ role: 'user', content: 'target' }]
+            })
+        ).toEqual({ stop: 'preview policy' });
+        expect(
+            plain.previewTranscript({
+                agent: 'instruct',
+                threadId: 'thread-1',
+                transcript: [{ role: 'user', content: 'target' }]
+            })
+        ).toEqual({ transcript: [{ role: 'user', content: 'target' }] });
+    });
+
     it('builds a SESSION on the declared roster, the explicit tool and no shared toolbox', async () => {
         const runtime = createHarnessRuntime({
             settings: SETTINGS,
