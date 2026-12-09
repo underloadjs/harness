@@ -1870,6 +1870,23 @@ export type HarnessRegistryOptions = {
     // cannot regain the shared set through the generic HTTP path. Absent is the
     // historical shared toolbox for every existing caller.
     creation?: HarnessToolboxDefaults;
+    // PRESETS THIS DEPLOYMENT REQUIRES (host-declared). A name here is never removed by a
+    // durable deletion tombstone and cannot be deleted through `remove()`.
+    //
+    // WHY IT EXISTS: a host that injects its own card and creates every client session from
+    // it (the chat deployment's `chat`) would otherwise be bricked by a tombstone written
+    // from ANOTHER UI that happens to serve the same database — the card disappears on the
+    // next boot and the client's only create path answers `Unknown harness "chat".`, with
+    // no way back through the API. The tombstone records a decision about a SHIPPED card;
+    // a required card is a statement by THIS host about its own catalogue, so it wins.
+    // Every other tombstone still applies: this protects exactly the names the host states,
+    // not the shipped catalogue as a whole.
+    //
+    // The option is in-process policy, not durable state: `/harnesses` still reports the
+    // card as `builtin`, and a durable document never records a tombstone for a required
+    // name while this registry exists (a stale one already on disk is ignored and is
+    // dropped by the next save).
+    requiredPresets?: readonly string[];
 };
 
 export const createHarnessRegistry = (
@@ -1917,14 +1934,29 @@ export const createHarnessRegistry = (
     // between restarts.
     const deleted = new Set<string>();
 
+    // The host's required preset names (see `HarnessRegistryOptions.requiredPresets`).
+    // Trimmed at construction, exactly like the tombstone names, so `requiredPresets: [' chat ']`
+    // states the same identity as the card it protects.
+    const required = new Set<string>();
+
+    for (const value of options.requiredPresets ?? []) {
+        if (typeof value !== 'string') continue;
+
+        const name = value.trim();
+
+        if (name.length > 0) required.add(name);
+    }
+
     // Seed the tombstones BEFORE the templates are copied in, because a tombstoned
-    // template must never appear in `entries` at all.
+    // template must never appear in `entries` at all. A required name is the one
+    // exception: a stale tombstone from another host must not remove the card this
+    // deployment's own client creates sessions from.
     for (const value of options.deletedBuiltins ?? []) {
         if (typeof value !== 'string') continue;
 
         const name = value.trim();
 
-        if (name.length > 0) deleted.add(name);
+        if (name.length > 0 && !required.has(name)) deleted.add(name);
     }
 
     // R20.1: start from independent template copies, never the module constants.
@@ -2502,6 +2534,17 @@ export const createHarnessRegistry = (
             );
         }
 
+        // THE HOST'S REQUIRED CARD. This is the one DELETEs a deployment refuses: its own
+        // client creates sessions from this name, so removing it would leave the product
+        // answering 404 to every create until a restart. Checked AFTER the unknown-name
+        // 404 so a typo still reads as a typo.
+        if (required.has(name)) {
+            throw new HarnessRegistryError(
+                409,
+                `Harness "${name}" is required by this deployment and cannot be deleted.`
+            );
+        }
+
         entries.delete(name);
 
         // Only a built-in needs a tombstone, because only a built-in comes back on
@@ -2525,6 +2568,11 @@ export const createHarnessRegistry = (
             const name = value.trim();
 
             if (name.length === 0) continue;
+
+            // A required preset survives the durable document's tombstone (see
+            // `HarnessRegistryOptions.requiredPresets`). Skipping BOTH the removal and the
+            // tombstone record is what makes the next save drop the stale name.
+            if (required.has(name)) continue;
 
             entries.delete(name);
             deleted.add(name);
@@ -2565,7 +2613,12 @@ export const createHarnessRegistry = (
 
         deleted.clear();
 
-        for (const name of captured.deletedBuiltins) deleted.add(name);
+        // A rollback snapshot is derived from this registry, so it never holds a required
+        // name in its tombstone list. The filter keeps that invariant even for a snapshot a
+        // caller assembled by hand: restoring one can never re-tombstone a required card.
+        for (const name of captured.deletedBuiltins) {
+            if (!required.has(name)) deleted.add(name);
+        }
 
         // T19: the overlay rolls back with the entries. Guarded, because a snapshot
         // captured by a caller built before the agent layer carries no `agents` field, and

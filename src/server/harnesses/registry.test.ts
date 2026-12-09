@@ -1286,6 +1286,50 @@ describe('deleting a harness', () => {
         });
     });
 
+    it('keeps a host-required preset through a durable tombstone and refuses its removal', () => {
+        // The chat deployment states its own injected `chat` card as required: every client
+        // session it creates names that preset, so a tombstone written from another UI must
+        // not take it away (this is the fix for `Unknown harness "chat".` after a DELETE).
+        const registry = createHarnessRegistry(presets, {
+            requiredPresets: [' chat '],
+            deletedBuiltins: ['chat', 'instruct']
+        });
+
+        // Construction seeding honours the requirement (and trims the name, exactly like a
+        // tombstone value), while every OTHER tombstone still applies.
+        expect(registry.list().map((preset) => preset.name)).toEqual([
+            'general',
+            'research',
+            'workspace',
+            'reviewer',
+            'planner',
+            'debugger',
+            'chat'
+        ]);
+        expect(registry.deletedBuiltins()).toEqual(['instruct']);
+
+        // A tombstone replayed from the durable document is a no-op for the required card,
+        // and it is not recorded either — so the next save drops the stale name.
+        registry.restoreDeletedBuiltins(['chat']);
+        expect(registry.find('chat')).toBeDefined();
+        expect(registry.deletedBuiltins()).toEqual(['instruct']);
+
+        // A rollback snapshot cannot re-tombstone the required card.
+        registry.restore({
+            ...registry.snapshot(),
+            deletedBuiltins: [...registry.deletedBuiltins(), 'chat']
+        });
+        expect(registry.find('chat')).toBeDefined();
+        expect(registry.deletedBuiltins()).toEqual(['instruct']);
+
+        // The delete route's one refusal: a required card cannot be removed at runtime.
+        expect(registryError(() => registry.remove('chat'))).toEqual({
+            status: 409,
+            message: 'Harness "chat" is required by this deployment and cannot be deleted.'
+        });
+        expect(registry.find('chat')).toBeDefined();
+    });
+
     it('snapshots and restores entries, listing order, and tombstones', () => {
         const registry = createHarnessRegistry();
         const captured = registry.snapshot();
