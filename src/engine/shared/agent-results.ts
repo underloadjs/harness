@@ -200,14 +200,13 @@ export const referencedResultUnavailableNote = (label: string, status: string): 
 export const referencedResultDeletedNote = (label: string): string =>
     `#${label} is gone: its conversation was deleted before it produced a result, so there is no result to reuse. Tell the user that #${label} was deleted, then answer the rest of the request as normal.`;
 
-// Bounds. A submission may reference at most this many blocks; each block's
-// injected content is truncated to the per-block bound; and the WHOLE composed
-// run prompt (raw prompt + wrappers + content + truncation notices) is capped at
-// MAX_REFERENCE_TOTAL_CHARS, the same ceiling as a raw prompt. Truncation is
-// EXPLICIT (a visible marker), never a silent loss of text.
-export const MAX_AGENT_REFERENCES = 16;
-export const MAX_REFERENCE_CONTENT_CHARS = 100_000;
-export const MAX_REFERENCE_TOTAL_CHARS = 200_000;
+// NO reference bounds. A submission may reference any number of blocks, each
+// block's injected content is carried in full, and the composed run prompt is not
+// capped. The constants remain exported for callers that still read them, but each
+// is the largest exact integer, so no comparison can refuse or truncate.
+export const MAX_AGENT_REFERENCES = Number.MAX_SAFE_INTEGER;
+export const MAX_REFERENCE_CONTENT_CHARS = Number.MAX_SAFE_INTEGER;
+export const MAX_REFERENCE_TOTAL_CHARS = Number.MAX_SAFE_INTEGER;
 
 // A valid block label: exactly two ASCII LETTERS (the allocator's first+last
 // letter, or `AG` for a name with no ASCII letters) plus the conversation-scoped
@@ -222,7 +221,8 @@ export const REFERENCED_RESULTS_HEADER = '[referenced results - read-only contex
 export const REFERENCED_RESULTS_FOOTER = '[end referenced results]';
 
 // Exact rejection text when the raw prompt + section wrappers + content cannot be
-// made to fit the combined budget. The composer never truncates the USER prompt.
+// made to fit the combined budget. With the unbounded total above this can no
+// longer fire; the composer still never truncates the USER prompt.
 export const REFERENCED_RESULTS_BUDGET_MESSAGE = `The referenced results cannot fit within the ${MAX_REFERENCE_TOTAL_CHARS}-character combined prompt limit.`;
 
 // Normalise one typed/persisted label. Returns undefined when it is not a label

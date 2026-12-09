@@ -1275,9 +1275,8 @@ const readTurn = (value: unknown, label: string): SessionTurn => {
 // the server accepted is data, not cache: dropping one to keep a document small would lose a
 // fact the conversation already contains. Its size is bounded at the source instead — one
 // entry per accepted steer, and steering is only possible while a thread runs (the runtime
-// drains the queue at the next safe boundary), each submit already capped by
-// ../server/sessions.ts `MAX_INPUT_LENGTH` (200,000 characters) exactly like any other turn
-// prompt. `turn.events` is unbounded on the same reasoning; the 64-entry cap above belongs to
+// drains the queue at the next safe boundary), with no length cap on the submit itself.
+// `turn.events` is unbounded on the same reasoning; the 64-entry cap above belongs to
 // the AUDIT ring (a rolling operational record), not to this archive. The reader therefore
 // validates every ENTRY (below) and refuses no length.
 const readSteerTexts = (value: unknown, label: string): SessionTurn['steerTexts'] => {

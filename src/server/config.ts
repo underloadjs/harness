@@ -305,16 +305,13 @@ export const DEFAULT_RUNTIME_CONFIGURATION: ServerRuntimeConfiguration = {
     workerHandshakeMs: 60_000
 };
 
-// Shared bounds for client-supplied settings. A base URL is a URL, not a
-// document; a model name is an id. Both caps are generous (an OpenAI-compatible
-// gateway URL with a long provider path still fits) and exist so a settings body
-// cannot smuggle an unbounded string into every provider request.
-// (T6) Re-exported so the server layer, `.env.example` and any status surface quote
-// ONE set of names for these bounds.
+// Shared settings bounds. There is NO length cap on either value: a base URL and a
+// model name are accepted at whatever length the caller sends. The constants remain
+// exported for status surfaces, set to the largest exact integer so no check refuses.
 export { PROVIDER_TIMEOUT_MAX_MS };
 
-export const MAX_BASE_URL_LENGTH = 2048;
-export const MAX_MODEL_LENGTH = 256;
+export const MAX_BASE_URL_LENGTH = Number.MAX_SAFE_INTEGER;
+export const MAX_MODEL_LENGTH = Number.MAX_SAFE_INTEGER;
 
 // A rejected settings value. Carries an HTTP status so the dispatcher can map it
 // without knowing which field was wrong, exactly like HttpError/SessionError.

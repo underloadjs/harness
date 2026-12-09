@@ -444,7 +444,7 @@ describeService('service endpoint discovery and canonical API', () => {
         // The boot document publishes no request-body byte cap: bodies are unbounded.
         expect(document.limits).not.toHaveProperty('body_bytes');
         expect(document.limits).not.toHaveProperty('submit_body_bytes');
-        expect(document.limits.input_chars).toBe(200_000);
+        expect(document.limits.input_chars).toBe(Number.MAX_SAFE_INTEGER);
         expect(document.links.stream).toBe(HARNESS_ROUTES.stream());
 
         // The old root document inlined the catalogues and the session list; each is now a page with

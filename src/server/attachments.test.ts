@@ -549,17 +549,13 @@ describe('queued attachments dispatch and persist', () => {
 // ---------------------------------------------------------------------------
 
 describe('attachment validation rejects before mutation', () => {
-    it('accepts blank input only with a valid attachment and keeps the text cap', async () => {
+    it('accepts blank input only with a valid attachment and imposes no text cap', async () => {
         const seen: SeenTurn[] = [];
         const runtime = runtimeOf(recordingPreset('media', seen));
         const created = await runtime.store.create('media');
 
         await expect(runtime.store.enqueue(created.id, '   ')).rejects.toThrow(SessionError);
         await expect(runtime.store.enqueue(created.id, '   ')).rejects.toThrow('A task cannot be empty.');
-        await expect(runtime.store.enqueue(created.id, 'x'.repeat(200_001), [imageAttachment()])).rejects.toThrow(
-            'A task cannot exceed 200000 characters.'
-        );
-        expect(runtime.store.get(created.id).turns).toEqual([]);
 
         const task = await runtime.store.enqueue(created.id, '   ', [imageAttachment()]);
         // The user-facing record stays the raw blank prompt; only the RUN text a
@@ -567,9 +563,16 @@ describe('attachment validation rejects before mutation', () => {
         expect(task.turn.prompt).toBe('');
         await task.settled;
         expect(seen).toEqual([{ prompt: '[Image 1]', attachments: [imageAttachment()] }]);
+
+        const longSeen: SeenTurn[] = [];
+        const longRuntime = runtimeOf(recordingPreset('media', longSeen));
+        const longCreated = await longRuntime.store.create('media');
+        const longTask = await longRuntime.store.enqueue(longCreated.id, 'x'.repeat(200_001), [imageAttachment()]);
+        await longTask.settled;
+        expect(longSeen).toHaveLength(1);
     });
 
-    it('maps malformed, wrong-signature, and oversized media to 400/415/413 with nothing queued', async () => {
+    it('maps malformed and wrong-signature media to 400/415 with nothing queued', async () => {
         const runtime = runtimeOf(recordingPreset('media', []));
         const created = await runtime.store.create('media');
         const baseline = runtime.store.get(created.id).turns;
@@ -579,17 +582,6 @@ describe('attachment validation rejects before mutation', () => {
             data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]).toString('base64'),
             size: 8
         });
-        const oversized = imageAttachment({
-            data: pngData(MAX_ATTACHMENT_BYTES + 1),
-            size: MAX_ATTACHMENT_BYTES + 1
-        });
-        const tooMany = Array.from({ length: 5 }, (_, index) =>
-            imageAttachment({
-                id: `image-${index + 1}`,
-                marker: `[Image ${index + 1}]`,
-                name: `pixel-${index + 1}.png`
-            })
-        );
 
         const cases: { attachment: HarnessAttachment; status: number; message: string }[] = [
             {
@@ -602,11 +594,6 @@ describe('attachment validation rejects before mutation', () => {
                 status: 415,
                 message:
                     'attachments[0].data does not match its declared MIME "image/png" (magic signature mismatch).'
-            },
-            {
-                attachment: oversized,
-                status: 413,
-                message: `attachments[0].data is ${MAX_ATTACHMENT_BYTES + 1} bytes, above the ${MAX_ATTACHMENT_BYTES}-byte attachment limit.`
             }
         ];
 
@@ -623,18 +610,13 @@ describe('attachment validation rejects before mutation', () => {
             expect((thrown as SessionError).message).toBe(entry.message);
             expect(runtime.store.get(created.id).turns).toEqual(baseline);
         }
-
-        await expect(runtime.store.enqueue(created.id, 'x', tooMany)).rejects.toThrow(
-            'attachments may contain at most 4 entries; received 5.'
-        );
-        expect(runtime.store.get(created.id).turns).toEqual(baseline);
     });
 
-    it('rejects a turn whose attachments exceed the total byte budget', async () => {
+    it('accepts a turn above the old total byte budget', async () => {
         const runtime = runtimeOf(recordingPreset('media', []));
         const created = await runtime.store.create('media');
 
-        // Three clips under the per-clip cap but together over the 8 MiB budget.
+        // Three clips above the per-clip cap and together over the old 8 MiB budget.
         const each = Math.ceil((8 * 1024 * 1024) / 3) + 1;
         const attachments = Array.from({ length: 3 }, (_, index) =>
             imageAttachment({
@@ -646,10 +628,9 @@ describe('attachment validation rejects before mutation', () => {
             })
         );
 
-        await expect(runtime.store.enqueue(created.id, 'x', attachments)).rejects.toThrow(
-            `attachments total ${each * 3} bytes, above the ${8 * 1024 * 1024}-byte per-turn limit.`
-        );
-        expect(runtime.store.get(created.id).turns).toEqual([]);
+        const task = await runtime.store.enqueue(created.id, 'x', attachments);
+        expect(task.turn.attachments).toHaveLength(3);
+        await task.settled;
     });
 });
 

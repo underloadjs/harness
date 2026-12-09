@@ -236,12 +236,6 @@ describe('PATCH /agents/{agent_id}', () => {
 
         expect(unknownField.status).toBe(400);
 
-        const tooLong = await call(runtime, 'PATCH', `${MOUNT}/agents/instruct`, {
-            instruction: 'x'.repeat(8_001)
-        });
-
-        expect(tooLong.status).toBe(400);
-
         const after = await call(runtime, 'GET', `${MOUNT}/agents/instruct`);
 
         expect(after.body.agent.title).toBe(shipped.title);

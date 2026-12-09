@@ -211,13 +211,13 @@ describe('harness contract published numbers', () => {
     it('publishes the exact ServiceLimits block from the boot document', () => {
         expect(HARNESS_SERVICE_LIMITS).toEqual({
             // No body_bytes/submit_body_bytes: request bodies have no byte-size cap.
-            input_chars: 200000,
+            input_chars: 9007199254740991,
             pending_tasks: 100,
             thread_records: 256,
-            attachments_per_turn: 4,
-            attachment_bytes: 4194304,
-            total_attachment_bytes: 8388608,
-            result_references: 16,
+            attachments_per_turn: 9007199254740991,
+            attachment_bytes: 9007199254740991,
+            total_attachment_bytes: 9007199254740991,
+            result_references: 9007199254740991,
             // 10, not 4 (T1 2026-12-02): one `actionRequest` call may ask up to 10
             // questions and each is its own pending request, so the session bound has
             // to admit one full batch. It equals the engine cap and questionsMax.
@@ -267,7 +267,7 @@ describe('harness stream contract', () => {
             delta_chars_per_append_op: 2000,
             events_per_update_frame: 16,
             ids_per_invalidation_frame: 64,
-            max_client_frame_bytes: 16384,
+            max_client_frame_bytes: 9007199254740991,
             max_server_frame_bytes: 65536,
             client_messages_per_second: 32,
             heartbeat_interval_ms: 15000,

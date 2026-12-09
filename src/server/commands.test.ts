@@ -852,30 +852,16 @@ describe('POST /sessions/:id/tasks slash commands', () => {
         expect(before.turns[0].id).toBe(store.get(id).turns[0].id);
     });
 
-    // C8-m5: dispatch() must refuse what a command cannot express BEFORE it bounds the
-    // text, which is the order enqueue() uses (attachments validated first, then
-    // `validateInput`). Before this fix `validateInput` ran first, so an over-long
-    // command that also carried a clip answered 413 where the queue path answers the
-    // attachment problem.
-    it('answers the attachment/reference rejection before the input length bound', async () => {
+    // C8-m5: dispatch() must refuse what a command cannot express. There is no text
+    // length bound, so the attachment/reference refusal is the only rejection this
+    // line can produce.
+    it('answers the attachment/reference rejection for a long command line', async () => {
         pinClock();
         const fixture = scriptedFixture();
         const store = createStore([fixture.preset]);
         const created = await store.create('instruct');
 
-        // 200 001 characters: one past MAX_INPUT_LENGTH (sessions.ts line 218).
         const overLong = `/task add ${'x'.repeat(200_001)}`;
-
-        // The same line WITHOUT the attachment keeps the length answer — moving the
-        // rejections up front must not soften the shared bound.
-        const lengthFailure = await store
-            .dispatch(created.id, overLong)
-            .then(() => undefined)
-            .catch((error: unknown) => error as SessionError);
-
-        expect(lengthFailure).toBeInstanceOf(SessionError);
-        expect(lengthFailure?.status).toBe(413);
-        expect(lengthFailure?.message).toBe('A task cannot exceed 200000 characters.');
 
         // WITH the attachment the media rule wins (400), exactly like enqueue().
         const mediaFailure = await store

@@ -64,20 +64,20 @@ const image = (overrides: Partial<HarnessAttachment> = {}): HarnessAttachment =>
 });
 
 describe('constants', () => {
-    it('exposes the frozen limits', () => {
-        expect(MAX_ATTACHMENTS_PER_TURN).toBe(4);
-        expect(MAX_ATTACHMENT_BYTES).toBe(4 * 1024 * 1024);
-        expect(MAX_TOTAL_ATTACHMENT_BYTES).toBe(8 * 1024 * 1024);
+    it('exposes the unbounded upload gates and the trusted download cap', () => {
+        expect(MAX_ATTACHMENTS_PER_TURN).toBe(Number.MAX_SAFE_INTEGER);
+        expect(MAX_ATTACHMENT_BYTES).toBe(Number.MAX_SAFE_INTEGER);
+        expect(MAX_TOTAL_ATTACHMENT_BYTES).toBe(Number.MAX_SAFE_INTEGER);
         expect(MAX_DOWNLOAD_ATTACHMENT_BYTES).toBe(20 * 1024 * 1024);
     });
 
     it('derives the two profiles from those numbers, never from each other', () => {
-        // The public upload contract is unchanged: a browser still cannot push a
-        // 20 MiB file through a submit body.
+        // The public upload contract is unbounded: no count, per-file size, or total
+        // size can refuse a browser upload.
         expect(UPLOAD_ATTACHMENT_LIMITS).toEqual({
-            perAttachmentBytes: 4 * 1024 * 1024,
-            totalBytes: 8 * 1024 * 1024,
-            count: 4
+            perAttachmentBytes: Number.MAX_SAFE_INTEGER,
+            totalBytes: Number.MAX_SAFE_INTEGER,
+            count: Number.MAX_SAFE_INTEGER
         });
 
         // The download profile is the trusted one: 20 MiB PER FILE, and a whole
@@ -130,10 +130,8 @@ describe('limits profiles', () => {
         data: fiveMeb.toString('base64')
     };
 
-    it('refuses above 4 MiB under the default (upload) profile', () => {
-        expect(() => validateAttachments([fiveMebFile])).toThrow(
-            'attachments[0].data exceeds the 4194304-byte attachment limit.'
-        );
+    it('accepts above 4 MiB under the unbounded upload profile', () => {
+        expect(validateAttachments([fiveMebFile])).toEqual([fiveMebFile]);
     });
 
     it('accepts the same bytes under the download profile', () => {
@@ -264,14 +262,12 @@ describe('validateAttachments', () => {
         expect(() => validateAttachments(null)).toThrow('attachments must be an array.');
     });
 
-    it('rejects more than the per-turn count', () => {
-        const entries = Array.from({ length: MAX_ATTACHMENTS_PER_TURN + 1 }, (_, index) =>
+    it('accepts more than the old per-turn count', () => {
+        const entries = Array.from({ length: 5 }, (_, index) =>
             image({ id: `id-${index}`, marker: `[Image ${index + 1}]` })
         );
 
-        expect(() => validateAttachments(entries)).toThrow(
-            'attachments may contain at most 4 entries; received 5.'
-        );
+        expect(validateAttachments(entries)).toHaveLength(5);
     });
 
     it('rejects duplicate ids and duplicate markers', () => {
@@ -455,19 +451,15 @@ describe('validateAttachments', () => {
         ).toThrow('attachments[0].data does not match its declared MIME "audio/wav" (magic signature mismatch).');
     });
 
-    it('rejects one attachment above the per-file byte limit', () => {
-        // Canonical base64 of zero bytes: padding-free groups decode 3 bytes per
-        // 4 characters, so this is the smallest string that exceeds the limit.
-        const decoded = Math.ceil((MAX_ATTACHMENT_BYTES + 1) / 3) * 3;
-        const data = 'A'.repeat((decoded / 3) * 4);
+    it('accepts an attachment above the old per-file byte limit', () => {
+        const payload = Buffer.concat([Buffer.from(PNG_BYTES), Buffer.alloc(5 * 1024 * 1024)]);
+        const data = payload.toString('base64');
 
-        expect(() => validateAttachments([image({ data, size: decoded })])).toThrow(
-            `attachments[0].data is ${decoded} bytes, above the ${MAX_ATTACHMENT_BYTES}-byte attachment limit.`
-        );
+        expect(validateAttachments([image({ data, size: payload.length })])).toHaveLength(1);
     });
 
-    it('rejects a turn above the total byte limit', () => {
-        // Three ~3 MiB images: each is legal, the sum is not.
+    it('accepts a turn above the old total byte limit', () => {
+        // Three ~3 MiB images: each is legal, the sum exceeds the old 8 MiB budget.
         const chunkBytes = 3 * 1024 * 1024;
         const prefix = Buffer.from(PNG_BYTES);
         const payload = Buffer.concat([prefix, Buffer.alloc(chunkBytes - prefix.length)]);
@@ -477,8 +469,6 @@ describe('validateAttachments', () => {
             image({ id: `img-${index}`, marker: `[Image ${index}]`, data, size })
         );
 
-        expect(() => validateAttachments(entries)).toThrow(
-            `attachments total ${size * 3} bytes, above the ${MAX_TOTAL_ATTACHMENT_BYTES}-byte per-turn limit.`
-        );
+        expect(validateAttachments(entries)).toHaveLength(3);
     });
 });

@@ -69,18 +69,10 @@ export type AgentOverrideFields = {
     guidelines?: string[];
 };
 
-// Bounds and text rules mirror ./registry.ts (which owns HARNESS-level text), because a
-// client must not be able to write a 4 MB prompt into an agent profile while the harness
-// name field is capped at 120. Kept local on purpose: importing the registry would make
-// the dependency cycle (registry -> toolbox -> this module -> registry).
-const MAX_TITLE_LENGTH = 120;
-const MAX_DESCRIPTION_LENGTH = 2_000;
-const MAX_INSTRUCTION_LENGTH = 8_000;
-const MAX_GUIDELINES = 64;
-const MAX_GUIDELINE_LENGTH = 1_000;
-
-// Instruction/guideline text keeps its prose shape (tab/newline/CR allowed, every other
-// control character rejected) — the same rule the per-harness instruction override uses.
+// Text rules mirror ./registry.ts (which owns HARNESS-level text): prose keeps its
+// shape, and there is NO length bound on any field. Kept local on purpose: importing
+// the registry would make the dependency cycle (registry -> toolbox -> this module ->
+// registry).
 const PROSE_PATTERN = /^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/;
 
 /** A layer failure with an HTTP status, so the dispatcher maps it instead of guessing. */
@@ -98,12 +90,10 @@ const invalid = (message: string): never => {
     throw new AgentStateError(400, message);
 };
 
-const normalizeText = (value: string, field: string, max: number): string => {
+const normalizeText = (value: string, field: string): string => {
     const text = value.trim();
 
     if (text.length === 0) invalid(`\`agent.${field}\` cannot be empty. Send null to restore the shipped value.`);
-
-    if (text.length > max) invalid(`\`agent.${field}\` cannot exceed ${max} characters.`);
 
     if (!PROSE_PATTERN.test(text)) invalid(`\`agent.${field}\` contains control characters.`);
 
@@ -112,12 +102,11 @@ const normalizeText = (value: string, field: string, max: number): string => {
 
 // Validate a stated `guidelines` list. `[]` is the explicit clear (the contract says an
 // empty array means "no guidelines", and `agentInstruction` composes zero bullets), while
-// a blank or oversized entry is a visible 400 rather than a silently dropped line.
+// a blank entry is a visible 400 rather than a silently dropped line. Neither the number
+// of entries nor the length of one entry is bounded.
 const normalizeGuidelines = (value: readonly string[]): string[] => {
-    if (value.length > MAX_GUIDELINES) invalid(`\`agent.guidelines\` cannot exceed ${MAX_GUIDELINES} entries.`);
-
     return value.map((entry, index) =>
-        normalizeText(typeof entry === 'string' ? entry : invalid(`\`agent.guidelines[${index}]\` must be a string.`), `guidelines[${index}]`, MAX_GUIDELINE_LENGTH)
+        normalizeText(typeof entry === 'string' ? entry : invalid(`\`agent.guidelines[${index}]\` must be a string.`), `guidelines[${index}]`)
     );
 };
 
@@ -218,15 +207,15 @@ export const createAgentState = (
         const fields: AgentOverrideFields = {};
 
         if (patch.title !== undefined && patch.title !== null) {
-            fields.title = normalizeText(String(patch.title), 'title', MAX_TITLE_LENGTH);
+            fields.title = normalizeText(String(patch.title), 'title');
         }
 
         if (patch.description !== undefined && patch.description !== null) {
-            fields.description = normalizeText(String(patch.description), 'description', MAX_DESCRIPTION_LENGTH);
+            fields.description = normalizeText(String(patch.description), 'description');
         }
 
         if (patch.instruction !== undefined && patch.instruction !== null) {
-            fields.instruction = normalizeText(String(patch.instruction), 'instruction', MAX_INSTRUCTION_LENGTH);
+            fields.instruction = normalizeText(String(patch.instruction), 'instruction');
         }
 
         if (patch.guidelines !== undefined && patch.guidelines !== null) {

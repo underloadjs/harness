@@ -196,10 +196,10 @@ describe('snapshot attachments', () => {
             5242880
         );
 
-        // The identical bytes are still refused as a user upload.
-        expect(() =>
-            session([{ role: 'user', content: 'see [File 1]', attachments: [media] }]).snapshot()
-        ).toThrow('attachments[0].data exceeds the 4194304-byte attachment limit.');
+        // The identical bytes are accepted as a user upload too: the upload byte
+        // cap is gone, while tool media keeps its own trusted download profile.
+        const uploaded = session([{ role: 'user', content: 'see [File 1]', attachments: [media] }]).snapshot();
+        expect(uploaded.agents.writer.messages[0].attachments?.[0].size).toBe(5242880);
     });
 
     it('refuses a stored tool attachment whose bytes contradict its declared size', () => {

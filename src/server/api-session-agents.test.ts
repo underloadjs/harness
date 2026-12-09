@@ -518,6 +518,29 @@ describe('session agent bindings', () => {
         expect(brain.messages[0].content).toBe(agentInstruction(effectiveAgentProfile(entryAgent)!));
     });
 
+    it('accepts a session instruction of any length', async () => {
+        const { api, store } = openInMemory();
+        const sessionId = await createSession(api);
+        const entryAgent = store.liveSession(sessionId).definition.entry as string;
+        const long = 'x'.repeat(20_000);
+
+        const patched = jsonOf(
+            await call(api, 'PATCH', `${MOUNT}/sessions/${sessionId}/agents/${entryAgent}`, {
+                instruction: long
+            })
+        );
+
+        expect(patched.status).toBe(200);
+        expect(patched.body.agent.instruction_chars).toBe(long.length);
+        expect(store.liveSession(sessionId).harness.agents[entryAgent].instructions).toEqual([long]);
+
+        const read = jsonOf(
+            await call(api, 'GET', `${MOUNT}/sessions/${sessionId}/agents/${entryAgent}/instruction`)
+        );
+        expect(read.body.instruction).toBe(long);
+        expect(read.body.chars).toBe(long.length);
+    });
+
     it('refuses to detach the entry agent, an unknown member, or a retired profile', async () => {
         const { api, registry, store } = openInMemory();
         const sessionId = await createSession(api);

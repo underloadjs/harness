@@ -169,12 +169,6 @@ describe('createAgentState validation', () => {
             message: '`agent.title` cannot be empty. Send null to restore the shipped value.'
         });
 
-        expect(refused(() => state.patch('instruct', { description: 'x'.repeat(2_001) })).status).toBe(400);
-
-        expect(
-            refused(() => state.patch('instruct', { description: 'x'.repeat(2_001) })).message
-        ).toBe('`agent.description` cannot exceed 2000 characters.');
-
         expect(refused(() => state.patch('instruct', { instruction: 'a\u0000b' })).message).toBe(
             '`agent.instruction` contains control characters.'
         );
@@ -189,6 +183,15 @@ describe('createAgentState validation', () => {
 
         // A refusal never touched the layer.
         expect(state.overridesOf('instruct')).toEqual({});
+    });
+
+    it('accepts text of any length', () => {
+        const state = createAgentState();
+        const long = 'x'.repeat(50_000);
+
+        expect(state.patch('instruct', { description: long }).description).toBe(long);
+        expect(state.patch('instruct', { instruction: long }).instruction).toBe(long);
+        expect(state.patch('instruct', { guidelines: [long] }).guidelines).toEqual([long]);
     });
 
     it('answers 404 for an unknown id, a retired id, and a repeat retire', () => {

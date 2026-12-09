@@ -421,13 +421,15 @@ describe('the frame codec', () => {
         client.socket.destroy();
     });
 
-    it('closes 1009 when a client frame exceeds max_client_frame_bytes', async () => {
+    it('does not close 1009 when a client frame exceeds the old max_client_frame_bytes', async () => {
         const client = rawConnect({ protocol: HARNESS_WS_SUBPROTOCOL });
         await client.handshake;
 
-        // 16384 is the fixed contract cap; one byte more must be refused, not buffered.
+        // The old 16384-byte cap is gone; a 16,385-byte frame reaches the client-union
+        // parser. Three consecutive invalid frames are the union's 1007 close, never an
+        // oversize 1009.
         const oversize = Buffer.alloc(16_385, 0x61);
-        const header = Buffer.alloc(6);
+        const header = Buffer.alloc(8);
         header[0] = 0x81;
         header[1] = 0xfe | 0x80;
         header.writeUInt16BE(oversize.length, 2);
@@ -436,8 +438,10 @@ describe('the frame codec', () => {
         for (let i = 0; i < oversize.length; i += 1) oversize[i] ^= maskKey[i % 4];
 
         client.socket.write(Buffer.concat([header, oversize]));
+        client.socket.write(buildFrame(0x1, 'not json'));
+        client.socket.write(buildFrame(0x1, 'not json'));
 
-        expect(await closeCode(client)).toBe(1009);
+        expect(await closeCode(client)).toBe(1007);
         client.socket.destroy();
     });
 
@@ -553,12 +557,13 @@ describe('the frame codec', () => {
         client.socket.destroy();
     });
 
-    it('closes 1009 when a FRAGMENTED message exceeds the byte budget', async () => {
+    it('does not close 1009 when a FRAGMENTED message exceeds the old byte budget', async () => {
         const client = rawConnect({ protocol: HARNESS_WS_SUBPROTOCOL });
         await client.handshake;
 
-        // Each frame is under the 16384-byte cap; only the SUM is over it. A server that sizes each
-        // fragment alone would buffer an unbounded message from a hostile peer.
+        // Each frame and their SUM exceed the old 16384-byte budget. There is no byte
+        // budget now, so the completed message reaches the client-union parser: three
+        // consecutive invalid frames close 1007, never an oversize 1009.
         const chunk = Buffer.alloc(9000, 0x61);
         const frameOf = (fin: boolean, opcode: number): Buffer => {
             // 2 flag/length bytes + 2 extended-length bytes + 4 mask-key bytes = 8 header bytes.
@@ -577,8 +582,10 @@ describe('the frame codec', () => {
         client.socket.write(frameOf(false, 0x1));
         client.socket.write(frameOf(false, 0x0));
         client.socket.write(frameOf(true, 0x0));
+        client.socket.write(buildFrame(0x1, 'not json'));
+        client.socket.write(buildFrame(0x1, 'not json'));
 
-        expect(await closeCode(client)).toBe(1009);
+        expect(await closeCode(client)).toBe(1007);
         client.socket.destroy();
     });
 

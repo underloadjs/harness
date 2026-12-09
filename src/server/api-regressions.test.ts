@@ -51,11 +51,6 @@ const SETTINGS: RunnerSettings = {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-// The shared bounds, spelled here rather than imported from ./config.ts so a change to a cap
-// fails this file loudly (it is the route's answer that is pinned, not the constant).
-const BASE_URL_CAP_MESSAGE = 'A provider base URL cannot exceed 2048 characters.';
-const MODEL_CAP_MESSAGE = 'A model name cannot exceed 256 characters.';
-
 const deferred = (): { promise: Promise<void>; resolve: () => void } => {
     let resolve!: () => void;
     const promise = new Promise<void>((done) => {
@@ -190,55 +185,33 @@ afterEach(() => {
 });
 
 describe('PATCH /config validates its input and mutates nothing when it refuses', () => {
-    it('refuses an over-cap base_url with the shared validator message and keeps the defaults usable', async () => {
+    it('accepts a base_url above the old cap and keeps the defaults usable', async () => {
         const runtime = runtimeOf([gatedFixture().preset]);
         const call = callOf(runtime);
 
-        // 2_049 characters: one past `MAX_BASE_URL_LENGTH` (./config.ts:140).
+        // 2_049 characters: the old `MAX_BASE_URL_LENGTH` boundary. There is no cap now.
         const over = 'y'.repeat(2_049);
-        const refused = await call('PATCH', HARNESS_ROUTES.config(), { settings: { base_url: over } });
+        const accepted = await call('PATCH', HARNESS_ROUTES.config(), { settings: { base_url: over } });
 
-        expect(refused.kind).toBe('json');
-        if (refused.kind !== 'json') throw new Error('expected JSON');
-        expect(refused.status).toBe(400);
-        // The SAME words the shared validator uses (./config.ts:424-426), because a client that
-        // gets 200 here and 400 from `POST /sessions` has no way to find out which body broke.
-        expect(refused.body).toEqual({ error: { message: BASE_URL_CAP_MESSAGE } });
+        expect(accepted.kind).toBe('json');
+        if (accepted.kind !== 'json') throw new Error('expected JSON');
+        expect(accepted.status).toBe(200);
+        expect((await readConfig(call)).defaults.base_url).toBe(over);
 
-        // Nothing moved: `defaults` is still the endpoint the store boots with.
-        expect((await readConfig(call)).defaults).toEqual({
-            base_url: 'http://scripted.invalid/v1',
-            model: 'scripted/test',
-            has_api_key: true
-        });
-
-        // The regression in one line: before the fix this answered 400 with
-        // `A provider base URL cannot exceed 2048 characters.` for a body that named no base URL,
-        // because the poisoned DEFAULT was validated at session creation instead.
         await expect(readOk(call, 'POST', HARNESS_ROUTES.sessions(), 201, { harness: 'gated' })).resolves.toBeDefined();
-
-        // Exactly at the cap is a legal value (a bound, not a style rule).
-        const atCap = await call('PATCH', HARNESS_ROUTES.config(), { settings: { base_url: 'y'.repeat(2_048) } });
-        expect(atCap.kind === 'json' && atCap.status).toBe(200);
-        expect((await readConfig(call)).defaults.base_url).toBe('y'.repeat(2_048));
     });
 
-    it('refuses an over-cap model and leaves every other setting untouched', async () => {
+    it('accepts a model above the old cap', async () => {
         const runtime = runtimeOf([gatedFixture().preset]);
         const call = callOf(runtime);
 
-        const refused = await call('PATCH', HARNESS_ROUTES.config(), { settings: { model: 'm'.repeat(257) } });
+        const model = 'm'.repeat(257);
+        const accepted = await call('PATCH', HARNESS_ROUTES.config(), { settings: { model } });
 
-        expect(refused.kind).toBe('json');
-        if (refused.kind !== 'json') throw new Error('expected JSON');
-        expect(refused.status).toBe(400);
-        expect(refused.body).toEqual({ error: { message: MODEL_CAP_MESSAGE } });
-
-        expect((await readConfig(call)).defaults).toEqual({
-            base_url: 'http://scripted.invalid/v1',
-            model: 'scripted/test',
-            has_api_key: true
-        });
+        expect(accepted.kind).toBe('json');
+        if (accepted.kind !== 'json') throw new Error('expected JSON');
+        expect(accepted.status).toBe(200);
+        expect((await readConfig(call)).defaults.model).toBe(model);
 
         await expect(readOk(call, 'POST', HARNESS_ROUTES.sessions(), 201, { harness: 'gated' })).resolves.toBeDefined();
     });
@@ -264,15 +237,6 @@ describe('PATCH /config validates its input and mutates nothing when it refuses'
             model: 'scripted/test',
             has_api_key: true
         });
-
-        // An oversize value in the same body as a VALID new credential issues nothing: the
-        // T28 credential scope is only reassigned by a patch that commits.
-        const credential = await call('PATCH', HARNESS_ROUTES.config(), {
-            settings: { base_url: 'y'.repeat(2_049), api_key: 'client-key' }
-        });
-
-        expect(credential.kind === 'json' && credential.status).toBe(400);
-        expect((await readConfig(call)).defaults.has_api_key).toBe(true);
 
         // A committed key write still flips the claim, and the key is never echoed.
         const issued = await readOk<{ defaults: Record<string, unknown> }>(

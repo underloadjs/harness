@@ -677,18 +677,16 @@ describe('creating a harness', () => {
         expect(
             registryError(() => registry.create({ name: 'x', agents: ['instruct'], title: '   ' }))
         ).toEqual({ status: 400, message: '`title` cannot be empty.' });
+    });
 
-        expect(
-            registryError(() =>
-                registry.create({ name: 'x', agents: ['instruct'], title: 'a'.repeat(121) })
-            )
-        ).toEqual({ status: 400, message: '`title` cannot exceed 120 characters.' });
+    it('accepts title and description of any length', () => {
+        const registry = createHarnessRegistry();
+        const title = 'a'.repeat(50_000);
+        const description = 'b'.repeat(50_000);
+        const created = registry.create({ name: 'long-text', agents: ['instruct'], title, description });
 
-        expect(
-            registryError(() =>
-                registry.create({ name: 'x', agents: ['instruct'], description: 'a'.repeat(2001) })
-            )
-        ).toEqual({ status: 400, message: '`description` cannot exceed 2000 characters.' });
+        expect(created.title).toBe(title);
+        expect(created.description).toBe(description);
     });
 });
 
@@ -1416,19 +1414,6 @@ describe('per-agent model overrides', () => {
                 registry.create({
                     name: 'x',
                     agents: ['instruct'],
-                    agentModels: { instruct: 'a'.repeat(201) }
-                })
-            )
-        ).toEqual({
-            status: 400,
-            message: '`agentModels.instruct` cannot exceed 200 characters.'
-        });
-
-        expect(
-            registryError(() =>
-                registry.create({
-                    name: 'x',
-                    agents: ['instruct'],
                     agentModels: { instruct: 'bad\nmodel' }
                 })
             )
@@ -1699,19 +1684,6 @@ describe('per-agent instruction overrides', () => {
             status: 400,
             message:
                 '`agentInstructions.instruct` cannot be empty. Omit the key to run the trusted instruction.'
-        });
-
-        expect(
-            registryError(() =>
-                registry.create({
-                    name: 'x',
-                    agents: ['instruct'],
-                    agentInstructions: { instruct: 'a'.repeat(8_001) }
-                })
-            )
-        ).toEqual({
-            status: 400,
-            message: '`agentInstructions.instruct` cannot exceed 8000 characters.'
         });
 
         expect(
@@ -2645,20 +2617,17 @@ describe('per-agent preset history (U6)', () => {
             message: '`agentPrefixes.instruct`[0] needs a string "content". Received 7.'
         });
 
-        // THE BOUNDS, stated once in this file and read by every layer (registry.ts
-        // `MAX_PREFIX_TURNS` / `MAX_PREFIX_TURN_CHARS`, and the contract's `maxItems` / `maxLength`).
+        // THE COUNT BOUND, stated once in this file and read by every layer (registry.ts
+        // `MAX_PREFIX_TURNS`, and the contract's `maxItems`). A turn's CONTENT has no
+        // length bound.
         expect(
             refusal({ instruct: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) })
         ).toEqual({
             status: 400,
             message: '`agentPrefixes.instruct` cannot hold more than 64 turns. Received 65.'
         });
-        expect(refusal({ instruct: [{ role: 'user', content: 'a'.repeat(32_001) }] })).toEqual({
-            status: 400,
-            message: '`agentPrefixes.instruct`[0] content cannot exceed 32000 characters.'
-        });
 
-        // The bound itself is inclusive on both axes.
+        // The count bound itself is inclusive.
         const atTheBound = registry.create({
             name: 'at-bound',
             agents: ['instruct'],

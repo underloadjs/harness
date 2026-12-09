@@ -96,16 +96,12 @@ describe('mergeSettings', () => {
         });
     });
 
-    it('caps the base URL and model length', () => {
-        expect(() => mergeSettings(DEFAULTS, { baseURL: 'x'.repeat(2_049) })).toThrowError(
-            new SettingsError('A provider base URL cannot exceed 2048 characters.')
-        );
-        expect(() => mergeSettings(DEFAULTS, { model: 'x'.repeat(257) })).toThrowError(
-            new SettingsError('A model name cannot exceed 256 characters.')
-        );
+    it('accepts any base URL and model length', () => {
+        const longURL = 'x'.repeat(2_049);
+        const longModel = 'x'.repeat(257);
 
-        // Exactly at the cap is accepted.
-        expect(mergeSettings(DEFAULTS, { model: 'x'.repeat(256) }).model).toBe('x'.repeat(256));
+        expect(mergeSettings(DEFAULTS, { baseURL: longURL }).baseURL).toBe(longURL);
+        expect(mergeSettings(DEFAULTS, { model: longModel }).model).toBe(longModel);
     });
 
     it('rejects non-string fields with a field-naming 400', () => {

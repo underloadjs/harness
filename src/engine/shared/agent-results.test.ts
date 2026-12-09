@@ -8,9 +8,6 @@ import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '../harness';
 import {
     AGENT_REFERENCE_LABEL_PATTERN,
-    MAX_AGENT_REFERENCES,
-    MAX_REFERENCE_TOTAL_CHARS,
-    REFERENCED_RESULTS_BUDGET_MESSAGE,
     REFERENCED_RESULTS_FOOTER,
     REFERENCED_RESULTS_HEADER,
     agentLabelParts,
@@ -593,16 +590,6 @@ describe('readAgentResultReferenceList', () => {
                 { turnId: 't1', label: 'RH1' }
             ])
         ).toThrow(new TypeError('references[1] duplicates turn "t1" with the same thread.'));
-        expect(() =>
-            readAgentResultReferenceList(
-                Array.from({ length: MAX_AGENT_REFERENCES + 1 }, (_, index) => ({
-                    turnId: `t${index}`,
-                    label: 'IT1'
-                }))
-            )
-        ).toThrow(
-            new TypeError(`references cannot contain more than ${MAX_AGENT_REFERENCES} entries.`)
-        );
     });
 });
 
@@ -665,7 +652,7 @@ describe('reference prompt composition', () => {
         expect(boundAgentResultContent('abc', 2)).toBe('');
     });
 
-    it('keeps a truncated composition at exactly the combined 200k budget', () => {
+    it('keeps a long composition whole, with no combined ceiling', () => {
         const prompt = 'x'.repeat(199_700);
         const content = 'r'.repeat(5_000);
         const result = composeAgentResultPrompt(prompt, [
@@ -681,16 +668,19 @@ describe('reference prompt composition', () => {
             }
         ]);
 
-        // The raw prompt is preserved verbatim, and the TOTAL never exceeds the
-        // combined ceiling. A truncated block fills the remaining space exactly.
+        // The raw prompt is preserved verbatim, and the referenced content is carried
+        // in full: there is no truncation marker and no 200k ceiling.
         expect(result.slice(0, prompt.length)).toBe(prompt);
-        expect(result.length).toBe(MAX_REFERENCE_TOTAL_CHARS);
-        expect(result.startsWith(`${prompt}\n\n${REFERENCED_RESULTS_HEADER}\n--- #IT1 | agent instruct | turn turn-1 ---\n`)).toBe(true);
-        expect(result.endsWith(`--- end #IT1 ---\n${REFERENCED_RESULTS_FOOTER}`)).toBe(true);
-        expect(result).toContain('\n...[truncated ');
+        expect(result.length).toBe(
+            prompt.length +
+                `\n\n${REFERENCED_RESULTS_HEADER}\n--- #IT1 | agent instruct | turn turn-1 ---\n${content}\n--- end #IT1 ---\n${REFERENCED_RESULTS_FOOTER}`.length
+        );
+        expect(result).toContain(content);
+        expect(result).not.toContain('...[truncated ');
+        expect(result.length).toBeGreaterThan(200_000);
     });
 
-    it('rejects when the raw prompt leaves no capacity for a reference', () => {
+    it('accepts a raw prompt larger than the old combined budget', () => {
         const entry = {
             block: {
                 turnId: 'turn-1',
@@ -701,10 +691,13 @@ describe('reference prompt composition', () => {
             },
             content: 'answer'
         };
+        const prompt = 'x'.repeat(200_000);
 
-        expect(() => composeAgentResultPrompt('x'.repeat(MAX_REFERENCE_TOTAL_CHARS), [entry])).toThrow(
-            new Error(REFERENCED_RESULTS_BUDGET_MESSAGE)
-        );
+        const result = composeAgentResultPrompt(prompt, [entry]);
+
+        expect(result.startsWith(prompt)).toBe(true);
+        expect(result).toContain('answer');
+        expect(result).toContain(REFERENCED_RESULTS_FOOTER);
     });
 });
 

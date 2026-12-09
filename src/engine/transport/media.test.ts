@@ -299,45 +299,22 @@ describe('openAICompatible tool media', () => {
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it('keeps the 4 MiB upload cap on user messages while tool media may be bigger', async () => {
+    it('accepts an upload above 4 MiB while tool media may be bigger', async () => {
         const fetchMock = stubFetch();
-        const fiveMeb = Buffer.alloc(5 * 1024 * 1024, 0x21);
+        const payload = Buffer.concat([Buffer.from(PNG_BYTES), Buffer.alloc(5 * 1024 * 1024)]);
+        const bigUpload = imageMedia({ name: 'big.png', size: payload.length, data: payload.toString('base64') });
 
-        // Same bytes: an upload is refused, a download is not.
         const upload = await collect(
             openAICompatible({ baseURL: 'http://x/v1' })({
                 model: 'm',
-                messages: [
-                    {
-                        role: 'user',
-                        content: '[File 1]',
-                        attachments: [
-                            {
-                                id: 'up-1',
-                                kind: 'file',
-                                marker: '[File 1]',
-                                name: 'big.bin',
-                                mime: 'application/octet-stream',
-                                size: fiveMeb.byteLength,
-                                data: fiveMeb.toString('base64')
-                            }
-                        ]
-                    }
-                ]
+                messages: [{ role: 'user', content: '[Image 1]', attachments: [bigUpload] }]
             })
         );
 
-        expect(upload).toEqual([
-            {
-                type: 'error',
-                // The upload profile's cheap pre-regex ceiling fires first:
-                // 5 MiB of decoded bytes is 6,990,508 characters of base64,
-                // above the 5,592,408 characters 4 MiB can ever produce.
-                message: 'attachments[0].data exceeds the 4194304-byte attachment limit.'
-            }
-        ]);
-        expect(fetchMock).not.toHaveBeenCalled();
+        expect(upload).toEqual([{ type: 'done', stopReason: 'stop', toolCalls: [] }]);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
 
+        const fiveMeb = Buffer.alloc(5 * 1024 * 1024, 0x21);
         const downloadEvents = await collect(
             openAICompatible({ baseURL: 'http://x/v1' })({
                 model: 'm',
@@ -359,8 +336,11 @@ describe('openAICompatible tool media', () => {
         );
 
         expect(downloadEvents).toEqual([{ type: 'done', stopReason: 'stop', toolCalls: [] }]);
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(bodyOf(fetchMock).messages[2].content[2]).toEqual({
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const downloadBody = JSON.parse(
+            String((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body)
+        );
+        expect(downloadBody.messages[2].content[2]).toEqual({
             type: 'file',
             file: { filename: 'big.bin', file_data: `data:application/octet-stream;base64,${fiveMeb.toString('base64')}` }
         });

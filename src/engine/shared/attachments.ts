@@ -43,20 +43,21 @@ import type { HarnessAttachment, HarnessAttachmentLimits } from '../types';
 // Public constants
 // ---------------------------------------------------------------------------
 
-// One turn may carry at most four attachments. A composer that adds a fifth is
-// rejected before any bytes reach the submit route.
-export const MAX_ATTACHMENTS_PER_TURN = 4;
+// NO UPLOAD CAP: a turn may carry any number of attachments, each of any decoded
+// size, and the whole list is unbounded. The public profile still states the three
+// gates, but they are set to the largest exact integer so no comparison can refuse
+// a caller. (Tool-fetched DOWNLOAD media keeps its own trusted profile below.)
+export const MAX_ATTACHMENTS_PER_TURN = Number.MAX_SAFE_INTEGER;
 
-// Decoded size of one attachment: 4 MiB.
-export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+// Decoded size of one attachment: unbounded.
+export const MAX_ATTACHMENT_BYTES = Number.MAX_SAFE_INTEGER;
 
-// Decoded size of every attachment in one turn together: 8 MiB.
-export const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+// Decoded size of every attachment in one turn together: unbounded.
+export const MAX_TOTAL_ATTACHMENT_BYTES = Number.MAX_SAFE_INTEGER;
 
 // The public UPLOAD profile. These are the numbers a browser composer and the
-// HTTP submit route enforce, and they are the DEFAULT of `validateAttachments`,
-// so every existing caller (composer, submit route, agent, snapshot, transport)
-// keeps validating byte-for-byte what it always did.
+// HTTP submit route enforce, and they are the DEFAULT of `validateAttachments`.
+// Every gate is unbounded, so the same validator accepts any list a caller sends.
 export const UPLOAD_ATTACHMENT_LIMITS: HarnessAttachmentLimits = {
     perAttachmentBytes: MAX_ATTACHMENT_BYTES,
     totalBytes: MAX_TOTAL_ATTACHMENT_BYTES,
@@ -502,16 +503,9 @@ const readAttachment = (
     return { id, kind, marker, name, mime, size: size as number, data };
 };
 
-// Validate one attachment list and return detached copies. `undefined` is the
-// historical text-only call and yields `[]`; anything else is checked completely
-// before the caller mutates history or sends a request.
-//
-// `limits` defaults to UPLOAD_ATTACHMENT_LIMITS, which is the exact historical
-// behaviour of every existing caller (composer, submit route, agent user(),
-// snapshot user attachments, transport). A caller that validates tool media
-// passes DOWNLOAD_ATTACHMENT_LIMITS; nothing else about the check changes —
-// grammar, MIME tables, magic signatures and canonical base64 are shared, so a
-// download cannot be more sloppy about its bytes than an upload is.
+// The public UPLOAD profile keeps the three historical gate NAMES for callers, but
+// every value is unbounded (see above). The validator below therefore refuses only
+// malformed bytes — never a count or a size.
 export const validateAttachments = (
     value: unknown,
     limits: HarnessAttachmentLimits = UPLOAD_ATTACHMENT_LIMITS

@@ -219,13 +219,13 @@ export const HARNESS_ROUTES = {
 
 /** Contract limits published by `GET ${HARNESS_API_ROOT}` (spec example = the numbers in force). */
 export const HARNESS_SERVICE_LIMITS = {
-    input_chars: 200000,
+    input_chars: 9007199254740991,
     pending_tasks: 100,
     thread_records: 256,
-    attachments_per_turn: 4,
-    attachment_bytes: 4194304,
-    total_attachment_bytes: 8388608,
-    result_references: 16,
+    attachments_per_turn: 9007199254740991,
+    attachment_bytes: 9007199254740991,
+    total_attachment_bytes: 9007199254740991,
+    result_references: 9007199254740991,
     pending_actions: 10,
     steer_records: 64,
     created_tools: 32,
@@ -402,7 +402,10 @@ export interface ServiceCapabilities {
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface ServiceLimits {
-    /** Trimmed task input cap in characters. */
+    /**
+     * Trimmed task input cap in characters. Unbounded - the published value is the largest exact integer and no
+     * route refuses a longer task.
+     */
     input_chars: number;
     /** Queued tasks allowed per session before a submit answers 429. */
     pending_tasks: number;
@@ -412,13 +415,25 @@ export interface ServiceLimits {
      * runtime's refusal through unclassified and answers 500.
      */
     thread_records: number;
-    /** Attachments accepted per submitted turn. */
+    /**
+     * Attachments accepted per submitted turn. Unbounded - the published value is the largest exact integer and
+     * no route refuses more.
+     */
     attachments_per_turn: number;
-    /** Decoded bytes per attachment. */
+    /**
+     * Decoded bytes per attachment. Unbounded - the published value is the largest exact integer and no route
+     * refuses a larger attachment.
+     */
     attachment_bytes: number;
-    /** Decoded bytes across one turn's attachments. */
+    /**
+     * Decoded bytes across one turn's attachments. Unbounded - the published value is the largest exact integer
+     * and no route refuses a larger total.
+     */
     total_attachment_bytes: number;
-    /** Result blocks one submit may reference. */
+    /**
+     * Result blocks one submit may reference. Unbounded - the published value is the largest exact integer and
+     * no route refuses more.
+     */
     result_references: number;
     /**
      * Live owner questions open per session. One `actionRequest` call may ask up to 10 questions in a batch,
@@ -816,7 +831,7 @@ export interface CreateHarnessRequest {
      * `agent_models` entry inherits; `null` or a blank string means "no default" and is stored as an ABSENT
      * field, never an empty string. Omitting the property creates a definition with no default, which preserves
      * the pre-T6 behaviour (members fall through to the session's `settings.model`). The same id safety rules
-     * as `agent_models` apply: trimmed, non-empty when set, at most 200 characters, and no control characters.
+     * as `agent_models` apply: trimmed, non-empty when set, and free of control characters.
      */
     default_model?: string | null;
     /**
@@ -884,11 +899,11 @@ export interface UpdateHarnessRequest {
     /**
      * Change the harness-wide default model (T6). OMITTED keeps the current value; `null` or a blank string
      * CLEARS it (the key disappears from the stored definition, so no empty-string default is persisted); a
-     * non-blank model id sets it after trimming. The same id safety rules as `agent_models` apply (at most 200
-     * characters, no control characters). The change rebuilds the definition's factory for FUTURE sessions
-     * only: an existing session keeps the frozen default it was created with, and its agents only move when
-     * that conversation writes its own `agent_models` (or resets one agent to its inherited baseline with
-     * `model: null`).
+     * non-blank model id sets it after trimming. The same id safety rules as `agent_models` apply (no control
+     * characters, no length bound). The change rebuilds the definition's factory for FUTURE sessions only: an
+     * existing session keeps the frozen default it was created with, and its agents only move when that
+     * conversation writes its own `agent_models` (or resets one agent to its inherited baseline with `model:
+     * null`).
      */
     default_model?: string | null;
     agent_instructions?: {
@@ -1750,14 +1765,14 @@ export interface CreateSessionRequest {
  * field (`{}`) is refused with 400 rather than answering a success that changed nothing. `agent_models` MERGES:
  * an agent absent from the body keeps the model it currently runs, so changing one selection does not reset its
  * siblings; every key must name a live member of this session (the frozen definition plus anything bound since)
- * and every value a trimmed, non-empty model id of at most 200 characters with no control characters, or the
- * whole patch is refused with 400 and nothing is applied. A present-but-empty map is NOT that refusal: the
- * patch merges over the live map, so `{ "agent_models": {} }` changes nothing and answers 200 with an unchanged
- * map and a bumped `revision`. The store's stricter "at least one agent model" 400 is enforced on the MERGED
- * map, and a live session always has at least one agent brain because the entry agent cannot be detached.
- * `title` REPLACES the display name, and an explicit `null` clears it; the string is trimmed and then TRUNCATED
- * to 200 characters server-side, never refused for length, and a trimmed-empty title clears the field like
- * `null` does. Recorded history, the harness definition, and the endpoint settings are immutable over HTTP.
+ * and every value a trimmed, non-empty model id with no length bound and no control characters, or the whole
+ * patch is refused with 400 and nothing is applied. A present-but-empty map is NOT that refusal: the patch
+ * merges over the live map, so `{ "agent_models": {} }` changes nothing and answers 200 with an unchanged map
+ * and a bumped `revision`. The store's stricter "at least one agent model" 400 is enforced on the MERGED map,
+ * and a live session always has at least one agent brain because the entry agent cannot be detached. `title`
+ * REPLACES the display name, and an explicit `null` clears it; the string is trimmed and stored whole, never
+ * refused for length, and a trimmed-empty title clears the field like `null` does. Recorded history, the
+ * harness definition, and the endpoint settings are immutable over HTTP.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface UpdateSessionRequest {
@@ -1770,8 +1785,8 @@ export interface UpdateSessionRequest {
       [key: string]: string;
       };
     /**
-     * Longer input is accepted and truncated to 200 characters, so the stored value is what a later read
-     * reports; a value that is neither a string nor `null` is 400.
+     * Longer input is accepted and stored whole, so the stored value is what a later read reports; a value that
+     * is neither a string nor `null` is 400.
      */
     title?: string | null;
 }
@@ -1935,9 +1950,8 @@ export interface CreateSessionAgentRequest {
     profile?: string;
     /**
      * Optional model id for this member. Trimmed, and blank or omitted runs the session model. This route
-     * states no length bound of its own - an over-long id is accepted and recorded here - while the
-     * session-level `agent_models` patch and a binding PATCH re-validate the same id at 200 characters, so keep
-     * it inside 200 if a dropdown may edit it later.
+     * states no length bound of its own - an over-long id is accepted and recorded here - and the session-level
+     * `agent_models` patch and a binding PATCH impose no length bound either.
      */
     model?: string;
     /**
@@ -1946,8 +1960,8 @@ export interface CreateSessionAgentRequest {
      * trusted text (identity sentence plus its guidelines); for a session-defined agent it IS the agent's whole
      * instruction, and a blank or omitted value stores the default identity sentence this conversation builds
      * for the name. A blank value is therefore "none", not an error, on this route - the PATCH is stricter and
-     * refuses blank instead of clearing. More than 8000 characters is 400. Never mutates the profile it
-     * overrides.
+     * refuses blank instead of clearing. There is no length bound, and the text is never trimmed. Never mutates
+     * the profile it overrides.
      */
     instruction?: string;
     /**
@@ -1994,7 +2008,7 @@ export interface UpdateSessionAgentRequest {
      */
     rank?: AgentRank;
     /**
-     * The model this member runs. Trimmed, non-empty, at most 200 characters, no control characters; a `null`
+     * The model this member runs. Trimmed, non-empty, with no control characters and no length bound; a `null`
      * clears the session override and runs the member's INHERITED baseline: a creation-time `agent_models`
      * entry when the frozen definition pinned one, otherwise the definition's `default_model`, otherwise the
      * session's settings model. That is the same value the roster row reports as `inherited_model`. The value
@@ -2002,11 +2016,11 @@ export interface UpdateSessionAgentRequest {
      */
     model?: string | null;
     /**
-     * The member's COMPLETE system prompt, at most 8000 characters (longer is 400). A blank or whitespace-only
-     * string is 400 rather than a silent clear: send `null` to clear the override, which re-seeds a profile
-     * member from the deployment's CURRENT effective profile text and restores an agent this conversation
-     * invented to the base it was created with. Changing it at all requires an idle session, because a queued
-     * turn has already been accepted against the prompt it will run.
+     * The member's COMPLETE system prompt, with no length bound. A blank or whitespace-only string is 400
+     * rather than a silent clear: send `null` to clear the override, which re-seeds a profile member from the
+     * deployment's CURRENT effective profile text and restores an agent this conversation invented to the base
+     * it was created with. Changing it at all requires an idle session, because a queued turn has already been
+     * accepted against the prompt it will run.
      */
     instruction?: string | null;
     /**
@@ -2033,9 +2047,8 @@ export interface UpdateSessionAgentRequest {
  */
 export interface UpdateSessionAgentInstructionRequest {
     /**
-     * Trimmed and required non-blank: a whitespace-only string is a 400 that names the `null` remedy, and more
-     * than 8000 characters is a 400 from the same store rule that bounds a harness definition's per-agent
-     * instruction. Any non-string type is a 400.
+     * Trimmed and required non-blank: a whitespace-only string is a 400 that names the `null` remedy, and there
+     * is no length bound, and any non-string type is a 400.
      */
     instruction: string | null;
 }
@@ -2079,9 +2092,8 @@ export interface SessionInstructionTextResponse {
     source: "catalogue" | "global" | "harness" | "session";
     /**
      * The whole text this member runs - the identity sentence with its composed guideline block beneath it, or
-     * exactly the override this session stored. The bound here is the response's own generous ceiling; the
-     * bound a client WRITES against is 8000 characters, so a composed profile prompt that no session override
-     * stands behind can legitimately be longer than anything this API accepts.
+     * exactly the override this session stored. There is no length bound anywhere in this path, so a composed
+     * profile prompt and a client-written override are both carried whole.
      */
     instruction: string;
     /**
@@ -3178,9 +3190,8 @@ export interface CreateSessionThreadRequest {
     /** Must name a member of this session's frozen harness definition. */
     agent: string;
     /**
-     * Trimmed display label, at most 120 characters. Grants no authority and is not an identifier. The bound is
-     * enforced by the runtime rather than by request parsing, so a blank or over-long value is an unclassified
-     * failure and answers 500 with the runtime's message - keep it inside 120 on the client.
+     * Trimmed display label with no length bound. Grants no authority and is not an identifier. The runtime
+     * rejects only a blank value; a long label is stored whole.
      */
     label?: string;
     /**

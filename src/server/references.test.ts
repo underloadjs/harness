@@ -29,7 +29,6 @@ import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
 import { SessionError, SessionStore } from './sessions';
 import {
-    REFERENCED_RESULTS_BUDGET_MESSAGE,
     REFERENCED_RESULTS_FOOTER,
     REFERENCED_RESULTS_HEADER,
     REFERENCED_RESULTS_NO_RESULT_MARKER,
@@ -807,32 +806,29 @@ describe('rejected references', () => {
         expect(store.get(created.id).turns).toEqual([]);
     });
 
-    it('keeps the 200k input ceiling and resolves nothing for an oversized prompt', async () => {
+    it('accepts a prompt above the old 200k ceiling', async () => {
         const fixture = probeFixture();
         const store = createStore([fixture.preset]);
         const created = await store.create('probe');
 
-        await expect(store.enqueue(created.id, 'x'.repeat(200_001))).rejects.toThrow(
-            new SessionError(413, 'A task cannot exceed 200000 characters.')
-        );
-        expect(store.get(created.id).turns).toEqual([]);
+        const turn = await submit(store, created.id, 'x'.repeat(200_001));
+
+        expect(turn.status).toBe('done');
+        expect(turn.prompt).toHaveLength(200_001);
     });
 
-    it('fails a turn readably when prompt + referenced context exceed the combined budget', async () => {
+    it('carries prompt + referenced context past the old combined budget', async () => {
         const fixture = probeFixture();
         const store = createStore([fixture.preset]);
         const created = await store.create('probe');
         const first = await submit(store, created.id, 'produce');
 
-        // Under the raw 200k ceiling, but there is no room left for the delimiters
-        // once the reference expands: the turn must fail, not send an oversized
-        // prompt or silently drop the reference.
         const huge = `${'x'.repeat(199_900)} #PE1`;
         const turn = await submit(store, created.id, huge);
 
-        expect(turn.status).toBe('error');
+        expect(turn.status).toBe('done');
         expect(turn.references).toEqual([{ turnId: first.id, label: 'PE1' }]);
-        expect(store.get(created.id).lastError).toBe(REFERENCED_RESULTS_BUDGET_MESSAGE);
+        expect(store.get(created.id).lastError).toBeUndefined();
     });
 });
 

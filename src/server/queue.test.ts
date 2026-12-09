@@ -646,13 +646,11 @@ describe('SessionStore task queue', () => {
         void store.run(created.id, 'legacy', async () => {});
         await fixture.started('legacy').promise;
 
-        // Validation order: unknown id (404), empty (400), over-long (413).
+        // Validation order: unknown id (404), empty (400). Task text itself has no
+        // length bound, so no over-long refusal exists here.
         await expect(store.enqueue('missing', 'x')).rejects.toThrow(SessionError);
         await expect(store.enqueue('missing', 'x')).rejects.toThrow('Unknown session "missing".');
         await expect(store.enqueue(created.id, '   ')).rejects.toThrow('A task cannot be empty.');
-        await expect(store.enqueue(created.id, 'x'.repeat(200_001))).rejects.toThrow(
-            'A task cannot exceed 200000 characters.'
-        );
 
         const queuedBefore = store.get(created.id).turns.length;
 

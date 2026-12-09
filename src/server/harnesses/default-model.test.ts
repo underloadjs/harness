@@ -129,19 +129,6 @@ describe('harness defaultModel — registry scalar', () => {
         expect(
             registryError(() =>
                 registry.create({
-                    name: 'bad-length',
-                    agents: ['general'],
-                    defaultModel: `model/${'x'.repeat(195)}`
-                })
-            )
-        ).toEqual({
-            status: 400,
-            message: '`defaultModel` cannot exceed 200 characters.'
-        });
-
-        expect(
-            registryError(() =>
-                registry.create({
                     name: 'bad-control',
                     agents: ['general'],
                     defaultModel: 'model/\u0000hidden'

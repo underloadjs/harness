@@ -70,7 +70,7 @@ import type {
 // generated manifest, and the snapshot reader only needs this bound. Importing the
 // leaf keeps a snapshot read free of any catalogue projection.
 import { AGENT_RESULT_RETENTION } from './agent-limits';
-import { MAX_THREAD_LABEL_CHARS, MAX_THREAD_RECORDS, THREAD_HOST_PREFIX } from './thread';
+import { MAX_THREAD_RECORDS, THREAD_HOST_PREFIX } from './thread';
 import {
     isSnapshotRecord,
     readSnapshotAnswerCandidates,
@@ -1148,14 +1148,6 @@ const readThreads = (
 
         if (record.label !== undefined) {
             const label = readSnapshotString(record.label, `${entryLabel}.label`, { min: 1 });
-
-            // Same bound as createThread (core/thread.ts): a hand-edited snapshot
-            // must not smuggle an oversized display label into a live record.
-            if (label.length > MAX_THREAD_LABEL_CHARS) {
-                throw new HarnessError(
-                    `${entryLabel}.label is longer than ${MAX_THREAD_LABEL_CHARS} characters.`
-                );
-            }
 
             thread.label = label;
         }

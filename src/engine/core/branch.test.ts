@@ -859,7 +859,7 @@ describe('branch bounds', () => {
     it('pins the frozen defaults', () => {
         expect(MAX_FORK_DEPTH).toBe(2);
         expect(MAX_FORK_CONCURRENT).toBe(4);
-        expect(MAX_FORK_HISTORY_BYTES).toBe(8 * 1024 * 1024);
+        expect(MAX_FORK_HISTORY_BYTES).toBe(Number.MAX_SAFE_INTEGER);
         expect(MAX_BRANCH_RECORDS).toBe(64);
     });
 
@@ -917,15 +917,13 @@ describe('branch bounds', () => {
         expect(isTerminalBranchStatus('completed')).toBe(true);
         expect(normalizeBranchLabel('  Research  ')).toBe('Research');
         expect(normalizeBranchLabel('   ')).toBeUndefined();
-        expect(() => normalizeBranchLabel('x'.repeat(121))).toThrow(
-            'Branch label is 121 characters; the maximum is 120.'
-        );
+        expect(normalizeBranchLabel('x'.repeat(121))).toBe('x'.repeat(121));
 
         expect(normalizeForkAgentOptions()).toEqual({
             kind: 'fork',
             reason: 'threadFork',
             maxDepth: 2,
-            maxHistoryBytes: 8 * 1024 * 1024
+            maxHistoryBytes: Number.MAX_SAFE_INTEGER
         });
         expect(
             normalizeForkAgentOptions({
@@ -945,7 +943,7 @@ describe('branch bounds', () => {
             requestId: 'req-1',
             reason: 'actionRequest',
             maxDepth: 2,
-            maxHistoryBytes: 8 * 1024 * 1024
+            maxHistoryBytes: Number.MAX_SAFE_INTEGER
         });
     });
 

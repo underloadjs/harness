@@ -962,9 +962,6 @@ describe('SessionStore turns', () => {
 
         // Validation errors happen before mutation too.
         await expect(store.run(created.id, '   ', async () => {})).rejects.toMatchObject({ status: 400 });
-        await expect(store.run(created.id, 'x'.repeat(200_001), async () => {})).rejects.toMatchObject({
-            status: 413
-        });
 
         const final = store.get(created.id);
         expect(final.turns.map((turn) => turn.prompt)).toEqual(['first']);
@@ -1607,9 +1604,6 @@ describe('SessionStore agent model retargeting', () => {
         );
         await expect(store.setAgentModels(created.id, { helper: 7 })).rejects.toThrow(
             new SessionError(400, '`agentModels.helper` must be a model id string.')
-        );
-        await expect(store.setAgentModels(created.id, { helper: 'x'.repeat(201) })).rejects.toThrow(
-            new SessionError(400, '`agentModels.helper` cannot exceed 200 characters.')
         );
         await expect(store.setAgentModels(created.id, ['lead'])).rejects.toThrow(
             new SessionError(400, '`agentModels` must be an object mapping agent ids to model ids.')

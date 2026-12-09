@@ -61,10 +61,10 @@ export const MAX_FORK_DEPTH = 2;
 // Live branches one harness may run at once. An autoanswer branch still consumes
 // one of these slots even though it is tool-free and single-iteration.
 export const MAX_FORK_CONCURRENT = 4;
-// Whole serialized branch history cap. Over the cap is an EXPLICIT error: a fork
-// never silently truncates the source transcript, because a truncated history
-// would look complete to the model.
-export const MAX_FORK_HISTORY_BYTES = 8 * 1024 * 1024;
+// Whole serialized branch history budget. There is NO byte cap: the constant stays
+// for callers that read it, set to the largest exact integer so a fork never refuses
+// its source transcript for size. A fork still never silently truncates history.
+export const MAX_FORK_HISTORY_BYTES = Number.MAX_SAFE_INTEGER;
 // Branch records retained per harness. Active (running) records are never
 // evicted; the newest terminal records fill the remaining capacity.
 export const MAX_BRANCH_RECORDS = 64;
@@ -327,7 +327,7 @@ const requiredString = (value: unknown, field: string): string => {
     return value;
 };
 
-// Bounded display label for a fork. Whitespace-only is treated as absent.
+// Unbounded display label for a fork. Whitespace-only is treated as absent.
 export const normalizeBranchLabel = (value: unknown): string | undefined => {
     if (value === undefined) return undefined;
 
@@ -337,12 +337,6 @@ export const normalizeBranchLabel = (value: unknown): string | undefined => {
 
     const trimmed = value.trim();
     if (trimmed.length === 0) return undefined;
-
-    if (trimmed.length > 120) {
-        throw new HarnessError(
-            `Branch label is ${trimmed.length} characters; the maximum is 120.`
-        );
-    }
 
     return trimmed;
 };

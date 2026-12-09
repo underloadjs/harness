@@ -260,10 +260,9 @@ export type SessionTurn = {
     //
     // T15: the list is UNBOUNDED on purpose. A submit the server accepted is the user's own
     // data, so nothing is discarded to keep a document small; the count is already limited at
-    // the source (guidance is only accepted while a thread runs, and ./sessions.ts
-    // `validateInput` caps every submit at `MAX_INPUT_LENGTH` characters), exactly as
-    // `events` above is unbounded for the same reason. The reader therefore validates every
-    // entry and refuses no length (./persistence.ts `readSteerTexts`).
+    // the source (guidance is only accepted while a thread runs), and `validateInput` imposes
+    // no length cap, exactly as `events` above is unbounded for the same reason. The reader
+    // therefore validates every entry and refuses no length (./persistence.ts `readSteerTexts`).
     //
     // Deliberately NOT part of the default wire: the bar is metadata (`ContextBlock`), the
     // row carries the bounded audit ring, and the archived text is read only by the one

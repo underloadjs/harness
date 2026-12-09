@@ -194,10 +194,8 @@ export const PRESET_ALIASES: Readonly<Record<string, string>> = {
 // it is never confused with a number), then letters/digits/_/-, at most 64.
 const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
-// Bounds on human text. Generous for a description, tight enough that a
-// descriptor cannot bloat a bootstrap document.
-const MAX_TITLE_LENGTH = 120;
-const MAX_DESCRIPTION_LENGTH = 2_000;
+// Bounds on human text. There is NO length limit: title and description are the
+// bytes the caller saved, and a descriptor is not asked to fit any budget.
 
 // A harness with a huge roster is almost certainly a mistake (and every name
 // is a trusted id, so the useful ceiling is tiny). The agent registry has ten
@@ -208,24 +206,15 @@ const MAX_DESCRIPTION_LENGTH = 2_000;
 // agents — rank, not headcount, is what limits delegation.
 const MAX_ROSTER_AGENTS = 16;
 
-// Bounds on a client-supplied model id (R9). Generous for the workspace's
-// provider-prefixed ids ("merge/ds4-flash") and for a long hosted name, tight
-// enough that the map cannot smuggle a payload into a descriptor.
-const MAX_MODEL_ID_LENGTH = 200;
-
 // A model id is an identifier for the session's own provider — the client may
-// choose which one, never where it comes from. Control characters are rejected
-// because a provider id with a newline is a header-injection smell, not a model.
+// choose which one, never where it comes from. There is no length bound; control
+// characters are still rejected because a provider id with a newline is a
+// header-injection smell, not a model.
 const MODEL_ID_PATTERN = /^[^\u0000-\u001f\u007f]+$/;
 
-// Bounds on a client-supplied INSTRUCTION override (T3 editable configuration).
-// A system prompt is legitimately longer than a description, but it must stay a
-// prompt: 8000 characters is generous for a role definition while keeping one
-// saved harness from smuggling megabytes into every request of every session.
-const MAX_INSTRUCTION_LENGTH = 8_000;
-
 // Instruction text keeps its prose shape: tab, newline and CR are allowed (a role
-// definition is often multi-line), every other control character is rejected.
+// definition is often multi-line), every other control character is rejected. The
+// text itself has NO length bound.
 const INSTRUCTION_TEXT_PATTERN = /^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/;
 
 // Accepted per-agent identity COLOR (R2): a CSS hex color, 3/4/6/8 digits, either
@@ -460,24 +449,11 @@ const normalizeTitle = (value: unknown): string => {
         throw new HarnessRegistryError(400, '`title` cannot be empty.');
     }
 
-    if (title.length > MAX_TITLE_LENGTH) {
-        throw new HarnessRegistryError(400, `\`title\` cannot exceed ${MAX_TITLE_LENGTH} characters.`);
-    }
-
     return title;
 };
 
 const normalizeDescription = (value: unknown): string => {
-    const description = requireString(value, 'description').trim();
-
-    if (description.length > MAX_DESCRIPTION_LENGTH) {
-        throw new HarnessRegistryError(
-            400,
-            `\`description\` cannot exceed ${MAX_DESCRIPTION_LENGTH} characters.`
-        );
-    }
-
-    return description;
+    return requireString(value, 'description').trim();
 };
 
 // Validate a trusted agent id. The message lists the known set so a client (and
@@ -666,13 +642,6 @@ const requireModelId = (value: unknown, agent: string): string => {
         throw new HarnessRegistryError(400, `\`agentModels.${agent}\` cannot be empty.`);
     }
 
-    if (model.length > MAX_MODEL_ID_LENGTH) {
-        throw new HarnessRegistryError(
-            400,
-            `\`agentModels.${agent}\` cannot exceed ${MAX_MODEL_ID_LENGTH} characters.`
-        );
-    }
-
     if (!MODEL_ID_PATTERN.test(model)) {
         throw new HarnessRegistryError(
             400,
@@ -699,13 +668,6 @@ const normalizeDefaultModel = (value: unknown): string | undefined => {
     const model = value.trim();
 
     if (model.length === 0) return undefined;
-
-    if (model.length > MAX_MODEL_ID_LENGTH) {
-        throw new HarnessRegistryError(
-            400,
-            `\`defaultModel\` cannot exceed ${MAX_MODEL_ID_LENGTH} characters.`
-        );
-    }
 
     if (!MODEL_ID_PATTERN.test(model)) {
         throw new HarnessRegistryError(400, '`defaultModel` contains control characters.');
@@ -774,13 +736,6 @@ const requireInstruction = (value: unknown, agent: string): string => {
         throw new HarnessRegistryError(
             400,
             `\`agentInstructions.${agent}\` cannot be empty. Omit the key to run the trusted instruction.`
-        );
-    }
-
-    if (instruction.length > MAX_INSTRUCTION_LENGTH) {
-        throw new HarnessRegistryError(
-            400,
-            `\`agentInstructions.${agent}\` cannot exceed ${MAX_INSTRUCTION_LENGTH} characters.`
         );
     }
 
@@ -896,15 +851,10 @@ export const normalizeAgentColors = (
     return resolved;
 };
 
-// THE PRESET-HISTORY BOUNDS (U6). Stated once here because a band crosses four layers — the
-// wire request, the durable registry/session record, the factory closure, and the engine's
-// seeded transcript — and every one of them needs the same answer to "how big is too big".
-// 64 turns per member matches the roster-sized arrays the contract already bounds
-// (`agent_prefixes` maxItems, `SessionPrefixTurnsResponse.prefix`), and 32 000 characters per
-// turn is the spec's own `HarnessPrefixTurn.content` ceiling — deliberately larger than an
-// instruction's 8 000, because a band is many short transcript entries rather than one prompt.
+// THE PRESET-HISTORY BOUND: a turn COUNT. The content itself has NO length bound —
+// a band is many short transcript entries rather than one prompt, and the bytes a
+// client saved are the bytes the model reads.
 const MAX_PREFIX_TURNS = 64;
-const MAX_PREFIX_TURN_CHARS = 32_000;
 
 // THE ONE ROLE SET a preset history admits. It is the contract's `HarnessPrefixTurn.role` enum
 // spelled as a value, and it deliberately excludes `tool`/`toolResult`: a tool turn is the
@@ -968,18 +918,11 @@ export const requirePrefixTurns = (value: unknown, path: string, member = ''): H
         // Content is VERBATIM: no trim, because the bytes a client saved are the bytes the
         // model reads. An empty string is a real transcript entry and stays legal; a non-string
         // (a content-block array, a number, null) is refused, because narrowing content to text
-        // is what keeps one band shape across every layer that stores it.
+        // is what keeps one band shape across every layer that stores it. There is no length cap.
         if (typeof turn.content !== 'string') {
             throw new HarnessRegistryError(
                 400,
                 `${at} needs a string "content". Received ${JSON.stringify(turn.content)}.`
-            );
-        }
-
-        if (turn.content.length > MAX_PREFIX_TURN_CHARS) {
-            throw new HarnessRegistryError(
-                400,
-                `${at} content cannot exceed ${MAX_PREFIX_TURN_CHARS} characters.`
             );
         }
 

@@ -382,8 +382,6 @@ import { HARNESS_JOURNAL_VERSION, HarnessJournal } from './journal';
 // journal rewrite record, and the name is the journal's own business (./journal.ts).
 import type { JournalEventRecord, JournalProblem, JournalRollbackEntry, JournalRollbackRecord } from './journal';
 
-const MAX_INPUT_LENGTH = 200_000;
-
 // R7: the name shape of a SESSION-DEFINED agent — one a conversation INVENTS instead of
 // selecting from the trusted catalogue (./harnesses/toolbox.ts `agentConfigurationForCustom`).
 // The name is simultaneously a delegation id, a runtime agent-registry key, a default-conversation
@@ -2000,22 +1998,18 @@ const normalizeCoreForCompare = (core: HarnessSnapshot, doomed: ReadonlySet<stri
     return copy;
 };
 
-// Trim + bound a task input. Shared by the legacy run() and the queue enqueue()
-// so the two submit surfaces cannot disagree about what a valid task is. Throws
-// BEFORE any mutation, which is what makes a rejected submit safe to retry.
+// Trim a task input. Shared by the legacy run() and the queue enqueue() so the
+// two submit surfaces cannot disagree about what a valid task is. Throws BEFORE
+// any mutation, which is what makes a rejected submit safe to retry.
 //
 // An empty/whitespace prompt is allowed ONLY when the turn carries attachments
-// (T3): an image dropped without text is a real task. The 200k text cap is
-// unchanged for either shape.
+// (T3): an image dropped without text is a real task. There is NO length cap:
+// the bytes a caller submits are the bytes the turn records.
 const validateInput = (rawInput: string, attachmentCount: number): string => {
     const input = rawInput.trim();
 
     if (input.length === 0 && attachmentCount === 0) {
         throw new SessionError(400, 'A task cannot be empty.');
-    }
-
-    if (input.length > MAX_INPUT_LENGTH) {
-        throw new SessionError(413, `A task cannot exceed ${MAX_INPUT_LENGTH} characters.`);
     }
 
     return input;
@@ -2679,12 +2673,12 @@ export class SessionStore {
 
         if (title === null) delete session.title;
         else {
-            // Bound here rather than in the dispatcher: the field is user text, and the store is
-            // the component that decides what its document may hold.
+            // No length bound: the field is user text, and the bytes the caller saved
+            // are the bytes the record keeps.
             const trimmed = title.trim();
 
             if (trimmed.length === 0) delete session.title;
-            else session.title = trimmed.slice(0, 200);
+            else session.title = trimmed;
         }
 
         session.updatedAt = Date.now();
@@ -7494,11 +7488,9 @@ export class SessionStore {
     // an unsafe history reset would have been silently destructive.
 
     // The contract's roster budget (src/shared/harness-api.ts:1691 states "the 64-binding
-    // roster budget"), and the same instruction ceiling the harness-definition PATCH applies
-    // (./harnesses/registry.ts:148). Named here because the store is the component that
-    // decides what its own document may hold.
+    // roster budget"). Named here because the store is the component that decides what
+    // its own document may hold. Instruction text itself has no length bound.
     private readonly maxSessionAgents = 64;
-    private readonly maxAgentInstructionChars = 8_000;
 
     // B3 R15 — the rank recorded for a new member when NEITHER the caller nor the runtime names
     // one: the LOWEST authority in the scale, never an inherited middle rank. The runtime owns the
@@ -7893,13 +7885,6 @@ export class SessionStore {
                 ? input.instruction.trim()
                 : undefined;
 
-        if (instruction !== undefined && instruction.length > this.maxAgentInstructionChars) {
-            throw new SessionError(
-                400,
-                `An agent instruction cannot exceed ${this.maxAgentInstructionChars} characters.`
-            );
-        }
-
         // U6: the member's PRESET HISTORY. Validated by the ONE band validator
         // (./harnesses/registry.ts `requirePrefixTurns`), re-wrapped into this store's error type
         // exactly like the model map above, so the wire wording cannot drift between surfaces —
@@ -8230,13 +8215,6 @@ export class SessionStore {
                     custom === undefined
                         ? 'An agent instruction must not be blank. Send null to restore the inherited profile text.'
                         : 'An agent instruction must not be blank. Send null to restore the instruction this session-created agent was given.'
-                );
-            }
-
-            if (override.length > this.maxAgentInstructionChars) {
-                throw new SessionError(
-                    400,
-                    `An agent instruction cannot exceed ${this.maxAgentInstructionChars} characters.`
                 );
             }
         }
@@ -10416,7 +10394,7 @@ export class SessionStore {
         // keeps all of it; its volume is bounded at the source instead — one entry per accepted
         // steer, guidance is only accepted while a thread runs (the runtime drains the queue at
         // the next safe boundary), and every submit is already capped at 200,000 characters by
-        // `validateInput`/`MAX_INPUT_LENGTH` above (line 1130) before it can reach this line.
+        // `validateInput` above before it can reach this line.
         // That is the same reasoning that leaves `turn.events` unbounded. The 64-entry cap
         // above belongs to the rolling audit ring, not to this record. It carries only what a
         // text answer needs (no `references`: the audit ring above is where the bound blocks

@@ -541,9 +541,7 @@ describe('Agent.fork', () => {
         const source = agent({ model: 'm', stream: fakeStream() });
 
         expect(agentBranchOf(source.fork({ label: '  Research  ' }))!.label).toBe('Research');
-        expect(() => source.fork({ label: 'x'.repeat(121) })).toThrow(
-            'Branch label is 121 characters; the maximum is 120.'
-        );
+        expect(agentBranchOf(source.fork({ label: 'x'.repeat(121) }))!.label).toBe('x'.repeat(121));
     });
 
     // Identity color (R2) on a clone. A branch and a thread are the SAME brain in

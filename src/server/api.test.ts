@@ -870,20 +870,8 @@ describe('canonical root and provider document', () => {
         }
     });
 
-    it('maps shared settings validation to 400 with the exact message', async () => {
+    it('rejects malformed shared settings with the exact message', async () => {
         const runtime = createRuntime();
-
-        // The shared settings validator still owns these bounds; only the field spelling moved.
-        expect(
-            await call(runtime, 'POST', `${MOUNT}/models`, { settings: { base_url: 'x'.repeat(2_049) } })
-        ).toEqual({
-            status: 400,
-            body: { error: { message: 'A provider base URL cannot exceed 2048 characters.' } }
-        });
-
-        expect(
-            await call(runtime, 'POST', `${MOUNT}/models`, { settings: { model: 'x'.repeat(257) } })
-        ).toEqual({ status: 400, body: { error: { message: 'A model name cannot exceed 256 characters.' } } });
 
         expect(
             await call(runtime, 'POST', `${MOUNT}/models`, { settings: { base_url: 5 } })
@@ -2538,12 +2526,9 @@ describe('canonical sessions', () => {
             status: 400,
             body: { error: { message: 'A task must be a string.' } }
         });
-        // The character budget is its own refusal, and it is a payload size (413), not a shape (400).
-        const tooLong = await call(runtime, 'POST', tasks, { input: 'x'.repeat(HARNESS_SERVICE_LIMITS.input_chars + 1) });
-        expect(tooLong).toEqual({
-            status: 413,
-            body: { error: { message: `A task cannot exceed ${HARNESS_SERVICE_LIMITS.input_chars} characters.` } }
-        });
+        // Task text has NO character budget: a 200k submit is accepted like any other.
+        const longTask = await call(runtime, 'POST', tasks, { input: 'x'.repeat(200_001) });
+        expect(longTask.status).toBe(202);
         // A submit names its own thread field in snake_case; the camelCase spelling is unknown.
         expect(await call(runtime, 'POST', tasks, { input: 'x', threadId: 'thread-1' })).toEqual({
             status: 400,
@@ -4904,10 +4889,13 @@ describe('harness registry writes over HTTP', () => {
                 }
             }
         });
-        expect(await patch('demo', { agent_instructions: { general: 'a'.repeat(8_001) } })).toEqual({
-            status: 400,
-            body: { error: { message: '`agentInstructions.general` cannot exceed 8000 characters.' } }
-        });
+        // Instruction text has NO length bound: an 8,001-character prompt is accepted whole.
+        const longInstruction = 'a'.repeat(8_001);
+        const longInstructionPatch = await patch('demo', { agent_instructions: { general: longInstruction } });
+        expect(longInstructionPatch.status).toBe(200);
+        expect(longInstructionPatch.body.harness.instruction_summary).toEqual([
+            { agent: 'general', source: 'harness', overridden: true, chars: longInstruction.length }
+        ]);
         expect(await patch('demo', { agent_instructions: { general: 'bad\u0000model' } })).toEqual({
             status: 400,
             body: { error: { message: '`agentInstructions.general` contains control characters.' } }
@@ -4933,10 +4921,10 @@ describe('harness registry writes over HTTP', () => {
             status: 400,
             body: { error: { message: '`agentModels.instruct` cannot be empty.' } }
         });
-        expect(await post({ name: 'model-w', agents: ['instruct'], entry: 'instruct', agent_models: { instruct: 'a'.repeat(201) } })).toEqual({
-            status: 400,
-            body: { error: { message: '`agentModels.instruct` cannot exceed 200 characters.' } }
-        });
+        // Model ids have NO length bound: a 201-character id is accepted whole.
+        const longModel = 'a'.repeat(201);
+        const longModelPatch = await patch('instruct', { agent_models: { instruct: longModel } });
+        expect(longModelPatch.status).toBe(200);
 
         // The same validation applies on PATCH, against the FINAL member set.
         expect(await patch('instruct', { agent_models: { demo: 'small/fast' } })).toEqual({

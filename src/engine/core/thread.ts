@@ -41,9 +41,10 @@ import type { Agent } from '../types';
 export const THREAD_AGENT_PREFIX = 'agent:';
 export const THREAD_HOST_PREFIX = 'thread-';
 
-// Display-label bound shared with the branch labels (core/branch.ts). Long
-// enough for a short title, short enough that a persisted record stays small.
-export const MAX_THREAD_LABEL_CHARS = 120;
+// Display-label bound shared with the branch labels (core/branch.ts). There is NO
+// length restriction: the constant remains for callers that read it, set to the
+// largest exact integer so no label can be refused.
+export const MAX_THREAD_LABEL_CHARS = Number.MAX_SAFE_INTEGER;
 
 // Snapshot bound: a session that opens more conversations than this cannot be
 // persisted in one snapshot. It is deliberately generous (a thread is a whole
@@ -65,11 +66,6 @@ export const normalizeThreadLabel = (value: unknown): string | undefined => {
 
     const label = value.trim();
     if (label.length === 0) throw new HarnessError('A thread label must not be blank.');
-    if (label.length > MAX_THREAD_LABEL_CHARS) {
-        throw new HarnessError(
-            `A thread label is at most ${MAX_THREAD_LABEL_CHARS} characters; received ${label.length}.`
-        );
-    }
 
     return label;
 };

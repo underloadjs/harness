@@ -31,7 +31,7 @@ export const HARNESS_WS_STREAM_LIMITS = {
     delta_chars_per_append_op: 2000,
     events_per_update_frame: 16,
     ids_per_invalidation_frame: 64,
-    max_client_frame_bytes: 16384,
+    max_client_frame_bytes: 9007199254740991,
     max_server_frame_bytes: 65536,
     client_messages_per_second: 32,
     heartbeat_interval_ms: 15000,
@@ -245,8 +245,8 @@ export interface WsStreamLimits {
      */
     ids_per_invalidation_frame: number;
     /**
-     * Fixed. A larger client frame is `frame_too_large`, then close 1009. Mirrors
-     * `x-websocket.framing.max_client_frame_bytes`.
+     * Unbounded. A client frame is not refused for its size; the only framing failures are malformed JSON and
+     * non-object payloads. Mirrors `x-websocket.framing.max_client_frame_bytes`.
      */
     max_client_frame_bytes: number;
     /** Fixed. The server never emits a larger frame, so a client can size one buffer and keep it. */
