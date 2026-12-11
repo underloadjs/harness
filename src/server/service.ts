@@ -195,15 +195,24 @@ const mergeServiceHeaders = (
 // foreign page with the generic policy 403, never a 500 naming an absolute local path
 // (V3 F1). The predicate stays ../engine/shared/origin.ts `isRequestOriginAllowed`, the one
 // definition the standalone listener and the stream handshake also consume.
+//
+// `allowOrigins` is the deployment's own EXACT-origin allowlist (normalized serialized
+// origins; see ../engine/shared/origin.ts). It is optional and additive: a caller that
+// omits it keeps exactly the historical same-host/loopback/Pages policy, and a supplied
+// entry only ever matches full scheme+host+port equality. The chat facade passes its
+// configured dashboard origin here before resolving its runtime (V3 F1 ordering).
 export type ServiceOriginDecision =
     | { allowed: true; origin: string | undefined }
     | { allowed: false; result: ServiceEndpointResult };
 
-export const decideServiceOrigin = (context: ServiceEndpointContext): ServiceOriginDecision => {
+export const decideServiceOrigin = (
+    context: ServiceEndpointContext,
+    allowOrigins?: readonly string[]
+): ServiceOriginDecision => {
     const origin = context.req.header('origin');
     const host = context.req.header('host');
 
-    if (!isRequestOriginAllowed(origin, host)) {
+    if (!isRequestOriginAllowed(origin, host, allowOrigins)) {
         return {
             allowed: false,
             result: {
@@ -223,7 +232,13 @@ export const decideServiceOrigin = (context: ServiceEndpointContext): ServiceOri
 // 403 (V3 F2). A repeated Origin header arrives as an array; present-but-not-a-serialized
 // Origin is refused exactly as the mount's policy refuses it. Returns true when this helper
 // wrote the refusal and the caller must stop. A missing/empty Origin stays native-compatible.
-export const refuseServiceUpgradeOrigin = (request: IncomingMessage, socket: Duplex): boolean => {
+// `allowOrigins` is the same optional EXACT-origin allowlist `decideServiceOrigin` takes, so
+// the REST and upgrade halves of one facade cannot disagree about a configured dashboard.
+export const refuseServiceUpgradeOrigin = (
+    request: IncomingMessage,
+    socket: Duplex,
+    allowOrigins?: readonly string[]
+): boolean => {
     const origin = request.headers.origin;
 
     if (origin === undefined || origin === '') return false;
@@ -237,7 +252,7 @@ export const refuseServiceUpgradeOrigin = (request: IncomingMessage, socket: Dup
     const host = request.headers.host;
     const hostHeader = typeof host === 'string' ? host : undefined;
 
-    if (isRequestOriginAllowed(origin, hostHeader)) return false;
+    if (isRequestOriginAllowed(origin, hostHeader, allowOrigins)) return false;
 
     rejectUpgrade(socket, 403, CROSS_ORIGIN_UPGRADE_MESSAGE);
 
@@ -444,7 +459,13 @@ const rootFromVariables = (variables: Record<string, unknown> | undefined): stri
     return normalizeHarnessDatabaseRoot(variables.root as string | null | undefined);
 };
 
-type ReadBody = { body: unknown; error?: undefined } | { body?: undefined; error: { status: number; message: string } };
+/**
+ * The outcome of a raw service body read. Exported with `readJsonBody` so a chat-specific raw
+ * handler can consume the same result shape instead of inventing a second one.
+ */
+export type ServiceJsonBodyRead =
+    | { body: unknown; error?: undefined }
+    | { body?: undefined; error: { status: number; message: string } };
 
 // Read the request body instead of trusting a pre-parsed object. This is the fix for the loader's
 // pre-buffer: with `body: 'raw'` declared on the endpoint module, the stream arrives unread and is
@@ -452,7 +473,10 @@ type ReadBody = { body: unknown; error?: undefined } | { body?: undefined; error
 //
 // A request with no body (every GET, and a DELETE) has a null/absent stream and yields `{}` — the
 // same value the legacy pre-parse produced, so the dispatcher's "object body" rules are unchanged.
-const readJsonBody = async (context: ServiceEndpointContext): Promise<ReadBody> => {
+//
+// EXPORTED (additive) so a raw chat facade handler reads the body through the same no-bound stream
+// loop and the same explicit 400 parse refusal, rather than a second copy that could drift.
+export const readJsonBody = async (context: ServiceEndpointContext): Promise<ServiceJsonBodyRead> => {
     const stream = context.req.raw?.body;
 
     if (stream === undefined || stream === null) return { body: {} };

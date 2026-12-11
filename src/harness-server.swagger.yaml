@@ -3006,7 +3006,9 @@ paths:
         seam) is then applied to the combined transcript exactly as the regenerate route applies it, so a
         deployment that injects hidden context into a normal send also sees it here. The answer is generated
         by a HISTORY-FREE sibling of the conversation's own agent: same model, transport, retry policy,
-        instructions, and preset prefix, with NO additional model override and NO tool loop (`tools: []`).
+        instructions, and preset prefix, with NO tool loop (`tools: []`). An optional `model` in the request
+        overrides the model for THIS generation only on the preview brain; it never changes the session's
+        settings, the conversation's configured/last-used model, or any later request.
         NOTHING IS WRITTEN. This route creates no turn, appends no transcript entry, records no display op,
         journal row, or attachment, and bumps no revision: the appended entries and the generated answer live
         only for this request, and a client that accepts the preview commits it through its own field. The
@@ -8644,6 +8646,13 @@ components:
           description: >-
             The stable id of an existing conversation in this session. Its complete CURRENT committed history
             is the prefix; deletion or an unreadable transcript is refused rather than sampled around.
+        model:
+          type: string
+          minLength: 1
+          description: >-
+            Optional model id used for THIS sample only, set on the history-free preview brain. Absent means the
+            conversation's own configured model. It never changes the session's settings, the conversation's
+            configured/last-used model, the source transcript, or any later request.
         messages:
           type: array
           description: >-

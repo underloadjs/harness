@@ -15,7 +15,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { HARNESS_EPOCH_HEADER, HARNESS_REVISION_HEADER } from '../engine/shared/harness-api';
 import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
-import { createHarnessServiceHandler, createHarnessServiceUpgrade } from './service';
+import {
+    createHarnessServiceHandler,
+    createHarnessServiceUpgrade,
+    decideServiceOrigin,
+    refuseServiceUpgradeOrigin
+} from './service';
 import type { ServiceEndpointContext } from './service';
 
 const REPO_ROOT = path.resolve(process.cwd());
@@ -225,6 +230,7 @@ describe('harness service exposed headers', () => {
             store: { ioReady: () => undefined },
             api: async () => ({ kind: 'stream', start: async () => undefined })
         } as unknown as HarnessRuntime;
+
         const handler = createHarnessServiceHandler({ runtime: stub });
         const allowed = await handler(
             contextFor(headersFor('http://192.168.1.20:8899'), '/v1/harness/health'),
@@ -253,6 +259,90 @@ describe('harness service exposed headers', () => {
             connection: 'keep-alive',
             'content-type': 'text/event-stream; charset=utf-8',
             'x-accel-buffering': 'no'
+        });
+    });
+});
+
+// The optional EXACT-origin allowlist chat's facade passes for its configured dashboard. A
+// caller that omits it must stay on the historical policy; a supplied list only adds full
+// scheme+host+port equality and is applied identically to REST and the upgrade pre-gate.
+describe('harness service exact-origin allowlist', () => {
+    const DASHBOARD = 'https://dashboard.example';
+    const ALLOW = [DASHBOARD];
+
+    it('accepts the configured origin only when the exact allowlist is supplied', () => {
+        const context = contextFor(headersFor(DASHBOARD), '/v1/chat-assistant/conversations');
+
+        // Old caller: unchanged generic policy 403 (the host is a different name).
+        expect(decideServiceOrigin(context)).toEqual({
+            allowed: false,
+            result: {
+                status: 403,
+                response: { error: { message: 'Cross-origin requests are not allowed.' } }
+            }
+        });
+
+        expect(decideServiceOrigin(context, ALLOW)).toEqual({ allowed: true, origin: DASHBOARD });
+        // URL normalization, same as the shared predicate: case/default port are one origin.
+        expect(
+            decideServiceOrigin(contextFor(headersFor('https://DASHBOARD.example:443'), '/v1/chat-assistant/models'), ALLOW)
+        ).toEqual({ allowed: true, origin: 'https://DASHBOARD.example:443' });
+    });
+
+    it('keeps wrong scheme/port, lookalikes, and path-shaped configuration denied', () => {
+        const denied = {
+            allowed: false,
+            result: {
+                status: 403,
+                response: { error: { message: 'Cross-origin requests are not allowed.' } }
+            }
+        };
+        const targets = [
+            'http://dashboard.example',
+            'https://dashboard.example:8443',
+            'https://dashboard.example.attacker.test'
+        ];
+
+        for (const origin of targets) {
+            expect(decideServiceOrigin(contextFor(headersFor(origin), '/v1/chat-assistant/models'), ALLOW)).toEqual(denied);
+        }
+
+        // A configured URL is not an origin and must not be normalized down to one.
+        expect(
+            decideServiceOrigin(
+                contextFor(headersFor(DASHBOARD), '/v1/chat-assistant/models'),
+                ['https://dashboard.example/app']
+            )
+        ).toEqual(denied);
+    });
+
+    it('applies the same allowlist to the upgrade pre-gate before any runtime work', () => {
+        const before = new RecordingSocket();
+        const refused = refuseServiceUpgradeOrigin(
+            requestFor('/v1/chat-assistant/stream', headersFor(DASHBOARD)),
+            before
+        );
+
+        expect(refused).toBe(true);
+        expect(refusalOf(before.chunks.join('')).statusLine).toBe('HTTP/1.1 403 Forbidden');
+        before.destroy();
+
+        const after = new RecordingSocket();
+        const allowed = refuseServiceUpgradeOrigin(
+            requestFor('/v1/chat-assistant/stream', headersFor(DASHBOARD)),
+            after,
+            ALLOW
+        );
+
+        expect(allowed).toBe(false);
+        expect(after.chunks).toEqual([]);
+        after.destroy();
+    });
+
+    it('keeps native (no Origin) service calls allowed beside an allowlist', () => {
+        expect(decideServiceOrigin(contextFor(headersFor(), '/v1/chat-assistant/conversations'), ALLOW)).toEqual({
+            allowed: true,
+            origin: undefined
         });
     });
 });

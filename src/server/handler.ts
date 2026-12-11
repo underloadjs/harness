@@ -46,7 +46,7 @@ import {
     HttpError,
     STANDALONE_MOUNT
 } from './api';
-import type { HarnessApiResult } from './api';
+import type { HarnessApi, HarnessApiResult } from './api';
 import type { HarnessStreamMount } from './stream';
 import type { HarnessEventHub } from './api-events';
 // Issue 0006: the package's one SSE writer, shared with the service adapter. It lives in
@@ -97,12 +97,26 @@ export type HarnessHandlerOptions = {
 
 export type HarnessHandler = (request: IncomingMessage, response: ServerResponse) => Promise<boolean>;
 
+// The Node adapter is still callable exactly like before; the extra `api` member is the
+// dispatcher THIS handler answers through, exposed so a host can mount a second HTTP
+// namespace (the @underload/chat facade) over the same store, registry and event hub
+// instead of constructing a second, divergent dispatcher. Additive: every existing caller
+// that types the result as `HarnessHandler` keeps compiling and behaving identically.
+export type HarnessHandlerWithApi = HarnessHandler & {
+    readonly api: HarnessApi;
+};
+
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 // The contract requires the epoch (and, where one exists, the revision) on EVERY response, and the
 // dispatcher states those values on the result's `headers` map — the adapter is the only thing that
 // can put them on the wire, because the dispatcher never sees a response object.
-const sendJson = (response: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void => {
+export const sendJson = (
+    response: ServerResponse,
+    status: number,
+    body: unknown,
+    headers?: Record<string, string>
+): void => {
     if (response.headersSent) {
         response.end();
         return;
@@ -122,19 +136,19 @@ const sendJson = (response: ServerResponse, status: number, body: unknown, heade
 // revision are what a stream client reconciles against). No `Access-Control-Allow-
 // Credentials` is ever set: the origin policy is not authentication and credentials
 // would turn a reflected origin into a session-bearing one.
-const CORS_ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
-const CORS_EXPOSE_HEADERS = 'X-Harness-Epoch, X-Harness-Revision';
+export const CORS_ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
+export const CORS_EXPOSE_HEADERS = 'X-Harness-Epoch, X-Harness-Revision';
 // Fallback used when a preflight names no headers, or names something that is not a
 // legal header field-name. `*` is the loader's existing safe wildcard convention; when
 // the browser names headers, they are echoed (the wildcard does not cover Authorization
 // on a credential-bearing request).
-const CORS_DEFAULT_ALLOW_HEADERS = '*';
+export const CORS_DEFAULT_ALLOW_HEADERS = '*';
 const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 // Append Vary tokens without clobbering an existing value. RFC 9110 makes Vary a
 // list; a second `Vary` header from a result map would otherwise break cache
 // separation.
-const appendVary = (response: ServerResponse, ...tokens: string[]): void => {
+export const appendVary = (response: ServerResponse, ...tokens: string[]): void => {
     const existing = response.getHeader('Vary');
     const current = Array.isArray(existing)
         ? existing.join(',')
@@ -159,7 +173,7 @@ const appendVary = (response: ServerResponse, ...tokens: string[]): void => {
 // back to the wildcard otherwise. Reflecting a malformed name would be an invalid
 // header value (and Node rejects CR/LF), so validation happens here rather than being
 // trusted from the request.
-const requestedHeaderNames = (request: IncomingMessage): string => {
+export const requestedHeaderNames = (request: IncomingMessage): string => {
     const raw = request.headers['access-control-request-headers'];
 
     if (typeof raw !== 'string' || raw.trim().length === 0) return CORS_DEFAULT_ALLOW_HEADERS;
@@ -181,9 +195,18 @@ const requestedHeaderNames = (request: IncomingMessage): string => {
 //     (the caller applies these before dispatch for exactly that reason).
 // `Vary: Origin` is unconditional on the mount, including no-Origin requests: a shared
 // cache must never mix a response chosen for one Origin with another.
-type RequestOriginDecision = { allowed: true; origin: string | undefined } | { allowed: false };
+//
+// EXPORTED with `allowOrigins` (additive) so a chat-specific Node handler on the standalone
+// listener can run the SAME decision and CORS stamping before its own dispatch: the optional
+// list carries the deployment's exact configured origins (see ../engine/shared/origin.ts),
+// while a caller that omits it keeps the historical policy byte for byte.
+export type RequestOriginDecision = { allowed: true; origin: string | undefined } | { allowed: false };
 
-const decideRequestOrigin = (request: IncomingMessage, response: ServerResponse): RequestOriginDecision => {
+export const decideRequestOrigin = (
+    request: IncomingMessage,
+    response: ServerResponse,
+    allowOrigins?: readonly string[]
+): RequestOriginDecision => {
     const rawOrigin = request.headers.origin;
     // An empty Origin is "absent" (missing/empty allowed); a repeated header is
     // present-but-malformed and must not slip through the absent arm. Node normally
@@ -200,7 +223,7 @@ const decideRequestOrigin = (request: IncomingMessage, response: ServerResponse)
 
     appendVary(response, 'Origin');
 
-    if (origin === null || !isRequestOriginAllowed(origin, host)) return { allowed: false };
+    if (origin === null || !isRequestOriginAllowed(origin, host, allowOrigins)) return { allowed: false };
 
     if (origin === undefined) return { allowed: true, origin: undefined };
 
@@ -217,7 +240,10 @@ const decideRequestOrigin = (request: IncomingMessage, response: ServerResponse)
 // Read a JSON body while STREAMING. There is no byte-size bound: every chunk the
 // client sends is buffered and the payload is parsed once the stream ends. The
 // same rule is applied by service.ts, so the two mounts agree.
-const readJson = <T>(request: IncomingMessage): Promise<T> =>
+//
+// EXPORTED (additive): the standalone chat facade reuses this reader so its raw body
+// policy — including the explicit 400 for malformed JSON — cannot drift from the harness mount.
+export const readJson = <T>(request: IncomingMessage): Promise<T> =>
     new Promise<T>((resolve, reject) => {
         const chunks: Buffer[] = [];
         let settled = false;
@@ -337,7 +363,7 @@ export const createHarnessHandler = ({
     catalogue,
     stream,
     events
-}: HarnessHandlerOptions): HarnessHandler => {
+}: HarnessHandlerOptions): HarnessHandlerWithApi => {
     // One dispatcher per handler: the catalogue snapshot (and therefore any
     // credential tool) is fixed for the handler's lifetime, exactly like before.
     //
@@ -368,7 +394,9 @@ export const createHarnessHandler = ({
     // keeps a `GET /v1/harness/stream` from 404ing into an unrelated static fallback.
     const streamPath = `${STANDALONE_MOUNT}/stream`;
 
-    return async (request, response): Promise<boolean> => {
+    // Named (not returned inline) so the dispatcher can be attached to the SAME callable:
+    // `HarnessHandlerWithApi` is the handler plus the `api` property, never a wrapper object.
+    const handler: HarnessHandler = async (request, response): Promise<boolean> => {
         const rawUrl = request.url ?? '/';
         const url = new URL(rawUrl, 'http://localhost');
 
@@ -437,4 +465,9 @@ export const createHarnessHandler = ({
             return true;
         }
     };
+
+    // ONE callable carrying both halves: callers keep invoking it as the Node handler, and a host
+    // extension (chat facade) reads `.api` to route `/v1/chat-assistant` through this exact
+    // dispatcher — same store, registry, catalogue, epoch and revisions, no second construction.
+    return Object.assign(handler, { api });
 };

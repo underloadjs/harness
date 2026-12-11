@@ -3465,6 +3465,12 @@ export interface SampleThreadRequest {
      */
     thread_id: string;
     /**
+     * Optional model id used for THIS sample only, set on the history-free preview brain. Absent means the
+     * conversation's own configured model. It never changes the session's settings, the conversation's
+     * configured/last-used model, the source transcript, or any later request.
+     */
+    model?: string;
+    /**
      * Entries appended AFTER the projected history, in exactly the order given. Required and may be EMPTY (a
      * pure "continue this conversation" sample); the array's order is the provider request's order, and nothing
      * is sorted, coalesced, or renumbered.

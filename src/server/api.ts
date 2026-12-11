@@ -5979,7 +5979,9 @@ export const createHarnessApi = ({
     // a HISTORY-FREE sibling of the conversation's own agent (`createThreadAgent`, the
     // same seam `postThreadRegenerate` uses above) and the host's preview shaper is applied
     // through the SAME `store.previewTranscriptFor` read, so the chat preload semantics a
-    // normal send and a regeneration already honour also reach this route.
+    // normal send and a regeneration already honour also reach this route. The optional
+    // `model` is regenerate's one-shot model override: it is set on that transient brain
+    // only, so the response can name a model while the conversation keeps its own.
     //
     // THE ONE PROMISE THIS ROUTE MAKES: nothing is written. There is deliberately no turn
     // record, transcript write, display op, journal row, attachment, or revision bump
@@ -5996,10 +5998,17 @@ export const createHarnessApi = ({
         const record = requireSession(ctx.params.session_id);
         const body = requireObjectBody<SampleThreadRequest>(await ctx.body());
 
-        requireKnownFields(body, ['thread_id', 'messages']);
+        requireKnownFields(body, ['thread_id', 'messages', 'model']);
 
         if (typeof body.thread_id !== 'string' || body.thread_id.trim().length === 0) {
             throw new HttpError(400, 'A sample request requires a non-empty "thread_id" string.');
+        }
+
+        // W1 parity: the same optional one-shot model override regenerate accepts. Absent means
+        // "the conversation's own model"; present is a non-blank string, trimmed exactly like
+        // regenerate's `body.model`, and applied ONLY to the history-free preview brain below.
+        if (body.model !== undefined && (typeof body.model !== 'string' || body.model.trim().length === 0)) {
+            throw new HttpError(400, '"model" must be a non-empty string when present.');
         }
 
         // The nested array is validated BEFORE the conversation is resolved, matching the
@@ -6007,6 +6016,9 @@ export const createHarnessApi = ({
         // it names happens not to exist.
         const appended = sampleMessagesOf(body.messages);
         const threadId = body.thread_id;
+        // Trimmed ONCE here, so the preview brain and the `done` metadata (whose model the engine
+        // copies from the request) both observe the same non-blank id; a padded id is never sent.
+        const model = body.model === undefined ? undefined : body.model.trim();
         const thread = requireThread(record, threadId);
 
         // A thread that exists only in the unreadable map has no live transcript to use as
@@ -6057,13 +6069,16 @@ export const createHarnessApi = ({
         }
 
         // A history-free sibling, exactly as regenerate builds it: fresh configuration from
-        // the owner, EMPTY conversation, no harness branch record. No model override is
-        // accepted on this route (unlike regenerate's optional `model`), so the answer always
-        // names the configuration the conversation itself would use.
+        // the owner, EMPTY conversation, no harness branch record. The optional one-shot
+        // `model` (validated above) lives on the preview brain only; no session setting, agent
+        // profile, transcript entry, or later request observes it. Absent leaves the answer on
+        // the conversation's own configured model.
         let preview: ReturnType<typeof createThreadAgent>;
 
         try {
             preview = createThreadAgent(brain);
+
+            if (model !== undefined) preview.model(model);
         } catch (error) {
             throw new HttpError(500, messageOf(error));
         }

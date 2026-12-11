@@ -438,6 +438,54 @@ describe('sample endpoint', () => {
         expect(await transcriptOf(runtime, sessionId)).toEqual(before);
     });
 
+    it('applies the optional model override to one sample only and leaves the conversation model untouched', async () => {
+        const scripted = scriptedPreset('sample', respond(['override answer']));
+        const runtime = runtimeOf(tempRoot('model'), scripted.preset);
+        const sessionId = await createSession(runtime);
+        const beforeTranscript = await transcriptOf(runtime, sessionId);
+        const beforeRevisions = revisionSnapshot(runtime, sessionId);
+        // The one configured/live model this route must never move.
+        const ownerModel = runtime.store.liveSession(sessionId).harness.agents.sample.model();
+
+        expect(ownerModel).toBe('scripted/test');
+
+        // Present and padded: the trimmed id is what reaches the provider and the answer metadata.
+        const overridden = await sampleCall(runtime, sessionId, {
+            thread_id: THREAD,
+            messages: [],
+            model: '  override/model  '
+        });
+
+        expect(overridden).toEqual({
+            status: 200,
+            body: {
+                session_id: sessionId,
+                thread_id: THREAD,
+                message: { content: 'override answer', model: 'override/model' }
+            }
+        });
+        expect(scripted.requests[0]!.model).toBe('override/model');
+
+        // A following sample WITHOUT the field uses the conversation's own model again: the
+        // override lived on the transient preview brain, not on the session or the thread agent.
+        const next = await sampleCall(runtime, sessionId, { thread_id: THREAD, messages: [] });
+
+        expect(next).toEqual({
+            status: 200,
+            body: {
+                session_id: sessionId,
+                thread_id: THREAD,
+                message: { content: 'override answer', model: 'scripted/test' }
+            }
+        });
+        expect(scripted.requests[1]!.model).toBe('scripted/test');
+
+        // NO source/session-model/transcript/revision write survives either sample.
+        expect(runtime.store.liveSession(sessionId).harness.agents.sample.model()).toBe('scripted/test');
+        expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
+        expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+
     it('projects excluded entries and withheld reasoning out of the request prefix', async () => {
         const flagSeed: HarnessMessage[] = [
             { role: 'system', content: 'sys' },
@@ -523,9 +571,24 @@ describe('sample endpoint', () => {
                 message: 'Unknown field "extra" in "messages[0]". Allowed fields: role, content.'
             },
             {
-                body: { thread_id: THREAD, messages: [], model: 'other' },
+                body: { thread_id: THREAD, messages: [], model: '' },
                 status: 400,
-                message: 'Unknown field "model". Allowed fields: thread_id, messages.'
+                message: '"model" must be a non-empty string when present.'
+            },
+            {
+                body: { thread_id: THREAD, messages: [], model: '   ' },
+                status: 400,
+                message: '"model" must be a non-empty string when present.'
+            },
+            {
+                body: { thread_id: THREAD, messages: [], model: 7 },
+                status: 400,
+                message: '"model" must be a non-empty string when present.'
+            },
+            {
+                body: { thread_id: THREAD, messages: [], modle: 'typo' },
+                status: 400,
+                message: 'Unknown field "modle". Allowed fields: thread_id, messages, model.'
             },
             {
                 body: null,

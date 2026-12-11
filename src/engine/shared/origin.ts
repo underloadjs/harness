@@ -151,6 +151,29 @@ const parseRequestOrigin = (origin: string): URL | undefined => {
     return parsed;
 };
 
+// Normalize ONE configured allowlist entry to its serialized http(s) origin.
+//
+// The allowlist is a deployment's own exact-origin configuration (e.g. the chat
+// facade's dashboard origin), NOT a pattern language: wildcard/suffix/prefix forms
+// do not parse as URLs and are ignored, and a path, query or fragment means the
+// value is a URL rather than an origin and is ignored too. Ignoring an invalid
+// entry (instead of throwing) keeps a typo from crashing the request gate while
+// failing CLOSED: an ignored entry admits nothing.
+//
+// Userinfo is refused because a serialized Origin never carries credentials, and
+// default ports/case are normalized by `URL.origin`, so `https://UI.example:443`
+// and `https://ui.example` are the same exact origin.
+const normalizeAllowlistedOrigin = (candidate: unknown): string | undefined => {
+    if (typeof candidate !== 'string') return undefined;
+
+    const parsed = parseRequestOrigin(candidate);
+
+    if (parsed === undefined) return undefined;
+    if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return undefined;
+
+    return parsed.origin;
+};
+
 // THE inbound browser-origin rule, shared by every HTTP/WS boundary in the
 // package (standalone CORS gate, service mount, stream handshake). Missing/empty
 // Origin is allowed: that is curl, a native client, or server-to-server traffic,
@@ -161,17 +184,31 @@ const parseRequestOrigin = (origin: string): URL | undefined => {
 //     hostname — across ports, so a dashboard on :8899 may call an API on :5181
 //     on the same LAN host, while a different LAN/public hostname stays denied;
 //   - its hostname is loopback (any port, http or https) — the local dev UI;
-//   - it is an https `*.github.io` Pages origin — the package's static deployment.
+//   - it is an https `*.github.io` Pages origin — the package's static deployment;
+//   - it EXACTLY equals one of the caller-supplied `allowOrigins`, when a
+//     deployment passes them (normalized serialized origins only; see
+//     `normalizeAllowlistedOrigin` above). Omitted stays the historical policy.
 //
 // Everything else (malformed, `null`, non-http(s), unrelated LAN/public,
 // apex/lookalike/insecure github.io) is denied. This is a policy rule, not
 // authentication: a non-browser client can spoof Host/Origin, and no credential
 // scheme is added here. Callers must not set `Access-Control-Allow-Credentials`.
-export const isRequestOriginAllowed = (origin: string | undefined, host: string | undefined): boolean => {
+export const isRequestOriginAllowed = (
+    origin: string | undefined,
+    host: string | undefined,
+    allowOrigins?: readonly string[]
+): boolean => {
     if (origin === undefined || origin.length === 0) return true;
 
     const parsed = parseRequestOrigin(origin);
     if (parsed === undefined) return false;
+
+    // Exact-origin allowlist BEFORE the default arms. It only ever adds a full
+    // scheme+host+port equality; it cannot admit a wrong scheme, a different port,
+    // a lookalike host, a wildcard entry, or a path-bearing configuration value.
+    if (allowOrigins !== undefined && allowOrigins.some((entry) => normalizeAllowlistedOrigin(entry) === parsed.origin)) {
+        return true;
+    }
 
     const requestHostname = hostnameOfHostHeader(host);
 

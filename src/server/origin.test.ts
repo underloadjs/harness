@@ -197,3 +197,70 @@ describe('isRequestOriginAllowed', () => {
         expect(isRequestOriginAllowed('http://[2001:db8::1]:8899', '2001:db8::1:5181')).toBe(false);
     });
 });
+
+// The optional deployment allowlist is an EXACT configured origin (chat's dashboard origin),
+// never a pattern. These cases pin both the intended widening and every boundary it must not
+// cross, including that old callers without the argument keep the historical policy.
+describe('isRequestOriginAllowed exact allowlist', () => {
+    it('accepts an exact configured origin beyond the default policy, normalized', () => {
+        const allow = ['https://dashboard.example'];
+
+        expect(isRequestOriginAllowed('https://dashboard.example', '192.168.1.20:5181', allow)).toBe(true);
+        // URL normalization: case and the default https port are the same serialized origin.
+        expect(isRequestOriginAllowed('https://DASHBOARD.example:443', '192.168.1.20:5181', allow)).toBe(true);
+        // Configured default-port/case spellings normalize the same way.
+        expect(
+            isRequestOriginAllowed('https://dashboard.example', '192.168.1.20:5181', ['https://DASHBOARD.example:443/'])
+        ).toBe(true);
+    });
+
+    it('rejects a wrong scheme, a different port, and lookalike hosts', () => {
+        const allow = ['https://dashboard.example'];
+
+        expect(isRequestOriginAllowed('http://dashboard.example', '192.168.1.20:5181', allow)).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example:8443', '192.168.1.20:5181', allow)).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example.attacker.test', '192.168.1.20:5181', allow)).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example.evil', '192.168.1.20:5181', allow)).toBe(false);
+    });
+
+    it('ignores pattern, malformed, credential-bearing, and path-shaped entries', () => {
+        // A configured entry is an origin, not a URL or a pattern. None of these may widen the
+        // gate; in particular a path-shaped entry must not degrade into its origin prefix.
+        expect(isRequestOriginAllowed('https://dashboard.example', undefined, ['*'])).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example', undefined, ['https://*.dashboard.example'])).toBe(
+            false
+        );
+        expect(isRequestOriginAllowed('https://dashboard.example', undefined, ['not a url'])).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example', undefined, ['https://user:pass@dashboard.example'])).toBe(
+            false
+        );
+        expect(isRequestOriginAllowed('https://dashboard.example', undefined, ['https://dashboard.example/app'])).toBe(
+            false
+        );
+        expect(
+            isRequestOriginAllowed('https://dashboard.example', undefined, ['https://dashboard.example?token=1'])
+        ).toBe(false);
+    });
+
+    it('leaves every caller that omits the allowlist on the historical policy', () => {
+        expect(isRequestOriginAllowed('https://dashboard.example', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('https://dashboard.example', '192.168.1.20:5181', [])).toBe(false);
+        // The default arms still work beside an unrelated allowlist entry.
+        expect(
+            isRequestOriginAllowed('http://192.168.1.20:8899', '192.168.1.20:5181', ['https://dashboard.example'])
+        ).toBe(true);
+        expect(isRequestOriginAllowed('http://localhost:8899', undefined, ['https://dashboard.example'])).toBe(true);
+        expect(
+            isRequestOriginAllowed('https://underloadjs.github.io', '192.168.1.20:5181', ['https://dashboard.example'])
+        ).toBe(true);
+    });
+
+    it('still allows an absent Origin and refuses a malformed one beside an allowlist', () => {
+        const allow = ['https://dashboard.example'];
+
+        expect(isRequestOriginAllowed(undefined, '192.168.1.20:5181', allow)).toBe(true);
+        expect(isRequestOriginAllowed('', '192.168.1.20:5181', allow)).toBe(true);
+        expect(isRequestOriginAllowed('null', '192.168.1.20:5181', allow)).toBe(false);
+        expect(isRequestOriginAllowed('not a url', '192.168.1.20:5181', allow)).toBe(false);
+    });
+});

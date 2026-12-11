@@ -35,6 +35,8 @@ import type { HarnessHandler } from './handler';
 // The mount constant is the REST owner's single source of truth (./api.ts); the stream path is
 // derived from it rather than repeated here, so the two can never disagree.
 import { STANDALONE_MOUNT } from './api';
+// The dispatcher type handed to the optional host extension (see `StartServerOptions.requestHandler`).
+import type { HarnessApi } from './api';
 import type { RunnerSettings } from './harnesses/types';
 import type { HarnessIndex } from './protocol';
 import { SessionStore } from './sessions';
@@ -117,6 +119,14 @@ export type StartServerOptions = {
     // T15/T13: inject the epoch/revision hub (a host that already publishes domain changes into one).
     // Omitted means "create it", which is what mints the process epoch REST and WS both report.
     events?: HarnessEventHub;
+    // OPTIONAL HOST EXTENSION (additive): build one extra Node request handler around the ACTUAL
+    // `HarnessApi` this listener created. It is tried AFTER `/v1/harness` has declined the request
+    // and BEFORE the static handler / 404, so an extension can claim its own namespace (the chat
+    // facade claims `/v1/chat-assistant`) without touching the harness routes, static files, the
+    // CORS gate, or the stream upgrade. Omitted leaves the listener's behaviour byte-identical.
+    // The factory is called once, before the port is bound, so a broken extension fails startup
+    // instead of serving a half-mounted host.
+    requestHandler?: (api: HarnessApi) => HarnessHandler;
     // R-boot: THE HARNESS BOOT CONFIGURATION (./harnesses/boot.ts) — templates, preset
     // agents/overrides, plugins, tools and tool sources in ONE explicit object. Omitted is
     // the ZERO floor, deliberately: an EMPTY preset catalogue, NO plugins and no plugin
@@ -384,7 +394,7 @@ export const startHarnessServer = async (options: StartServerOptions = {}): Prom
                   hasApiKey: serverSettings.apiKey.trim().length > 0
               });
 
-    const api: HarnessHandler = createHarnessHandler({
+    const harnessHandler = createHarnessHandler({
         store,
         defaults,
         // T28: the private channel — the real credential for this process (see above).
@@ -407,6 +417,12 @@ export const startHarnessServer = async (options: StartServerOptions = {}): Prom
         events
     });
 
+    // Build the optional extension ONCE, around the ACTUAL dispatcher (not the Node handler and not
+    // a fresh `createHarnessApi`), so a chat facade shares this listener's store, catalogue, epoch
+    // and revision hub. A factory that throws aborts startup here, before `server.listen`, which is
+    // the same fail-fast posture the boot/runtime resolution above already takes.
+    const extendedHandler = options.requestHandler?.(harnessHandler.api);
+
     // Static root: the deployable UI build is owned by `@loadscript/harness`, so
     // this server no longer carries a default. `null` disables static serving
     // (used by tests); a host that wants one process to serve both the API and a
@@ -418,7 +434,11 @@ export const startHarnessServer = async (options: StartServerOptions = {}): Prom
     const server = http.createServer((request, response) => {
         void (async () => {
             try {
-                if (await api(request, response)) return;
+                // Order is the contract: the canonical harness mount first (so an extension can
+                // never shadow `/v1/harness`), then the host extension's own namespace, then
+                // static assets and finally the 404.
+                if (await harnessHandler(request, response)) return;
+                if (extendedHandler !== undefined && (await extendedHandler(request, response))) return;
                 if (serveStatic !== undefined && (await serveStatic(request, response))) return;
                 sendNotFound(response);
             } catch (error) {
