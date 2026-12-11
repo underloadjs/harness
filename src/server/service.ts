@@ -32,7 +32,7 @@
 //   - no Origin (curl, server-to-server, same-origin GET)      → allowed
 //   - Origin hostname === the request Host hostname            → allowed,
 //     across ports (a static dashboard on the same LAN host, e.g. :8899, may
-//     call the chat API on :5181; a different LAN/public host stays denied)
+//     call the chat API on :5182; a different LAN/public host stays denied)
 //   - Origin hostname is localhost/127.0.0.1/[::1]             → allowed (dev UI)
 //   - https Origin on the github.io zone                       → allowed (the
 //     deployed Pages UI — see ./frontend/deployment.ts — which has no API on its
@@ -190,7 +190,7 @@ const mergeServiceHeaders = (
 };
 
 // THE REST Origin decision, shared by this adapter and the chat wrapper. Chat resolves its
-// runtime BEFORE delegating (it composes chat's own catalogue), which is why the policy has
+// runtime before delegating every DATA route (it composes chat's own catalogue), which is why the policy has
 // to be decidable from the context alone and run FIRST there: a corrupt store must answer a
 // foreign page with the generic policy 403, never a 500 naming an absolute local path
 // (V3 F1). The predicate stays ../engine/shared/origin.ts `isRequestOriginAllowed`, the one
