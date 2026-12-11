@@ -4635,11 +4635,11 @@ loudly); anything else is `kind: 'file'` with its exact bytes and a sanitized
 filename (≤200 chars, no path separators, no drive colon).
 
 **Trust profiles are not interchangeable.** `validateAttachments` takes a profile:
-uploads keep `UPLOAD_ATTACHMENT_LIMITS` (4 MiB per file / 8 MiB per turn / 4
-files, and `kind: 'file'` is an explicit transport refusal), while tool media uses
-`DOWNLOAD_ATTACHMENT_LIMITS` (20 MiB per file, 4 files / 80 MiB per aggregated
-block). Grammar, MIME tables, magic signatures and canonical base64 are shared, so
-a download is never held to a looser standard than an upload.
+uploads use `UPLOAD_ATTACHMENT_LIMITS`, which is UNBOUNDED in count, per-file bytes
+and per-turn bytes (and `kind: 'file'` is an explicit transport refusal), while tool
+media uses `DOWNLOAD_ATTACHMENT_LIMITS` (20 MiB per file, 4 files / 80 MiB per
+aggregated block). Grammar, MIME tables, magic signatures and canonical base64 are
+shared, so a download is never held to a looser standard than an upload.
 
 **Provider support is the open end, stated plainly.** The transport maps image →
 `image_url`, pdf → `file` (data URL), audio → `input_audio` (wav/mp3), video →
@@ -9530,8 +9530,9 @@ Retired SSE frames (history only — these routes answer `404` now):
   `SessionTurn` with `status: 'queued'`, a `randomUUID` id, the next `index`, and NO
   `startedAt`; it returns the accepted snapshot + turn and the HTTP layer answers
   `202`. There is no pending-count cap, so a queued submit is never refused for
-  backlog size; a rejected submit (`400` empty/too long, `413`, a domain `429` such
-  as the thread-record budget) leaves the session untouched.
+  backlog size; a rejected submit (`400` empty or malformed, a domain `429` such
+  as the thread-record budget) leaves the session untouched. There is no input
+  length or attachment/reference bound, so task content never answers `413`.
 - **Pump.** A private loop peeks the FIFO head (never shifts until it starts it),
   waits for the shared single-flight gate when a legacy run/manual call holds it,
   retries the same head afterwards, and keeps draining after a per-task error.

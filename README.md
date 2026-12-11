@@ -2050,9 +2050,10 @@ call, not a promise from this package: an image or PDF is broadly accepted, vide
 is an OpenRouter extension (the transport only sends the video part when the
 request host is `openrouter.ai`), and a generic file part may be rejected by the
 provider with an explicit error — nothing is ever dropped silently. An uploaded
-(`kind: 'file'` composer) attachment keeps its historical 4 MiB per file / 8 MiB
-per turn / 4 files caps and is still refused by the transport; only tool-attached
-download media uses the 20 MiB profile. And bytes are not free downstream: one
+(`kind: 'file'` composer) attachment is still refused by the transport as an
+unsupported part, but the public upload profile imposes NO count, per-file, or
+per-turn byte cap; only tool-attached download media uses its own 20 MiB profile.
+And bytes are not free downstream: one
 20 MiB download becomes ~27 MiB of base64 in persisted history, in every later
 request body, and in a snapshot, so it counts against `forks.maxHistoryBytes`
 (default 8 MiB serialized history) and can block or shrink a fork. There is no
@@ -3799,7 +3800,7 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/plugins` | The built-in plugins with their settings and the TEMPLATE's current values (answerable with no harness and no model) |
 | `PATCH /v1/harness/plugins/:id` | Change one plugin's settings **in the template**: write-anytime, and the change is inherited by every session created AFTER it — an existing session answers from its own copy (see the per-session rows below). `{ settings: { enabled: false } }` is the off switch for everything started from now on; `X-Harness-Revision` here is the template counter |
 | `POST /v1/harness/models` | Server-side `GET {base_url}/models`; returns `{ models, observed_at }` for the UI dropdown |
-| `GET /v1/harness/sessions` | Sessions as bounded summaries — paged (`limit` 25 default / 100 max, `cursor`, `status`, `harness`); turns and threads are separate routes |
+| `GET /v1/harness/sessions` | Sessions as bounded summaries — paged (`limit` 25 default, no practical maximum, `cursor`, `status`, `harness`); turns and threads are separate routes |
 | `POST /v1/harness/sessions` | Create a session from a harness definition — `{ harness, title?, settings?, messages? }` → `201 { session }`; `messages` is the transcript the new conversation starts with (below, "Seeding a new conversation") |
 | `GET /v1/harness/sessions/:id` | One session's metadata plus its live model map and counters — still no turns, threads, transcripts or display trees. It DOES carry `inactive_thread_ids` (additive, absent when the session never deleted one): the ids of the conversations this route's roster HIDES because a `DELETE …/threads/:threadId` retired them. The roster omission is the listing rule, not evidence — after a reload a client cannot tell "deleted" from "never existed" — so the deletion fact travels as its own field, and the roster keeps meaning "the conversations this session can still run" |
 | `PATCH /v1/harness/sessions/:id` | Retarget models in a live session: body `{ agent_models: { agent: model } }` (and/or `title`, where `null` clears it) → `{ session }`. Merges into the live map, validates every key/value, applies all-or-nothing, and is allowed while the session is running (the next request uses the new model; the current one keeps its own). See [Server and UI](#server-and-ui) |
@@ -3852,7 +3853,7 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/sessions/:id/turns/:turnId/attachments/:attachmentId` | One attachment's recorded bytes |
 | `GET /v1/harness/stream` | The live-update channel: a **WebSocket** upgrade on the `harness.v1` subprotocol (a plain `GET` answers `400` saying so). See [Live updates](#live-updates-the-websocket-stream) |
 
-Every collection read above is paged (`limit` 25 default, 100 maximum, opaque
+Every collection read above is paged (`limit` 25 default, no practical maximum, opaque
 `cursor`), and every page stamps its collection revision — in the body and in the
 `X-Harness-Revision` header — against the per-process `X-Harness-Epoch`, so a client
 can order a read against a stream frame. Writes answer SLIM RECEIPTS
@@ -4127,8 +4128,9 @@ cursor and a frame naming one epoch name one server process.
 Protocol problems are `error` frames with one closed code (`invalid_payload`,
 `unknown_subscription`, `unknown_resource`, `unsupported_filter`, `late_hello`,
 `too_many_subscriptions`, `frame_too_large`, `rate_limited`, `internal`), and the whole
-budget is `HARNESS_WS_STREAM_LIMITS`: 64 subscriptions per connection, 32 client messages
-per second, 16 KiB in / 64 KiB out per frame, a 256-frame / 1 MiB send queue, and a 10 s
+budget is `HARNESS_WS_STREAM_LIMITS`: subscriptions per connection and client messages
+per second are unbounded by default (a deployment may retune either lower), client frames
+are unbounded in / 64 KiB out per frame, a 256-frame / 1 MiB send queue, and a 10 s
 sustained-stall cut.
 
 The browser keeps exactly ONE of these connections per page (`src/frontend/stream.ts`):

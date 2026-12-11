@@ -399,9 +399,10 @@ export interface ServiceCapabilities {
 /**
  * The numeric envelope every route is bounded by, published once so a client validates before sending and
  * explains a refusal without guessing. These are contract numbers, not aspirations: a route refuses a value
- * above them with 400, 413, 415, 429, or 500 as stated on the operation - 500 in the one case where a runtime
+ * above them with 400, 415, 429, or 500 as stated on the operation - 500 in the one case where a runtime
  * refusal is not classified into a status of its own, `thread_records` on `POST
- * /sessions/{session_id}/threads`.
+ * /sessions/{session_id}/threads`. A value equal to the largest exact integer means the corresponding axis is
+ * unbounded, not merely large.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface ServiceLimits {
@@ -471,7 +472,9 @@ export interface ServiceLimits {
      * its truncation note says so. Detail routes answer verbatim recorded bytes.
      */
     tool_result_bytes: number;
+    /** The default page size (25). It is a default, never a ceiling. */
     page_limit_default: number;
+    /** The largest accepted `limit` is the largest exact integer, i.e. there is no practical maximum. */
     page_limit_max: number;
 }
 
@@ -2538,23 +2541,30 @@ export interface SessionToolSourceResponse {
 }
 
 /**
- * The durable submit body. `input` is trimmed and bounded server-side; empty or whitespace input is accepted
- * only when at least one attachment is present. Attachments are referenced by the markers inside the text.
- * Every field is re-validated BEFORE a turn exists, so a malformed, oversized, or mismatched submission answers
- * 400/413/415 with nothing mutated.
+ * The durable submit body. `input` is trimmed server-side and has NO length cap; empty or whitespace input is
+ * accepted only when at least one attachment is present. Attachments are referenced by the markers inside the
+ * text and their count and bytes are unbounded. Every field is re-validated BEFORE a turn exists, so a
+ * malformed or mismatched submission answers 400/415 with nothing mutated; 413 exists in the shared error
+ * vocabulary but no task-submit content bound reaches it.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface SubmitTaskRequest {
+    /** The task text, trimmed; no character cap and no transport byte cap. */
     input: string;
+    /**
+     * Unbounded: the public upload profile imposes no count, per-file decoded-byte, or per-turn decoded-byte
+     * cap. Malformed media, an unusable MIME, or a `kind`/MIME/signature disagreement is still 415 before a
+     * turn exists.
+     */
     attachments?: HarnessAttachment[];
     /**
-     * Prior blocks whose results this task wants as context. A malformed entry, an unknown turn or label, a
-     * label no block on that turn answers, and a target that is not EARLIER than this task are all 400 before a
-     * turn exists. A TERMINAL target BINDS, because its label is its address: the run prompt carries the
-     * block's recorded content or, when the run left none, the note naming the label as unavailable. A target
-     * that has not settled yet binds too and is read at EXECUTION, once it completes. Typed `#LABEL` tokens
-     * inside `input` are resolved server-side when the array is absent or does not already cover that label, so
-     * a client without metadata still works.
+     * Prior blocks whose results this task wants as context. The list is UNBOUNDED in count. A malformed entry,
+     * an unknown turn or label, a label no block on that turn answers, and a target that is not EARLIER than
+     * this task are all 400 before a turn exists. A TERMINAL target BINDS, because its label is its address:
+     * the run prompt carries the block's recorded content or, when the run left none, the note naming the label
+     * as unavailable. A target that has not settled yet binds too and is read at EXECUTION, once it completes.
+     * Typed `#LABEL` tokens inside `input` are resolved server-side when the array is absent or does not
+     * already cover that label, so a client without metadata still works.
      */
     references?: AgentResultReference[];
     /**
@@ -2655,8 +2665,8 @@ export interface CancelSessionResult {
 }
 
 /**
- * One waiting task. The prompt is a bounded PREVIEW with the exact recorded length, because a hundred queued
- * 200k-character prompts must not make a queue panel a multi-megabyte read.
+ * One waiting task. The prompt is a bounded PREVIEW with the exact recorded length, because a backlog of very
+ * long prompts must not make a queue panel a multi-megabyte read.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface QueuedTask {
@@ -3151,8 +3161,8 @@ export type ThreadResource = ThreadSummary
      * typed `#LABEL` token - with NO deduplication and no sorting, so the same block can appear more than once
      * (one submit merges its explicit list with its prompt tokens). Because only that one turn is read, this is
      * the conversation's ENTRY reference list rather than its whole reference history: links added by a later
-     * turn of the same conversation appear on the turn routes instead. The 16-entry bound is the kernel's cap
-     * on ONE submit, not on a conversation.
+     * turn of the same conversation appear on the turn routes instead. The array is UNBOUNDED: neither the
+     * kernel nor this route caps how many blocks one submit may reference.
      */
     references?: AgentResultReference[];
     /**
@@ -3553,6 +3563,7 @@ export interface SteerRecord {
     /** EXACT character count of the submitted text, which the preview stands in for. */
     prompt_chars: number;
     thread_id?: string;
+    /** The referenced blocks this steered submit carried; unbounded in count. */
     references?: AgentResultReference[];
 }
 
@@ -3583,9 +3594,9 @@ export interface TurnResource {
     usage?: HarnessUsage;
     /** The recorded failure, present for a turn that ended in `error`. */
     error?: HarnessErrorInfo;
-    /** The result blocks this task was submitted with, bound at enqueue. */
+    /** The result blocks this task was submitted with, bound at enqueue; unbounded in count. */
     references?: AgentResultReference[];
-    /** Descriptors only; bytes are one named subresource each. */
+    /** Descriptors only, unbounded in count; bytes are one named subresource each. */
     attachments?: AttachmentDescriptor[];
     /**
      * Recorded events for this turn, including events from a delegation it reached. Page them with `GET
@@ -3727,6 +3738,7 @@ export interface DisplaySteerSummary {
     sectionId?: string;
     /** The conversation the text was delivered to, when it is not this turn's own thread. */
     threadId?: string;
+    /** The referenced blocks this steered submit carried; unbounded in count. */
     references?: AgentResultReference[];
 }
 
@@ -3734,8 +3746,8 @@ export interface DisplaySteerSummary {
  * Everything one turn tile shows, computed by the server from the recorded turn: no event list, no
  * `eventTimes`, no full block content, no full panel, no attachment bytes, no instruction or reasoning text,
  * and NO verbatim prompt - a row carries a bounded preview plus the EXACT recorded length, because a page of
- * 100 turns must stay bounded however long each task text is. The verbatim prompt is one identified read away
- * on the turn metadata route, and the user bubble's full text is also a context segment. A page of these is the
+ * turns must stay bounded however long each task text is. The verbatim prompt is one identified read away on
+ * the turn metadata route, and the user bubble's full text is also a context segment. A page of these is the
  * default conversation surface, and its size is bounded by the page limit alone.
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
@@ -3767,11 +3779,13 @@ export interface TurnSummary {
     stepCount: number;
     /** Agent names with live work in this turn. Empty means nothing runs, replacing a walk over every event. */
     activeAgents: string[];
+    /** Attachment descriptors, unbounded in count; bytes never ride this row. */
     attachments?: DisplayAttachmentSummary[];
+    /** The result blocks this task was submitted with; unbounded in count. */
     references?: AgentResultReference[];
     /** The bounded audit ring of steered submits, as display summaries. */
     steers?: DisplaySteerSummary[];
-    /** The reference-picker source, decided server-side. */
+    /** The reference-picker source, decided server-side; unbounded in count. */
     blocks: DisplayBlockSummary[];
 }
 

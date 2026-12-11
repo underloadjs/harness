@@ -127,8 +127,8 @@ describe('standalone update stream', () => {
         const body = (await response.json()) as { error?: { message?: string } };
         expect(body.error?.message).toContain('WebSocket upgrade');
 
-        // The legacy `X-Harness-Client: ui` gate is gone: a plain curl-style GET works, which is what
-        // makes the Origin policy the single access rule for REST and WS alike.
+        // The legacy `X-Harness-Client: ui` gate is gone: a plain curl-style GET works. There is
+        // no Origin gate either, so a request with no Origin is accepted on REST and WS alike.
         const health = await fetch(`${server.url}${STANDALONE_MOUNT}/health`);
         expect(health.status).toBe(200);
     });

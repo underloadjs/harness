@@ -351,8 +351,8 @@ describe('startup and readiness', () => {
 
         // Canonical create: `POST {root}/sessions` -> 201 `{ session }` (./api.ts:282 for the
         // root, ./api.ts:1963 for the route). The legacy `/api` mount 404s, and the
-        // `X-Harness-Client` gate was retired with it (./handler.ts:8-13) — the Origin policy
-        // is the boundary, and a Node fetch sends no Origin.
+        // `X-Harness-Client` gate was retired with it (./handler.ts:8-13). There is no Origin
+        // gate either, so a Node fetch with no Origin is accepted.
         const response = await fetch(`${started.url}/v1/harness/sessions`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },

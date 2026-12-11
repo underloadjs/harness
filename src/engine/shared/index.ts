@@ -2,9 +2,9 @@
 //
 // Only code that is safe to evaluate in either runtime belongs here. Today that
 // is `origin.ts`: the loopback/same-origin and Pages rules shared by the browser
-// client's outbound API-root/deployment checks. The SERVER's request-origin gate
-// and CORS policy are NOT here — every request Origin is allowed, and the wire
-// headers live in `../server/cors.ts` (Node-only).
+// client's outbound API-root/deployment checks. The SERVER's CORS policy is NOT
+// here — every request Origin is allowed, and the wire headers live in
+// `../server/cors.ts` (Node-only).
 //
 // Cross-references:
 //   - ./origin.ts            — LOOPBACK_HOSTNAMES, isLoopbackHostname, isTrustedRuntimeOrigin,

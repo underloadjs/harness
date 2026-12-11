@@ -462,8 +462,8 @@ describe('harness server', () => {
 
     it('serves a request that carries no X-Harness-Client header', async () => {
         // T15: the client-hint gate is gone, so the absence of the header is no longer a 403. The
-        // standalone rule is now the same one the stream applies — a browser Origin policy, which a
-        // non-browser client (no Origin) simply is not subject to.
+        // standalone transport also has no Origin gate: a non-browser client with no Origin (or
+        // any browser Origin) is accepted on REST and WS alike.
         const response = await fetch(`${base}${HARNESS_ROUTES.sessions()}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

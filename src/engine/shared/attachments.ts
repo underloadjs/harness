@@ -9,12 +9,13 @@
 //   - `validateAttachments(value, limits?)` returns detached copies of
 //     well-formed attachments, `[]` for `undefined`, and throws a plain `Error`
 //     on anything malformed. It never returns the caller's objects.
-//   - `limits` is the trust PROFILE: `UPLOAD_ATTACHMENT_LIMITS` (default: 4 MiB
-//     per file, 8 MiB per turn, 4 files — the public composer/submit contract,
-//     unchanged) or `DOWNLOAD_ATTACHMENT_LIMITS` (20 MiB per file, for media a
-//     tool fetched itself). The profile changes ONLY the byte/count gates:
-//     grammar, MIME tables, magic signatures and canonical base64 are common,
-//     so a download is never held to a looser standard than an upload.
+//   - `limits` is the trust PROFILE: `UPLOAD_ATTACHMENT_LIMITS` (default: NO
+//     count, per-file, or per-turn byte cap — the public composer/submit
+//     contract) or `DOWNLOAD_ATTACHMENT_LIMITS` (20 MiB per file, 4 files /
+//     80 MiB per aggregated block, for media a tool fetched itself). The profile
+//     changes ONLY the byte/count gates: grammar, MIME tables, magic signatures
+//     and canonical base64 are common, so a download is never held to a looser
+//     standard than an upload.
 //   - `data` is RAW canonical base64 (no `data:` prefix, no whitespace).
 //   - `size` is the DECODED byte length and must agree with `data`.
 //   - ids and markers are unique within one turn.
@@ -66,16 +67,15 @@ export const UPLOAD_ATTACHMENT_LIMITS: HarnessAttachmentLimits = {
 
 // One file the `download` tool fetched for the model: 20 MiB DECODED bytes.
 //
-// Binary units, matching every other byte bound in this package (4 MiB and
-// 8 MiB above, the 64 KiB result budget, the 8 MiB fork history budget) — "20mb"
-// in a user request means 20 * 1024 * 1024 here.
+// Binary units, matching every other byte bound in this package (the 64 KiB
+// result budget, the 8 MiB fork history budget) — "20mb" in a user request means
+// 20 * 1024 * 1024 here.
 //
-// Larger than the upload cap ON PURPOSE: these bytes were fetched by this
-// process through a streamed, capped transfer, so the submit-body argument
-// does not apply to them. They are a separate trust class, which is why they
-// get their own profile instead of a raised public limit — a public 20 MiB
-// upload cap would let a browser push 4 * 20 MiB of base64 into one request
-// body and into every later model request.
+// This is the trusted DOWNLOAD profile: these bytes were fetched by this process
+// through a streamed, capped transfer, so the public upload contract does not
+// apply to them. Upload has no count/byte cap at all now, but download media
+// keeps its own explicit 20 MiB per-file budget because a tool can aggregate
+// several fetched files into one block.
 export const MAX_DOWNLOAD_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 // The trusted DOWNLOAD profile, used for media attached to a `tool` message.
@@ -473,9 +473,9 @@ const readAttachment = (
 
     // Cheap ceiling before the regex so a hostile multi-megabyte string cannot
     // spend time matching beyond anything that could be accepted. The ceiling is
-    // derived from the PROFILE's decoded-byte cap, so a 20 MiB download (about
-    // 26.7 MB of base64) is measured against the download bound and never
-    // collides with the 4 MiB upload cap.
+    // derived from the PROFILE's decoded-byte cap. Upload's cap is the largest
+    // exact integer (effectively absent), while a 20 MiB download (about 26.7 MB
+    // of base64) is measured against the download profile's own bound.
     if (data.length > Math.ceil(limits.perAttachmentBytes / 3) * 4 + 4) {
         throw new Error(`${label}.data exceeds the ${limits.perAttachmentBytes}-byte attachment limit.`);
     }

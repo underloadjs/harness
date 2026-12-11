@@ -1282,15 +1282,15 @@ export type SubmitMessageRequest = {
 // response and who owns execution. /messages opens an SSE response and the run
 // belongs to that response (a disconnect aborts it). /tasks answers 202
 // `{ session, turn }` immediately and the server pump runs the task even if the
-// browser is gone. Task text is trimmed and bounded exactly like /messages.
+// browser is gone. Task text is trimmed and has no length cap.
 //
 // `references` (R2) names prior blocks whose results this task wants as context.
 // The UI sends `{turnId, threadId?, label}` entries; OMITTING the array keeps the
 // legacy body byte-identical. Typed `#LABEL` tokens in `input` are also resolved
 // server-side when the array is absent (or does not already cover that label), so a
 // client without metadata still works. The 400 before a turn exists is reserved for
-// a malformed entry, an unknown turn/label, a target that is not EARLIER than this
-// task, and more than 16 entries. A TERMINAL target BINDS, because its label is its
+// a malformed entry, an unknown turn/label, and a target that is not EARLIER than
+// this task; the array itself is UNBOUNDED in count. A TERMINAL target BINDS, because its label is its
 // address: the run prompt carries its recorded content or, when the run left none,
 // the note naming the label as unavailable. A target that has not settled yet binds
 // too and is read at EXECUTION, once it completes.

@@ -3697,8 +3697,8 @@ export const createHarnessApi = ({
 
         if (typeof body.input !== 'string') throw new HttpError(400, 'A task must be a string.');
 
-        // Validation (empty/200k/attachments/references) and the queue/steer/thread rules
-        // live in the store, so this route and a direct embedder cannot disagree.
+        // Validation (empty/attachments/references; no length cap) and the queue/steer/thread
+        // rules live in the store, so this route and a direct embedder cannot disagree.
         const submitted = await store.dispatch(
             record.id,
             body.input,

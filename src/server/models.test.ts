@@ -18,8 +18,8 @@
 // response is the contract `ModelIndex`, i.e. `{ models, observed_at }`; `observed_at`
 // is a server clock reading, so the helpers below pin the exact model list and the
 // exact key set, and assert only that the clock field is a finite number. The legacy
-// `X-Harness-Client: ui` gate is gone (T15, src/server/handler.ts); the canonical
-// gate is the Origin policy in src/server/service.ts, pinned at the end of this file.
+// `X-Harness-Client: ui` gate is gone (T15, src/server/handler.ts), and there is no
+// Origin gate either: every origin is accepted with wildcard CORS.
 
 import http from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';

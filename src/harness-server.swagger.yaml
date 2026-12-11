@@ -43,8 +43,9 @@ info:
     either.
 
 
-    PAGES AND REVISIONS. Paginated reads accept `limit` (default 25, 1-100, and a value outside that
-    range is a 400 naming the parameter) and an opaque `cursor`, and answer `{ items, limit,
+    PAGES AND REVISIONS. Paginated reads accept `limit` (default 25, 1 through the largest exact
+    integer, and a value outside that range is a 400 naming the parameter) and an opaque `cursor`,
+    and answer `{ items, limit,
     next_cursor, observed_at, revision }`. A cursor is `base64url(epoch + '.' + served-ordinal)`: the
     process epoch plus how many entries have already been served, so a cursor carried across a restart
     is refused rather than silently re-reading page one. `next_cursor` is null at the end of a
@@ -165,10 +166,13 @@ info:
     `ToolCallResult`).
 
 
-    AUTHENTICATION. None, and none is invented here. The service applies an Origin check for its own
-    browser client and a client-hint header on one mount; neither is a credential. Treat this API as a
-    trusted local or operator surface. No route implies a security scheme, no `WWW-Authenticate` is
-    defined, and the WebSocket handshake carries no token, cookie, or key in a query string.
+    AUTHENTICATION. None, and none is invented here. The HTTP and WebSocket transport applies NO Origin
+    gate and reads no client-hint header: every Origin (missing, `null`, malformed, or repeated) is
+    accepted, and actual responses carry the literal `Access-Control-Allow-Origin: *` with no
+    `Access-Control-Allow-Credentials` and no `Vary: Origin`. No request is refused for its Origin.
+    Treat this API as a trusted local or operator surface. No route implies a security scheme, no
+    `WWW-Authenticate` is defined, and the WebSocket handshake carries no token, cookie, or key in a
+    query string.
 
 
     NAMING. Path parameters, query parameters, HTTP envelopes, receipts, pages, control-plane
@@ -1495,7 +1499,7 @@ paths:
       description: >-
         The single durable submit surface, and the only way to start or feed work. The server owns
         execution: the answer is a 202 receipt immediately and the work continues even if the client
-        disconnects. Input is trimmed and bounded to 200,000 characters; empty or whitespace input is
+        disconnects. Input is trimmed and has NO character cap; empty or whitespace input is
         accepted only when at least one attachment is present. Text beginning with `/` is dispatched as
         a slash command in-process (no model request, no queue entry) and still produces a recorded
         turn; a command refuses attachments and references with 400 and ignores `thread_id`, because a
@@ -1515,15 +1519,16 @@ paths:
         or deleted `thread_id` is 404 before anything mutates.
 
 
-        `references` names prior blocks whose content this task wants as context; more than 16 of them is
-        400, and malformed entries, unknown turn or label ids, and a target that is not earlier than this
+        `references` names prior blocks whose content this task wants as context; the array is UNBOUNDED in
+        count, and malformed entries, unknown turn or label ids, and a target that is not earlier than this
         task are all 400 before a turn exists. A TERMINAL target BINDS, because its label is its address:
         the run prompt carries its recorded content or, when the run left none, a note naming the label as
         unavailable, and a target that has not settled yet binds too and is read at execution once it
         completes. Typed `#LABEL` tokens inside `input` are also resolved server-side, so a client
-        without metadata still works. Validation is complete up front: a task over 200,000 characters is
-        413 whatever the JSON weighs, an unusable media type or a kind that disagrees with its MIME is 415, and
-        nothing is mutated by a refusal. Pending-task admission has no count cap, so a queued submit is
+        without metadata still works. Validation is complete up front: an unusable media type or a kind that
+        disagrees with its MIME is 415, and nothing is mutated by a refusal. There is no request-body byte cap
+        and no input, attachment, or reference bound, so this route never answers 413 for task content.
+        Pending-task admission has no count cap, so a queued submit is
         never refused for backlog size. The one BACKPRESSURE refusal on this route answers 429: an
         unfocused submit that would have to open a new conversation on a session already at its
         256-thread budget says so and names the remedy - delete a terminal conversation. Every new
@@ -1560,8 +1565,6 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
-        '413':
-          $ref: '#/components/responses/PayloadTooLarge'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '429':
@@ -3314,10 +3317,10 @@ paths:
         The lazy media surface for one attachment: descriptors ride the turn row (`DisplayAttachmentSummary`)
         and the turn metadata counts, and the canonical base64 exists only here. `attachment_id` is the
         attachment's own stable id, unique within the turn, so a preview can be updated in place and a
-        snapshot round-trips; it is never an array position. The contract caps one attachment at 4,194,304
-        decoded bytes, so this response is bounded by a declared number rather than by hope. No file is
-        served from a path: bytes come from the recorded turn, which is why no unsafe path-based access
-        exists anywhere in this API.
+        snapshot round-trips; it is never an array position. The public upload profile imposes no count or
+        decoded-byte cap, so this response returns exactly the recorded bytes; tool-fetched download media
+        keeps its own trusted 20 MiB per-file profile. No file is served from a path: bytes come from the
+        recorded turn, which is why no unsafe path-based access exists anywhere in this API.
       responses:
         '200':
           description: Attachment bytes.
@@ -3468,9 +3471,9 @@ paths:
           required_headers: [Upgrade, Connection, Sec-WebSocket-Key, Sec-WebSocket-Version]
           response_status: 101
           authentication: >-
-            None. The host's Origin gate may refuse the upgrade with 403 before it is accepted, which is a
-            policy refusal, not an authentication challenge. No credential is defined for this conversation, and
-            the handshake carries NO query parameter or resume header: `GET /v1/harness/stream` takes no
+            None. The upgrade is accepted from every Origin: this build applies NO Origin gate and no
+            allowlist, and the handshake mints no identity. No credential is defined for this conversation,
+            and the handshake carries NO query parameter or resume header: `GET /v1/harness/stream` takes no
             parameters at all, so the only resume input in the contract is the client's `hello` frame.
         resume:
           input: hello_frame_only
@@ -3677,7 +3680,6 @@ paths:
           - { code: 1002, reason: protocol_error, side: server, meaning: A frame the conversation cannot honour. }
           - { code: 1003, reason: unsupported_data, side: server, meaning: 'A non-text frame: this conversation is JSON text only.' }
           - { code: 1007, reason: invalid_payload, side: server, meaning: Three consecutive frames failed the client union. }
-          - { code: 1008, reason: policy, side: server, meaning: The Origin gate refused this upgrade peer. }
           - { code: 1009, reason: message_too_big, side: server, meaning: A client frame above the advertised `max_client_frame_bytes`. }
           - { code: 1012, reason: restart, side: server, meaning: The server epoch changed; every retained cursor is dead. }
           - { code: 1013, reason: try_again_later, side: server, meaning: Send queue stalled beyond the advertised `sustained_stall_ms`. }
@@ -4146,15 +4148,13 @@ components:
         installs NEW source over a protected name is likewise accepted, because replacing an
         implementation is not the same act as detaching it); a global
         execution of a `session_bound` catalogue entry, which has no standalone implementation;
-        `GET /stream` on a deployment that advertises `capabilities.websocket_stream: false`; and the
-        host's browser-Origin gate, which refuses a cross-origin request or a cross-origin stream
-        upgrade before any route runs. No other capability flag produces this status - the other eight
-        advertised capabilities change no answer at all - and no global resource is read-only, so no
-        harness, agent, config, plugin, or model ROUTE refuses on its own; the only 403 those paths can
-        carry is the host's Origin gate answering before the route runs. This status is always a POLICY
-        outcome, never an authentication outcome: there is no credential to send, no `WWW-Authenticate`
-        header, and no security scheme in this contract. The host's Origin check and its client-hint header
-        are neither an identity nor a secret.
+        `GET /stream` on a deployment that advertises `capabilities.websocket_stream: false`. No other
+        capability flag produces this status - the other eight advertised capabilities change no answer at
+        all - and no global resource is read-only, so no harness, agent, config, plugin, or model ROUTE
+        refuses on its own. This status is always a POLICY outcome, never an authentication or CORS
+        outcome: there is no credential to send, no `WWW-Authenticate` header, and no security scheme in
+        this contract. The transport applies NO Origin gate and requires no client-hint header, so an
+        Origin can never produce this status.
       content:
         application/json:
           schema:
@@ -4174,10 +4174,6 @@ components:
                   message: >-
                     Tool "toolRequest" runs inside a session; call it through
                     /v1/harness/sessions/{session_id}/tools/toolRequest/executions.
-            cross-origin:
-              value:
-                error:
-                  message: Cross-origin requests are not allowed.
     NotFound:
       description: >-
         No resource with that identity exists in the addressed scope. A nested route answers 404 when either
@@ -4250,10 +4246,11 @@ components:
                     after all of its sessions are deleted.
     PayloadTooLarge:
       description: >-
-        A content bound declared by the route is exceeded. On a task submit this is a task over 200,000
-        characters, one attachment above 4,194,304 bytes, or a per-turn total above 8,388,608 bytes;
-        other routes use the status for their own character bounds. The request body itself has NO
-        byte-size cap. The media caps are binary mebibytes; the contract states bytes so the two are
+        A content bound declared by the route is exceeded. The request body itself has NO byte-size cap.
+        A task submit declares NO content bound either: input characters, attachment count and decoded
+        bytes, and reference count are all unbounded, so that route does not answer this status. The
+        status remains part of the shared error vocabulary for routes that declare a bound of their own.
+        Where a media bound is expressed in binary mebibytes its byte value is stated so the two are
         never conflated.
       content:
         application/json:
@@ -4477,9 +4474,10 @@ components:
       description: >-
         The numeric envelope every route is bounded by, published once so a client validates before sending
         and explains a refusal without guessing. These are contract numbers, not aspirations: a route refuses
-        a value above them with 400, 413, 415, 429, or 500 as stated on the operation - 500 in the one case
+        a value above them with 400, 415, 429, or 500 as stated on the operation - 500 in the one case
         where a runtime refusal is not classified into a status of its own, `thread_records` on
-        `POST /sessions/{session_id}/threads`.
+        `POST /sessions/{session_id}/threads`. A value equal to the largest exact integer means the
+        corresponding axis is unbounded, not merely large.
       required:
         - input_chars
         - pending_tasks
@@ -4570,11 +4568,13 @@ components:
         page_limit_default:
           type: integer
           minimum: 1
-          maximum: 100
+          description: The default page size (25). It is a default, never a ceiling.
         page_limit_max:
           type: integer
           minimum: 1
           maximum: 9007199254740991
+          description: >-
+            The largest accepted `limit` is the largest exact integer, i.e. there is no practical maximum.
     ServiceInfo:
       type: object
       description: >-
@@ -5209,7 +5209,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/HarnessCard'
     HarnessDefinitionResponse:
@@ -5400,7 +5399,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/AgentSummary'
     AgentProfileResponse:
@@ -5620,7 +5618,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/PluginSummary'
     PluginDetailResponse:
@@ -5790,7 +5787,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/ToolSummary'
     ToolDetailResponse:
@@ -6193,7 +6189,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/SessionSummary'
     DeleteSessionResult:
@@ -6971,7 +6966,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/SessionToolSummary'
             budget:
@@ -7287,31 +7281,35 @@ components:
     SubmitTaskRequest:
       type: object
       description: >-
-        The durable submit body. `input` is trimmed and bounded server-side; empty or whitespace input is
-        accepted only when at least one attachment is present. Attachments are referenced by the markers inside
-        the text. Every field is re-validated BEFORE a turn exists, so a malformed, oversized, or mismatched
-        submission answers 400/413/415 with nothing mutated.
+        The durable submit body. `input` is trimmed server-side and has NO length cap; empty or whitespace
+        input is accepted only when at least one attachment is present. Attachments are referenced by the
+        markers inside the text and their count and bytes are unbounded. Every field is re-validated BEFORE a
+        turn exists, so a malformed or mismatched submission answers 400/415 with nothing mutated; 413 exists
+        in the shared error vocabulary but no task-submit content bound reaches it.
       required: [input]
       additionalProperties: false
       properties:
         input:
           type: string
+          description: The task text, trimmed; no character cap and no transport byte cap.
         attachments:
           type: array
-          maxItems: 4
+          description: >-
+            Unbounded: the public upload profile imposes no count, per-file decoded-byte, or per-turn
+            decoded-byte cap. Malformed media, an unusable MIME, or a `kind`/MIME/signature disagreement is
+            still 415 before a turn exists.
           items:
             $ref: '#/components/schemas/HarnessAttachment'
         references:
           type: array
-          maxItems: 16
           description: >-
-            Prior blocks whose results this task wants as context. A malformed entry, an unknown turn or
-            label, a label no block on that turn answers, and a target that is not EARLIER than this task
-            are all 400 before a turn exists. A TERMINAL target BINDS, because its label is its address: the
-            run prompt carries the block's recorded content or, when the run left none, the note naming the
-            label as unavailable. A target that has not settled yet binds too and is read at EXECUTION, once
-            it completes. Typed `#LABEL` tokens inside `input` are resolved server-side when the array is
-            absent or does not already cover that label, so a client without metadata still works.
+            Prior blocks whose results this task wants as context. The list is UNBOUNDED in count. A malformed
+            entry, an unknown turn or label, a label no block on that turn answers, and a target that is not
+            EARLIER than this task are all 400 before a turn exists. A TERMINAL target BINDS, because its label
+            is its address: the run prompt carries the block's recorded content or, when the run left none, the
+            note naming the label as unavailable. A target that has not settled yet binds too and is read at
+            EXECUTION, once it completes. Typed `#LABEL` tokens inside `input` are resolved server-side when the
+            array is absent or does not already cover that label, so a client without metadata still works.
           items:
             $ref: '#/components/schemas/AgentResultReference'
         thread_id:
@@ -7443,8 +7441,8 @@ components:
     QueuedTask:
       type: object
       description: >-
-        One waiting task. The prompt is a bounded PREVIEW with the exact recorded length, because a hundred
-        queued 200k-character prompts must not make a queue panel a multi-megabyte read.
+        One waiting task. The prompt is a bounded PREVIEW with the exact recorded length, because a backlog
+        of very long prompts must not make a queue panel a multi-megabyte read.
       required: [turn_id, index, position, status, prompt_preview, prompt_chars]
       additionalProperties: false
       properties:
@@ -7503,7 +7501,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/QueuedTask'
     # ---------------------------------------------------------------------
@@ -7910,7 +7907,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/CommandDescriptor'
     UsageByThread:
@@ -8147,7 +8143,6 @@ components:
                 from the turn routes", never as a count of what was dropped.
             references:
               type: array
-              maxItems: 16
               description: >-
                 The result blocks this conversation consumes (the `#` links), copied VERBATIM from the recorded
                 turn this row names in `origin_turn_id` and in the order that submit bound them - explicit
@@ -8155,8 +8150,8 @@ components:
                 block can appear more than once (one submit merges its explicit list with its prompt tokens).
                 Because only that one turn is read, this is the conversation's ENTRY reference list rather than
                 its whole reference history: links added by a later turn of the same conversation appear on the
-                turn routes instead. The 16-entry bound is the kernel's cap on ONE submit, not on a
-                conversation.
+                turn routes instead. The array is UNBOUNDED: neither the kernel nor this route caps how many
+                blocks one submit may reference.
               items:
                 $ref: '#/components/schemas/AgentResultReference'
             connected_thread_ids:
@@ -8200,7 +8195,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/ThreadSummary'
     CreateSessionThreadRequest:
@@ -8402,7 +8396,6 @@ components:
               minimum: 0
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/HarnessMessage'
     TranscriptDocumentResponse:
@@ -8759,7 +8752,7 @@ components:
           type: string
         references:
           type: array
-          maxItems: 16
+          description: The referenced blocks this steered submit carried; unbounded in count.
           items:
             $ref: '#/components/schemas/AgentResultReference'
     TurnResource:
@@ -8817,14 +8810,12 @@ components:
             - $ref: '#/components/schemas/HarnessErrorInfo'
         references:
           type: array
-          maxItems: 16
-          description: The result blocks this task was submitted with, bound at enqueue.
+          description: The result blocks this task was submitted with, bound at enqueue; unbounded in count.
           items:
             $ref: '#/components/schemas/AgentResultReference'
         attachments:
           type: array
-          maxItems: 4
-          description: Descriptors only; bytes are one named subresource each.
+          description: Descriptors only, unbounded in count; bytes are one named subresource each.
           items:
             $ref: '#/components/schemas/AttachmentDescriptor'
         event_count:
@@ -8921,7 +8912,6 @@ components:
                 too, because its event list is genuinely incomplete rather than merely short.
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/TurnEventRow'
     AttachmentResponse:
@@ -8954,10 +8944,10 @@ components:
     DisplayAttachmentSummary:
       type: object
       description: >-
-        A chip-sized attachment summary, carrying NO bytes at all. Base64 exists in exactly two places in this
-        contract - a task submit body and the single-attachment bytes route - and that route is the ONLY read
-        location for recorded media, so a list, a turn row, a display tree, and a stream frame can never be sized
-        by an image. `hasBytes` states that recorded bytes exist and are read from there.
+        A chip-sized attachment summary. The full bytes are read from the single-attachment bytes route; the
+        only exception is a tiny image clip small enough for the display projector to inline its canonical
+        base64 in `data` (the 96 KiB display budget), so a turn row stays cheap without a fetch per thumbnail.
+        `hasBytes` states that recorded bytes exist whether or not they were inlined.
       required: [id, marker, name, kind, mime, size, hasBytes]
       additionalProperties: false
       properties:
@@ -8975,12 +8965,19 @@ components:
         size:
           type: integer
           minimum: 0
+        data:
+          type: string
+          description: >-
+            Canonical base64, present only for an image clip small enough to inline (the display
+            projector's 96 KiB base64 budget); absent otherwise, in which case the bytes are the
+            named attachment route. This is the one display projection that may carry bytes, and only
+            when they are tiny.
         hasBytes:
           type: boolean
           description: >-
             True when recorded bytes exist and are served by `GET .../turns/{turn_id}/attachments/{attachment_id}`;
-            false states that the turn was recorded without media for this marker. This summary has no byte field at
-            all, so no reader can accidentally inline one.
+            false states that the turn was recorded without media for this marker. It is true whether or not the
+            small clip's base64 was inlined in `data`.
     DisplayBlockSummary:
       type: object
       description: >-
@@ -9037,7 +9034,7 @@ components:
           description: The conversation the text was delivered to, when it is not this turn's own thread.
         references:
           type: array
-          maxItems: 16
+          description: The referenced blocks this steered submit carried; unbounded in count.
           items:
             $ref: '#/components/schemas/AgentResultReference'
     TurnSummary:
@@ -9046,7 +9043,7 @@ components:
         Everything one turn tile shows, computed by the server from the recorded turn: no event list, no
         `eventTimes`, no full block content, no full panel, no attachment bytes, no instruction or reasoning
         text, and NO verbatim prompt - a row carries a bounded preview plus the EXACT recorded length, because a
-        page of 100 turns must stay bounded however long each task text is. The verbatim prompt is one
+        page of turns must stay bounded however long each task text is. The verbatim prompt is one
         identified read away on the turn metadata route, and the user bubble's full text is also a context
         segment. A page of these is the default conversation surface, and its size is bounded by the page limit
         alone.
@@ -9107,12 +9104,12 @@ components:
             type: string
         attachments:
           type: array
-          maxItems: 4
+          description: Attachment descriptors, unbounded in count; bytes never ride this row.
           items:
             $ref: '#/components/schemas/DisplayAttachmentSummary'
         references:
           type: array
-          maxItems: 16
+          description: The result blocks this task was submitted with; unbounded in count.
           items:
             $ref: '#/components/schemas/AgentResultReference'
         steers:
@@ -9123,8 +9120,7 @@ components:
             $ref: '#/components/schemas/DisplaySteerSummary'
         blocks:
           type: array
-          maxItems: 64
-          description: The reference-picker source, decided server-side.
+          description: The reference-picker source, decided server-side; unbounded in count.
           items:
             $ref: '#/components/schemas/DisplayBlockSummary'
     TurnSummaryPage:
@@ -9137,7 +9133,6 @@ components:
           properties:
             items:
               type: array
-              maxItems: 100
               items:
                 $ref: '#/components/schemas/TurnSummary'
     DisplayNode:
@@ -10021,7 +10016,9 @@ components:
               type: string
             attachments:
               type: array
-              maxItems: 4
+              description: >-
+                User attachments recorded with this entry, unbounded in count and decoded bytes: the public
+                upload profile has no cap. (The `tool` variant below keeps its own trusted download profile.)
               items:
                 $ref: '#/components/schemas/HarnessAttachment'
             messageId:
@@ -10113,9 +10110,11 @@ components:
               maxItems: 4
               description: >-
                 Media a tool produced OUT OF BAND, deliberately NOT part of `content`, because the model-facing
-                result budget bounds serialised TEXT only and a large image must never be truncated to a filename.
-                The transport flushes these as a labelled user-role multimodal message after the complete tool
-                block, which keeps strict tool-call pairing intact.
+                result budget bounds serialised TEXT only and a large image must never be truncated to a
+                filename. The transport flushes these as a labelled user-role multimodal message after the
+                complete tool block, which keeps strict tool-call pairing intact. `maxItems: 4` is the trusted
+                DOWNLOAD profile's aggregated-block bound, not a public upload cap; unlike the `user` variant
+                above, this list is deliberately bounded because one tool block aggregates download media.
               items:
                 $ref: '#/components/schemas/HarnessAttachment'
             outcome:

@@ -1358,8 +1358,9 @@ const blockSectionStart = (block: AgentResultBlock): string => {
 
 // Compose the run prompt. The user-facing `prompt` is preserved verbatim at the
 // start; referenced content follows inside delimiters. The TOTAL string is capped
-// at MAX_REFERENCE_TOTAL_CHARS (the same 200k ceiling as a raw prompt), counting
-// the raw prompt, wrappers, separators, content, and truncation notices.
+// at MAX_REFERENCE_TOTAL_CHARS (the largest exact integer, i.e. no practical
+// ceiling), counting the raw prompt, wrappers, separators, content, and
+// truncation notices.
 //
 // A section is either result CONTENT (a `done` block) or a NOTE (a target that ended
 // without a result, or disappeared). Both occupy the same delimited slot and count

@@ -14,7 +14,9 @@
 //   - missing/malformed/non-earlier references are still rejected clearly;
 //   - references survive a persistence restart and still expand afterwards;
 //   - the /tasks HTTP route forwards references and maps a bad binding to 400;
-//   - the existing 200k input bound still applies.
+//   - a prompt above the old 200k ceiling is accepted (the runtime has no input cap);
+//   - a real HTTP submit with >4 attachments and >16 references is accepted and every
+//     entry is emitted back on the turn, thread, turn-summary, and attachment reads.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -129,6 +131,15 @@ const deferred = (): { promise: Promise<void>; resolve: () => void } => {
         resolve = done;
     });
     return { promise, resolve };
+};
+
+// A canonical-base64 PNG of an exact decoded size. The first eight bytes are the real
+// PNG signature, so the shared validator's magic check passes at any size.
+const pngData = (size: number): string => {
+    const bytes = Buffer.alloc(size);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+
+    return bytes.toString('base64');
 };
 
 const lastUser = (messages: readonly HarnessMessage[]): string => {
@@ -984,6 +995,139 @@ describe('POST /tasks references', () => {
         expect(typed.body).toEqual({
             error: { message: `Unknown API route: POST /v1/harness/sessions/${id}/messages` }
         });
+    });
+
+    it('accepts >4 attachments and >16 references and emits every entry on every resource', async () => {
+        const fixture = probeFixture();
+        const runtime = runtimeOf([fixture.preset]);
+
+        const created = await callApi(runtime, 'POST', '/v1/harness/sessions', { harness: 'probe' });
+        if (created.kind !== 'json' || created.status !== 201) throw new Error('expected a session');
+        const id = (created.body as { session: SessionSnapshot }).session.id;
+
+        // 17 real prior result blocks, each in its own host thread (an unfocused submit
+        // opens one), so every reference is an addressable EARLIER target. The label is
+        // read from the recorded turn rather than guessed: it is the thread's stable label.
+        const seeds: { turnId: string; label: string }[] = [];
+
+        for (let index = 1; index <= 17; index += 1) {
+            const accepted = await callApi(runtime, 'POST', `/v1/harness/sessions/${id}/tasks`, {
+                input: `seed ${index}`
+            });
+            if (accepted.kind !== 'json') throw new Error('expected JSON');
+            expect(accepted.status).toBe(202);
+
+            const receipt = accepted.body as TaskReceipt;
+            await runtime.store.waitForIdle(id);
+
+            const recorded = await callApi(
+                runtime,
+                'GET',
+                `/v1/harness/sessions/${id}/turns/${receipt.turn_id}`
+            );
+            if (recorded.kind !== 'json') throw new Error('expected JSON');
+            expect(recorded.status).toBe(200);
+
+            const turn = (recorded.body as TurnResponse).turn;
+            if (turn.thread_label === undefined) throw new Error('seed turn has no thread label');
+            seeds.push({ turnId: turn.id, label: turn.thread_label });
+        }
+
+        // Exact labels in creation order: the code comes from the probe agent and each
+        // unfocused submit consumes the next thread ordinal.
+        expect(seeds.map((seed) => seed.label)).toEqual([
+            'PE1', 'PE2', 'PE3', 'PE4', 'PE5', 'PE6', 'PE7', 'PE8', 'PE9',
+            'PE10', 'PE11', 'PE12', 'PE13', 'PE14', 'PE15', 'PE16', 'PE17'
+        ]);
+
+        // Five distinct upload attachments; the 5th is deliberately a different file so
+        // the assertion cannot pass by repeating the first entry four times.
+        const clips = [1, 2, 3, 4, 5].map((index) => ({
+            id: `image-${index}`,
+            kind: 'image' as const,
+            marker: `[Image ${index}]`,
+            name: `pixel-${index}.png`,
+            mime: 'image/png',
+            size: 12,
+            data: pngData(12)
+        }));
+        const descriptors = clips.map(({ data: _data, ...descriptor }) => ({ ...descriptor, has_bytes: true }));
+
+        const accepted = await callApi(runtime, 'POST', `/v1/harness/sessions/${id}/tasks`, {
+            input: 'use everything',
+            attachments: clips,
+            references: seeds
+        });
+        if (accepted.kind !== 'json') throw new Error('expected JSON');
+        expect(accepted.status).toBe(202);
+        const receipt = accepted.body as TaskReceipt;
+
+        await runtime.store.waitForIdle(id);
+
+        // TURN RESOURCE: every count AND every entry, including the 5th clip and the
+        // 17th reference. This is the response the generated schema must not reject.
+        const recorded = await callApi(
+            runtime,
+            'GET',
+            `/v1/harness/sessions/${id}/turns/${receipt.turn_id}`
+        );
+        if (recorded.kind !== 'json') throw new Error('expected JSON');
+        expect(recorded.status).toBe(200);
+        const turn = (recorded.body as TurnResponse).turn;
+
+        expect(turn.attachment_count).toBe(5);
+        expect(turn.attachments).toEqual(descriptors);
+        expect(turn.references).toEqual(seeds);
+        expect(turn.references).toHaveLength(17);
+        expect(turn.references?.[16]).toEqual({ turnId: seeds[16]!.turnId, label: 'PE17' });
+
+        // ATTACHMENT BYTES: all five are served verbatim; the 5th is the distinct file.
+        for (const clip of clips) {
+            const read = await callApi(
+                runtime,
+                'GET',
+                `/v1/harness/sessions/${id}/turns/${receipt.turn_id}/attachments/${clip.id}`
+            );
+            if (read.kind !== 'json') throw new Error('expected JSON');
+            expect(read.status).toBe(200);
+            expect((read.body as { attachment: unknown }).attachment).toEqual(clip);
+        }
+
+        // THREAD RESOURCE: the conversation's entry reference list keeps all 17 links.
+        const threadRead = await callApi(
+            runtime,
+            'GET',
+            `/v1/harness/sessions/${id}/threads/${receipt.thread_id}`
+        );
+        if (threadRead.kind !== 'json') throw new Error('expected JSON');
+        expect(threadRead.status).toBe(200);
+        const thread = (threadRead.body as { thread: { references?: unknown } }).thread;
+        expect(thread.references).toEqual(seeds);
+
+        // TURN SUMMARY: the default conversation page carries the same full arrays.
+        const page = await callApi(runtime, 'GET', `/v1/harness/sessions/${id}/turns`);
+        if (page.kind !== 'json') throw new Error('expected JSON');
+        expect(page.status).toBe(200);
+        const row = (page.body as { items: Array<{ id: string; attachments: unknown[]; references: unknown[] }> }).items.find(
+            (candidate) => candidate.id === receipt.turn_id
+        );
+        if (row === undefined) throw new Error('submitted turn is missing from the turn page');
+        // The display summary uses camelCase and inlines a tiny clip's base64
+        // (`DISPLAY_ATTACHMENT_INLINE_CHARS`), so this expected row carries `data`
+        // and `hasBytes` rather than the turn resource's descriptor shape.
+        expect(row.attachments).toEqual(
+            clips.map((clip) => ({
+                id: clip.id,
+                marker: clip.marker,
+                name: clip.name,
+                kind: clip.kind,
+                mime: clip.mime,
+                size: clip.size,
+                data: clip.data,
+                hasBytes: true
+            }))
+        );
+        expect(row.references).toEqual(seeds);
     });
 });
 

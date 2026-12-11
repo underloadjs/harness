@@ -34,8 +34,8 @@
 //       contract's snake_case `duration_ms` (./api.ts:1835, :591, ./api-reads.ts:1253).
 //
 // The legacy `X-Harness-Client: ui` header gate was retired with the old mount
-// (./handler.ts:8-13): the Origin policy is the boundary, and a Node `fetch` sends
-// no Origin, so these requests carry no client header.
+// (./handler.ts:8-13), and there is no Origin gate: a Node `fetch` sends no Origin
+// and no client header, and both REST and WS accept it.
 // ---------------------------------------------------------------------------
 
 import { afterEach, describe, expect, it, vi } from 'vitest';

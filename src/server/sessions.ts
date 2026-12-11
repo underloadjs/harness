@@ -9959,8 +9959,8 @@ export class SessionStore {
             return this.enqueue(id, rawInput, attachments, references, threadId);
         }
 
-        // Refuse what a command cannot express, BEFORE any turn exists and before the
-        // input is bounded, so a rejected command mutates nothing and a retry is safe
+        // Refuse what a command cannot express, BEFORE any turn exists and before input
+        // validation, so a rejected command mutates nothing and a retry is safe
         // (the same rule, and the same order, as enqueue).
         if (submittedCount(attachments) > 0) {
             throw new SessionError(400, COMMAND_ATTACHMENT_MESSAGE);
@@ -9970,15 +9970,16 @@ export class SessionStore {
             throw new SessionError(400, COMMAND_REFERENCE_MESSAGE);
         }
 
-        // ONE shared validation (empty/200k), so a command cannot dodge the bounds a
-        // prompt is held to. The count only matters for an EMPTY prompt, and a
-        // command line is never empty (a leading "/" is required to get here), so it
-        // can only ever contribute the 413 — never a different error than enqueue's.
+        // ONE shared validation (empty-only; there is no length cap), so a command
+        // cannot dodge the rule a prompt is held to. The count only matters for an
+        // EMPTY prompt, and a command line is never empty (a leading "/" is required
+        // to get here), so it can only ever contribute the empty-prompt 400 - never a
+        // different error than enqueue's.
         //
         // ORDER (C8-m5): this runs AFTER the two rejections above, exactly like
-        // enqueue(), which validates attachments before `validateInput`. An over-long
+        // enqueue(), which validates attachments before `validateInput`. A malformed
         // submit that also carries an attachment must answer the attachment problem it
-        // answers on the queue path, not a length 413.
+        // answers on the queue path, not a length refusal (none exists).
         const input = validateInput(rawInput, submittedCount(attachments));
 
         // `threadId` is ACCEPTED and ignored on purpose. The command acts on the
@@ -10382,8 +10383,8 @@ export class SessionStore {
         // T15: it is NOT truncated. An accepted submit is the user's own data, so the archive
         // keeps all of it; its volume is bounded at the source instead — one entry per accepted
         // steer, guidance is only accepted while a thread runs (the runtime drains the queue at
-        // the next safe boundary), and every submit is already capped at 200,000 characters by
-        // `validateInput` above before it can reach this line.
+        // the next safe boundary), and `validateInput` above imposes NO length cap, so the
+        // archive's own unboundedness is deliberate rather than waiting on an upstream bound.
         // That is the same reasoning that leaves `turn.events` unbounded. The 64-entry cap
         // above belongs to the rolling audit ring, not to this record. It carries only what a
         // text answer needs (no `references`: the audit ring above is where the bound blocks

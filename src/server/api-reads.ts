@@ -110,7 +110,7 @@ import type { HarnessEventHub } from './api-events';
 // Bounds (contract numbers, restated here so a preview length is one line away)
 // ---------------------------------------------------------------------------
 
-/** A queued task's row preview. A queue panel of 100 x 200k-char prompts must stay small. */
+/** A queued task's row preview. A backlog of very long prompts must stay small. */
 export const QUEUE_PREVIEW_CHARS = 160;
 
 /** A roster row's transcript tail. The verbatim text is the transcript route's job. */

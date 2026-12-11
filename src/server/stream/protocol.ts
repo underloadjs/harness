@@ -46,8 +46,10 @@ export const HARNESS_WS_STREAM_PATH = HARNESS_ROUTES.stream();
 
 /**
  * Close codes this conversation may use, from `x-websocket.close_codes`. Exported as a named
- * map so `connection.ts` and the tests never spell a bare number: every entry is documented in
- * the spec, so a wrong code is a contract break, not a style choice.
+ * map so `connection.ts` and the tests never spell a bare number: every entry the SHIPPED
+ * transport can send is documented in the spec, so a wrong code is a contract break, not a
+ * style choice. `policy` (1008) is retained only for an embedder's opt-in stream Origin
+ * policy; the shipped public transport applies no Origin gate and never sends it.
  */
 export const HARNESS_WS_CLOSE_CODES = {
     normal: 1000,
