@@ -8864,8 +8864,10 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   removed `/api` mount (the launcher serves `mount /v1/harness`,
   `src/server/dev.ts:45`); that `/api` spelling survives only as an example of an
   arbitrary upstream mount path inside the proxy's own comment
-  (`src/frontend/vite-proxy.ts:17-21`, `:109-115`). There is no CORS in the standalone Node mode: the
-  UI is same-origin in production and proxied (or service-hosted) in development.
+  (`src/frontend/vite-proxy.ts:17-21`, `:109-115`). The standalone Node mode applies
+  the same restricted Origin/CORS policy as the service mount (reflected allowed Origin,
+  expose list, no credentials); the UI is same-origin in production and proxied (or
+  service-hosted) in development.
 - **Service host (`src/server/endpoint/` + `src/server/service.ts`)** is the same API on the
   repository's Hono gateway. `@underload/service` scans the repo root for
   `endpoint`/`endpoints` folders and imports every `service-route*.ts` default
@@ -9470,11 +9472,15 @@ nothing, a header-less `GET /v1/harness/health` is answered `200`
 (`src/server/stream/standalone-stream.test.ts:130-133`),
 and the requirement's absence is pinned by `src/server/models.test.ts:21` and `:337`.
 The browser still SENDS the header as an inert marker (`src/frontend/api.ts:601`,
-`:730`). What protects the standalone listener is that it sends no CORS headers at all
-and binds loopback by default, so a foreign page has nothing to read; the service mount
-applies the Origin policy to REST (`isAllowedOrigin`, `src/server/service.ts:165`) and
-the stream upgrade applies the same rule (`src/server/stream/mount.ts:46`) — a policy
-rule, not authentication, exactly as described above.
+`:730`). What protects the standalone listener is a restricted CORS layer: it reflects
+only an allowed Origin (same `Host` hostname across ports, loopback, or the https Pages
+host), exposes `X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no
+credentials — never `*`; every other Origin gets the policy `403`, and it binds loopback
+by default. The service mount applies the same rule to REST
+(`isRequestOriginAllowed` in `src/engine/shared/origin.ts`, consumed by
+`decideServiceOrigin` in `src/server/service.ts`) and the stream upgrade applies the same
+rule before runtime work (`refuseServiceUpgradeOrigin`; `src/server/stream/mount.ts`) — a
+policy rule, not authentication, exactly as described above.
 
 **The live plane is a WebSocket, not a stream of SSE frames.** CORRECTED IN PLACE
 2026-11-11: this section described SSE as the current transport. Both SSE routes — the
@@ -10937,21 +10943,25 @@ the exception a saved chat exposes directly.
   never look busy. Markdown/HTML is untrusted: every rendered response goes through
   DOMPurify, and highlighting is a fixed registered language subset to keep the
   bundle small.
-- **No CORS, and no request header (standalone).** CORRECTED IN PLACE 2026-11-11:
+- **Restricted CORS, no request header (standalone).** CORRECTED IN PLACE 2026-11-11:
   this record read "explicit client header" and required `X-Harness-Client: ui` on
   every standalone request. That gate is GONE (T15): the header decides nothing any
   more (`src/server/handler.ts:8-13`), while the browser still sends it as an inert
-  marker (`src/frontend/api.ts:601`, `:730`). What survives of its rationale is the
-  weaker fact that the standalone listener sends NO CORS headers at all, so a
-  cross-origin browser cannot read it and dials the service mount instead of `:5181`.
-  The service host is the opposite trade: permissive CORS from the loader, so the
-  boundary is an Origin gate (own host or loopback, `src/shared/origin.ts`) and not
-  authentication — the SAME rule guards the `harness.v1` stream handshake
-  (`isStreamOriginAllowed`, `src/server/stream/mount.ts:46`, deliberately identical to
-  the HTTP rule). Dev proxies forward
+  marker (`src/frontend/api.ts:601`, `:730`). The standalone listener applies the same
+  restricted Origin policy as the service mount: it reflects only an allowed Origin
+  (same `Host` hostname across ports, loopback, or the https Pages host), exposes
+  `X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no credentials —
+  never `*`; every other Origin gets the policy `403`. The service host uses the
+  loader's permissive CORS as transport, but its REST adapter and WebSocket upgrade
+  enforce that policy BEFORE runtime work (`decideServiceOrigin` /
+  `refuseServiceUpgradeOrigin`, one predicate in `src/engine/shared/origin.ts`), so the
+  boundary is an Origin gate and not authentication. Dev proxies forward
   `/v1/harness` and stamp the target origin so Host and Origin agree
   (`src/frontend/vite-proxy.ts:31-38`); production serves the UI and API from one
-  origin.
+  origin. V3 F5 deployment note: a reverse proxy must preserve the browser's `Host`
+  header (nginx `proxy_set_header Host $host`, Caddy's default); a proxy that rewrites
+  it to a loopback name makes the fail-closed same-host arm reject same-origin writes
+  with `403`.
 - **The server key follows the configured provider, never the client's URL.** A
   single `mergeSettings` (`src/server/config.ts`) serves `POST /models` and
   `POST /sessions`: an omitted/blank key falls back to the configured key only

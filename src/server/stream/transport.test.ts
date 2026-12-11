@@ -118,6 +118,7 @@ const rawConnect = (
         version?: string;
         protocol?: string;
         origin?: string;
+        host?: string;
         upgradeHeader?: string;
         connectionHeader?: string;
     } = {}
@@ -125,7 +126,7 @@ const rawConnect = (
     const socket = net.connect(port, '127.0.0.1');
     const key = options.key === null ? '' : (options.key ?? 'dGhlIHNhbXBsZSBub25jZQ==');
 
-    const lines = [`GET ${options.path ?? HARNESS_WS_STREAM_PATH} HTTP/1.1`, 'Host: 127.0.0.1'];
+    const lines = [`GET ${options.path ?? HARNESS_WS_STREAM_PATH} HTTP/1.1`, `Host: ${options.host ?? '127.0.0.1'}`];
 
     lines.push(`Upgrade: ${options.upgradeHeader ?? 'websocket'}`);
     lines.push(`Connection: ${options.connectionHeader ?? 'Upgrade'}`);
@@ -294,6 +295,27 @@ describe('the upgrade handshake', () => {
         const sameHost = rawConnect({ origin: `http://127.0.0.1:${port}` });
         expect((await sameHost.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
         sameHost.socket.destroy();
+    });
+
+    it('accepts the same hostname on another port and rejects a different LAN host', async () => {
+        // R6/T3: the WS handshake consumes the same shared predicate as REST, so a
+        // dashboard static origin on :8899 may open the stream on :5181 of the same host.
+        const sameHostname = rawConnect({ origin: 'http://192.168.1.20:8899', host: '192.168.1.20:5181' });
+        expect((await sameHostname.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
+        sameHostname.socket.destroy();
+
+        const siblingHost = rawConnect({ origin: 'http://192.168.1.21:8899', host: '192.168.1.20:5181' });
+        expect((await siblingHost.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
+        siblingHost.socket.destroy();
+
+        // Opaque/malformed Origins are denied, not skipped as if the header were absent.
+        const opaque = rawConnect({ origin: 'null' });
+        expect((await opaque.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
+        opaque.socket.destroy();
+
+        const malformed = rawConnect({ origin: 'not a url' });
+        expect((await malformed.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
+        malformed.socket.destroy();
     });
 
     it('answers 404 for another path on the same listener, and leaves plain GETs to the REST handler', async () => {

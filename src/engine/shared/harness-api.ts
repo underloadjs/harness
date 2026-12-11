@@ -97,6 +97,7 @@ export const HARNESS_PATH_TEMPLATES = {
     sessionsBySessionIdThreadsByThreadIdTranscriptMessages: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/messages',
     sessionsBySessionIdThreadsByThreadIdTranscriptDocument: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document',
     sessionsBySessionIdThreadsByThreadIdRegenerate: '/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate',
+    sessionsBySessionIdSample: '/v1/harness/sessions/{session_id}/sample',
     sessionsBySessionIdTurns: '/v1/harness/sessions/{session_id}/turns',
     sessionsBySessionIdTurnsByTurnId: '/v1/harness/sessions/{session_id}/turns/{turn_id}',
     sessionsBySessionIdTurnsByTurnIdDisplay: '/v1/harness/sessions/{session_id}/turns/{turn_id}/display',
@@ -199,6 +200,8 @@ export const HARNESS_ROUTES = {
     sessionsBySessionIdThreadsByThreadIdTranscriptDocument: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/transcript/document`,
     /** `/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate` */
     sessionsBySessionIdThreadsByThreadIdRegenerate: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/regenerate`,
+    /** `/v1/harness/sessions/{session_id}/sample` */
+    sessionsBySessionIdSample: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/sample`,
     /** `/v1/harness/sessions/{session_id}/turns` */
     sessionsBySessionIdTurns: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/turns`,
     /** `/v1/harness/sessions/{session_id}/turns/{turn_id}` */
@@ -3428,6 +3431,73 @@ export type RegenerateStreamFrame =
     | { type: "reset"; }
     | { type: "done"; /** The transcript revision AFTER the in-place write landed. */ revision: number; message: { /** The complete regenerated answer text (the final attempt only). */ content: string; /** The regenerated reasoning/thinking text, when the model produced any. */ reasoning?: string; /** The model that actually produced this answer. */ model?: string; usage?: HarnessUsage; }; }
     | { type: "error"; error: { /** Human-readable failure; never a stack trace and never a credential. */ message: string; /** * Machine class when one is known: `transcript-conflict` (a concurrent transcript edit won, nothing * overwritten), `thread-running`, `transcript-unsupported`, `provider-failed`, `context-overflow`, * `empty-answer`, or another engine class. */ code?: string; }; };
+
+/**
+ * One caller-supplied entry appended to the request-only transcript for one sample. It is NEVER written to a
+ * transcript, a turn, or a display journal: the entry exists only in the array handed to this request's preview
+ * generation. Closed object: the server refuses an unknown field instead of ignoring it, so a client that
+ * mistypes an entry learns immediately that nothing was appended.
+ * Closed object: the server sends no property outside this set (additionalProperties: false).
+ */
+export interface SampleThreadMessage {
+    /**
+     * The entry's provider role. There is deliberately no `system` or `tool` role: a client appends
+     * conversation text, while trusted instructions and tool pairing belong to the transcript the harness owns.
+     */
+    role: "user" | "assistant";
+    /**
+     * The entry's text, preserved VERBATIM in the request the model receives. A blank string is a legal
+     * provider message and is never trimmed, defaulted, or dropped.
+     */
+    content: string;
+}
+
+/**
+ * What one sample needs: the EXISTING host conversation whose committed history is the context, and the entries
+ * to append to that history for this request only. The dashboard resolves the thread id through the
+ * conversation list route for the selected session; it is not an index and not a fresh conversation.
+ * Closed object: the server sends no property outside this set (additionalProperties: false).
+ */
+export interface SampleThreadRequest {
+    /**
+     * The stable id of an existing conversation in this session. Its complete CURRENT committed history is the
+     * prefix; deletion or an unreadable transcript is refused rather than sampled around.
+     */
+    thread_id: string;
+    /**
+     * Entries appended AFTER the projected history, in exactly the order given. Required and may be EMPTY (a
+     * pure "continue this conversation" sample); the array's order is the provider request's order, and nothing
+     * is sorted, coalesced, or renumbered.
+     */
+    messages: SampleThreadMessage[];
+}
+
+/**
+ * The generated assistant answer, projected like the `done.message` of a regenerate stream. `content` is the
+ * one required member; the rest is provider metadata reported only when it exists.
+ * Closed object: the server sends no property outside this set (additionalProperties: false).
+ */
+export interface SampleThreadAnswer {
+    /** The complete generated answer text. */
+    content: string;
+    /** The generated reasoning/thinking text, when the model produced any. */
+    reasoning?: string;
+    /** The model that actually produced this answer. */
+    model?: string;
+    usage?: HarnessUsage;
+}
+
+/**
+ * One preview answer and the addresses it was generated for. The answer is a PREVIEW only: it was never
+ * committed to the conversation's transcript, so accepting it is a client-side write through the client's own
+ * field. A sample changes no revision, so this response carries none.
+ * Closed object: the server sends no property outside this set (additionalProperties: false).
+ */
+export interface SampleThreadResponse {
+    session_id: string;
+    thread_id: string;
+    message: SampleThreadAnswer;
+}
 
 /**
  * One attachment WITHOUT its bytes: identity, the prompt marker that positions it, and the size the bytes would

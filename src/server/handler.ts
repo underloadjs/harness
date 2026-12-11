@@ -7,10 +7,18 @@
 //
 // ACCESS CONTROL (T15): the legacy `X-Harness-Client: ui` header gate is GONE. It existed to stop a
 // cross-origin page from reading transcripts once `/api` was reachable without a preflight, and the
-// target contract replaces it with the Origin policy the service adapter applies
-// (`./service.ts`, `../shared/origin.ts`) — a policy rule, not authentication, and the same rule the
-// stream handshake uses (`./stream/mount.ts`). A header gate could not exist on a WebSocket
-// handshake anyway, so keeping it on REST only would have split one boundary in two.
+// target contract replaces it with the shared inbound Origin policy (`../engine/shared/origin.ts`)
+// that this adapter, the service adapter (`./service.ts`) and the stream handshake
+// (`./stream/mount.ts`) all apply — a policy rule, not authentication. A header gate could not exist
+// on a WebSocket handshake anyway, so keeping it on REST only would have split one boundary in two.
+//
+// CORS ON THE STANDALONE MOUNT: an allowed browser Origin is reflected back exactly (never `*`),
+// gets `Vary: Origin`, the PNA allow header and the epoch/revision expose list, and an allowed
+// OPTIONS preflight is answered 204 here before dispatch. These headers are stamped on the
+// ServerResponse before `api(...)`, so they survive JSON errors and the shared SSE writer. A denied
+// Origin gets the service mount's 403 JSON and NO CORS header; a request with no Origin (curl,
+// native) behaves as before and gets no ACAO, only the Vary separation. The gate covers API routes
+// only — static assets return `false` above it.
 //
 // Cross-references:
 //   - ./api.ts      — routes, validation, bootstrap document, error mapping
@@ -46,6 +54,10 @@ import type { HarnessEventHub } from './api-events';
 // frame contract, the preamble, the header set, the backpressure rule and the cancel->abort
 // wiring exist once in the package instead of once per adapter.
 import { createHarnessSseResponse } from './service';
+// The one inbound browser-origin rule: standalone CORS, the service mount and the
+// stream handshake all consume this predicate so same-host cross-port, loopback and
+// Pages semantics cannot drift between transports.
+import { isRequestOriginAllowed } from '../engine/shared/origin';
 
 export type HarnessHandlerOptions = {
     store: SessionStore;
@@ -102,6 +114,104 @@ const sendJson = (response: ServerResponse, status: number, body: unknown, heade
     for (const [name, value] of Object.entries(headers ?? {})) response.setHeader(name, value);
 
     response.end(JSON.stringify(body));
+};
+
+// CORS wire constants for the standalone API mount. The method list is the union the
+// dispatcher answers (a preflight for any of them must succeed); the expose list is the
+// pair of harness-stamped headers a browser otherwise could not read (the epoch and
+// revision are what a stream client reconciles against). No `Access-Control-Allow-
+// Credentials` is ever set: the origin policy is not authentication and credentials
+// would turn a reflected origin into a session-bearing one.
+const CORS_ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
+const CORS_EXPOSE_HEADERS = 'X-Harness-Epoch, X-Harness-Revision';
+// Fallback used when a preflight names no headers, or names something that is not a
+// legal header field-name. `*` is the loader's existing safe wildcard convention; when
+// the browser names headers, they are echoed (the wildcard does not cover Authorization
+// on a credential-bearing request).
+const CORS_DEFAULT_ALLOW_HEADERS = '*';
+const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+// Append Vary tokens without clobbering an existing value. RFC 9110 makes Vary a
+// list; a second `Vary` header from a result map would otherwise break cache
+// separation.
+const appendVary = (response: ServerResponse, ...tokens: string[]): void => {
+    const existing = response.getHeader('Vary');
+    const current = Array.isArray(existing)
+        ? existing.join(',')
+        : typeof existing === 'string'
+          ? existing
+          : typeof existing === 'number'
+            ? String(existing)
+            : '';
+    const values = current
+        .split(',')
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0);
+
+    for (const token of tokens) {
+        if (!values.some((value) => value.toLowerCase() === token.toLowerCase())) values.push(token);
+    }
+
+    response.setHeader('Vary', values.join(', '));
+};
+
+// Echo the preflight's requested header names when they are legal field-names; fall
+// back to the wildcard otherwise. Reflecting a malformed name would be an invalid
+// header value (and Node rejects CR/LF), so validation happens here rather than being
+// trusted from the request.
+const requestedHeaderNames = (request: IncomingMessage): string => {
+    const raw = request.headers['access-control-request-headers'];
+
+    if (typeof raw !== 'string' || raw.trim().length === 0) return CORS_DEFAULT_ALLOW_HEADERS;
+
+    const names = raw
+        .split(',')
+        .map((name) => name.trim())
+        .filter((name) => HEADER_NAME_TOKEN.test(name));
+
+    return names.length > 0 ? names.join(', ') : CORS_DEFAULT_ALLOW_HEADERS;
+};
+
+// The standalone API's Origin decision, made BEFORE the dispatcher (and before any
+// runtime work, body read, or SSE header write):
+//   - no/empty Origin (curl, native, server-to-server)  → allowed, no CORS headers;
+//   - denied (malformed/null/non-http(s)/foreign)       → 403, no ACAO;
+//   - allowed                                             → reflect the exact Origin and
+//     stamp the expose/PNA headers so they also survive an error or SSE response
+//     (the caller applies these before dispatch for exactly that reason).
+// `Vary: Origin` is unconditional on the mount, including no-Origin requests: a shared
+// cache must never mix a response chosen for one Origin with another.
+type RequestOriginDecision = { allowed: true; origin: string | undefined } | { allowed: false };
+
+const decideRequestOrigin = (request: IncomingMessage, response: ServerResponse): RequestOriginDecision => {
+    const rawOrigin = request.headers.origin;
+    // An empty Origin is "absent" (missing/empty allowed); a repeated header is
+    // present-but-malformed and must not slip through the absent arm. Node normally
+    // joins duplicates into one string, but the array form is refused explicitly.
+    const origin: string | undefined | null =
+        rawOrigin === undefined
+            ? undefined
+            : typeof rawOrigin === 'string'
+              ? rawOrigin.length === 0
+                  ? undefined
+                  : rawOrigin
+              : null;
+    const host = typeof request.headers.host === 'string' ? request.headers.host : undefined;
+
+    appendVary(response, 'Origin');
+
+    if (origin === null || !isRequestOriginAllowed(origin, host)) return { allowed: false };
+
+    if (origin === undefined) return { allowed: true, origin: undefined };
+
+    response.setHeader('Access-Control-Allow-Origin', origin);
+    // Private Network Access: a dashboard on a LAN hostname calling the API port is a
+    // cross-port private-network request in Chromium, so the actual response must carry
+    // the allowance as well as the preflight.
+    response.setHeader('Access-Control-Allow-Private-Network', 'true');
+    response.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
+
+    return { allowed: true, origin };
 };
 
 // Read a JSON body while STREAMING. There is no byte-size bound: every chunk the
@@ -264,6 +374,29 @@ export const createHarnessHandler = ({
 
         // The static handler owns everything outside the API mount.
         if (!url.pathname.startsWith(STANDALONE_MOUNT)) return false;
+
+        // Origin/CORS boundary — API routes only, and before the stream-path answer and
+        // every dispatcher call, so the allow headers are already on the ServerResponse
+        // when an error or SSE reply is written (see decideRequestOrigin).
+        const originDecision = decideRequestOrigin(request, response);
+
+        if (!originDecision.allowed) {
+            sendJson(response, 403, { error: { message: 'Cross-origin requests are not allowed.' } });
+            return true;
+        }
+
+        // An allowed browser preflight is answered here, never by the dispatcher: the
+        // route may not have an OPTIONS handler, and a 204 with the method/header
+        // allowances is the CORS contract. The Vary tokens make caches key on the
+        // preflight inputs too.
+        if (originDecision.origin !== undefined && (request.method ?? 'GET').toUpperCase() === 'OPTIONS') {
+            response.statusCode = 204;
+            response.setHeader('Access-Control-Allow-Methods', CORS_ALLOW_METHODS);
+            response.setHeader('Access-Control-Allow-Headers', requestedHeaderNames(request));
+            appendVary(response, 'Access-Control-Request-Method', 'Access-Control-Request-Headers');
+            response.end();
+            return true;
+        }
 
         try {
             if (url.pathname === streamPath) {

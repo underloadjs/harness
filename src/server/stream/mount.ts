@@ -19,13 +19,14 @@
 //   - ./transport.ts            — the handshake itself (`performUpgrade`)
 //   - ./connection.ts           — the conversation started for an accepted peer
 //   - ./broker.ts               — counters, subscriptions, replay
-//   - ../service.ts             — the same origin rule at the HTTP layer (private copy there)
-//   - ../../shared/origin.ts    — the one definition of loopback and GitHub Pages hosts
+//   - ../service.ts             — the same origin gate at the HTTP layer (shared predicate)
+//   - ../handler.ts             — the same gate + CORS on the standalone listener
+//   - ../../engine/shared/origin.ts — the one definition of the inbound request-origin rule
 
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { HARNESS_WS_SUBPROTOCOL } from '../../engine/shared/harness-api';
-import { isLoopbackHostname, isPagesOrigin } from '../../engine/shared/origin';
+import { isRequestOriginAllowed } from '../../engine/shared/origin';
 import type { StreamResourceKind, WsStreamLimits, WsSubscriptionScope, WsRevisionRecord } from '../../engine/shared/harness-stream';
 // T13's shared epoch/revision hub. The stream MUST report the epoch the REST surface reports, and
 // MUST read the same counters a REST read stamps in `X-Harness-Revision`, so the hub — not this
@@ -38,26 +39,16 @@ import { HARNESS_WS_STREAM_PATH } from './protocol';
 import { performUpgrade, rejectUpgrade } from './transport';
 
 /**
- * The stream's browser-origin rule: same host as the request, a loopback hostname, or this
- * package's deployed GitHub Pages UI. Deliberately identical to `src/server/service.ts`'s HTTP
- * rule; it lives here (rather than being imported from there) because service.ts imports THIS
- * module for the upgrade, and a back-import would make that a cycle.
+ * The stream's browser-origin rule, kept exported for hosts/tests that pin it, but no
+ * longer a second implementation: it is the SAME `isRequestOriginAllowed` the service
+ * mount (../service.ts) and the standalone listener (../handler.ts) consume. That is
+ * what makes a same-hostname/different-port dashboard work on WS exactly as it does on
+ * REST, while a foreign host stays a 403. There is no service.ts back-import (which
+ * would cycle): service.ts already imports this mount, and the shared module is
+ * transport-free, so this stays a leaf dependency.
  */
-export const isStreamOriginAllowed = (origin: string, host: string | undefined): boolean => {
-    let parsed: URL;
-
-    try {
-        parsed = new URL(origin);
-    } catch {
-        // `Origin: null` (sandboxed iframe, file://) proves nothing.
-        return false;
-    }
-
-    if (host !== undefined && parsed.host.toLowerCase() === host.toLowerCase()) return true;
-    if (isLoopbackHostname(parsed.hostname)) return true;
-
-    return isPagesOrigin(origin);
-};
+export const isStreamOriginAllowed = (origin: string, host: string | undefined): boolean =>
+    isRequestOriginAllowed(origin, host);
 
 /** Hosts may widen the gate for their own deployed UI without touching the default rule. */
 export type StreamOriginPolicy = {
@@ -70,10 +61,18 @@ const policyFor = (policy: StreamOriginPolicy | undefined) => (request: Incoming
 
     const origin = request.headers.origin;
 
-    if (typeof origin !== 'string' || origin.length === 0) return { ok: true };
+    if (origin === undefined || origin === '') return { ok: true };
+
+    // A repeated header is parsed as an array; it is not a serialized Origin and must
+    // be refused rather than treated as absent (which would skip the policy entirely).
+    if (typeof origin !== 'string') {
+        return { ok: false, status: 403, message: 'Cross-origin stream upgrades are not allowed.' };
+    }
 
     const host = request.headers.host;
 
+    // A caller-supplied allow override still wins FIRST, so a host can widen the gate
+    // for its own UI without changing the shared default.
     if (policy?.allow?.(origin, typeof host === 'string' ? host : undefined) === true) return { ok: true };
     if (isStreamOriginAllowed(origin, typeof host === 'string' ? host : undefined)) return { ok: true };
 

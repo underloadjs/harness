@@ -287,8 +287,10 @@ src/server/
   start.ts              startHarnessServer: the ONLY listener, created when called; takes the
                         explicit `harness` boot configuration (templates/agents/plugins/tools)
   api.ts                transport-neutral dispatcher: routes, body policy, bootstrap
-  handler.ts            Node adapter: the /v1/harness mount, no header gate, plain HTTP (no CORS)
-  service.ts            @underload/service adapter: /v1/harness, Origin gate, CORS, the stream upgrade
+  handler.ts            Node adapter: the /v1/harness mount, no header gate, Origin gate +
+                        CORS/preflight for the allowed origins (no credentials, never `*`)
+  service.ts            @underload/service adapter: /v1/harness, Origin gate before runtime,
+                        loader CORS + exposed harness headers, the stream upgrade
   runtime.ts            lazy shared store/catalogue for the discovered service routes, one per
                         database root and guarded by the boot-configuration signature
   persistence.ts        durable database: versioned JSON, atomic write, DTO validation
@@ -4068,9 +4070,13 @@ No request header is required any more: the legacy `X-Harness-Client: ui` gate i
 (`src/server/handler.ts`), and the browser still sends the header as an inert marker.
 Access control is an ORIGIN policy, not authentication — the service gateway applies it to
 REST, and the SAME rule guards the stream handshake (`isStreamOriginAllowed`,
-`src/server/stream/mount.ts`, one definition in `src/shared/origin.ts`), while the
-standalone listener sends no CORS headers at all. That is why a cross-origin page dials the
-service mount and never `:5181`.
+`src/server/stream/mount.ts`, one definition in `src/engine/shared/origin.ts`). The
+standalone listener applies that same restricted rule itself: it reflects only an allowed
+Origin (same `Host` hostname across ports, loopback, or the https Pages host), exposes
+`X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no credentials — never
+`*`. A foreign/malformed Origin gets the policy `403` on either mount, so a page on any
+unrelated host cannot read the API; the service mount remains the deployment path for a
+remote dashboard because the standalone listener binds loopback by default.
 
 ### Live updates (the WebSocket stream)
 
@@ -4855,8 +4861,10 @@ the gate.
 `--tools` (and `/tools` in an interactive CLI session) uses the same runtime
 catalogue and appends `[unconfigured — …]` to an entry that needs a missing key.
 
-**No sandbox.** The standalone server binds to `127.0.0.1` by default and has no
-CORS layer, which is what keeps a same-origin UI simple. It is still a process with
+**No sandbox.** The standalone server binds to `127.0.0.1` by default and applies a
+restricted CORS layer: it reflects only an allowed Origin (same `Host` hostname across
+ports, loopback, or the https Pages host), exposes `X-Harness-Epoch`/`X-Harness-Revision`,
+and sends no credentials — never `*`; every other Origin gets a policy `403`. It is still a process with
 the server's permissions: `workspace`, `shell`, `write`, and direct tool
 calls can change the host. Do not expose it to a network you do not trust. The
 service host is stricter in transport but not in trust: `0.0.0.0` plus permissive
@@ -5688,12 +5696,19 @@ provider key saved in this browser on the viewer's own host whenever possible.
 What the client cannot do alone:
 
 - **Origin gate** — the service accepts an https `*.github.io` origin
-  (`isPagesOrigin` in `src/shared/origin.ts`); every other public origin is still 403.
-- **CORS / Private Network Access** — already satisfied by the service loader
-  (`cors({ origin: '*', allowHeaders: '*' })` plus
-  `Access-Control-Allow-Private-Network: true`), which is why the Pages UI must dial
-  the **service** mount, not the standalone `:5181` server (that one sends no CORS headers
-  at all, so any cross-origin preflight fails against it).
+  (`isPagesOrigin` in `src/engine/shared/origin.ts`); every other public origin is
+  still 403. The same-hostname arm matches the request `Host`, across ports, so a
+  reverse proxy in front of the mount must preserve the browser's `Host` (nginx
+  `proxy_set_header Host $host`, Caddy's default) — a proxy that rewrites it to a
+  loopback name makes the fail-closed gate reject same-origin writes with 403.
+- **CORS / Private Network Access** — the service loader supplies permissive transport
+  CORS (`cors({ origin: '*', allowHeaders: '*' })` plus
+  `Access-Control-Allow-Private-Network: true`), while the harness adapters enforce the
+  restricted Origin policy before runtime work and expose `X-Harness-Epoch`/
+  `X-Harness-Revision`. The standalone listener answers its own CORS/preflight for the
+  same restricted set (reflected origin, no credentials, never `*`). The Pages UI still
+  dials the **service** mount because the standalone `:5181` server binds loopback by
+  default and the deployed chain targets a gateway.
 - **Mixed content** — Pages serves HTTPS while the harness serves plain HTTP.
   Browsers exempt `localhost`/`127.0.0.1`, but Chrome blocks an HTTPS page fetching a
   plain-HTTP LAN address, so the third entry needs relaxed mixed-content blocking or an

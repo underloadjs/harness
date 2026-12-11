@@ -117,9 +117,19 @@ describe('harness contract root and headers', () => {
 });
 
 describe('harness contract route tables', () => {
-    it('covers all 53 spec paths', () => {
-        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(53);
-        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(53);
+    it('covers all 54 spec paths', () => {
+        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(54);
+        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(54);
+        // T6: the session sample (POST an ephemeral, non-persisted sample run) is addressed
+        // on the session's own `sample` child — the one template this feature added, which
+        // is why the count above moved 53 → 54. Pinned here as well as in ./sample.test.ts
+        // so the route table's count and this path cannot drift apart.
+        expect(HARNESS_PATH_TEMPLATES.sessionsBySessionIdSample).toBe(
+            '/v1/harness/sessions/{session_id}/sample',
+        );
+        expect(HARNESS_ROUTES.sessionsBySessionIdSample('ses_1')).toBe(
+            '/v1/harness/sessions/ses_1/sample',
+        );
         // W1: the regenerate operation is a POST on the thread's own message address; its
         // builder takes the same two ids, in the same path order, as every other thread child.
         expect(HARNESS_ROUTES.sessionsBySessionIdThreadsByThreadIdRegenerate('ses_1', 'thr_3')).toBe(

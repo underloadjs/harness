@@ -2986,6 +2986,58 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+  /v1/harness/sessions/{session_id}/sample:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Threads]
+      operationId: sampleSessionThread
+      summary: Generate the next assistant reply from a request-only transcript
+      description: >-
+        Answers ONE question without a side effect: append the caller's `messages` to an existing conversation's
+        complete CURRENT committed history and return the assistant reply the model would give next. The
+        request-only transcript is built by the same projection rules a regenerate preview uses: excluded
+        entries (`included: false`) are withheld, storage-only fields (`included`, `messageId`,
+        `reasoningIncluded`) never travel to a provider, an assistant entry whose thinking is withheld keeps
+        its position but loses its `reasoning` text, and every emitted tool call stays paired through the
+        harness's request-only withheld/pending placeholders. The caller's entries are appended AFTER that
+        projection, in the order given, with `content` preserved byte for byte (a blank string is legal and is
+        never trimmed). The host's preview shaper (`previewTranscript`, used by the chat preset's preload
+        seam) is then applied to the combined transcript exactly as the regenerate route applies it, so a
+        deployment that injects hidden context into a normal send also sees it here. The answer is generated
+        by a HISTORY-FREE sibling of the conversation's own agent: same model, transport, retry policy,
+        instructions, and preset prefix, with NO additional model override and NO tool loop (`tools: []`).
+        NOTHING IS WRITTEN. This route creates no turn, appends no transcript entry, records no display op,
+        journal row, or attachment, and bumps no revision: the appended entries and the generated answer live
+        only for this request, and a client that accepts the preview commits it through its own field. The
+        response is deliberately JSON, not `text/event-stream`: there is one answer and nothing was written to
+        repaint. A conversation whose transcript is unreadable (its live value is the placeholder) is refused
+        with 422 rather than sampled without its history. A provider failure answers 502, a request the
+        provider rejects as too large answers 422, and an unclassified engine failure answers 500; all of them
+        leave every transcript exactly as it was.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SampleThreadRequest'
+      responses:
+        '200':
+          description: The next assistant answer, generated with no write.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SampleThreadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
   /v1/harness/sessions/{session_id}/turns:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -4058,11 +4110,15 @@ components:
     UnprocessableEntity:
       description: >-
         The request is well formed and the addressed resource exists, but THAT resource cannot perform the
-        operation. The one route that answers this status is the regenerate operation: its target must be an
-        assistant transcript entry with no tool calls, because regenerating a tool-calling entry alone would
-        break provider call/result pairing, and an unreadable transcript has no live entry to address at all.
-        Nothing is written. This is deliberately not a 409: no concurrent state change makes the operation
-        possible - the caller has to choose a different entry (or repair the transcript) first.
+        operation. Two routes answer this status. On regenerate, the target must be an assistant transcript
+        entry with no tool calls, because regenerating a tool-calling entry alone would break provider
+        call/result pairing, and an unreadable transcript has no live entry to address at all. On sample, the
+        conversation's transcript must be readable (there is no history to preview without it), the preview
+        shaper may refuse the generation before any provider request, and a provider that reports
+        `context-overflow` or returns an empty answer is refused here rather than answered with a partial
+        preview. Nothing is written. This is deliberately not a 409: no concurrent state change makes the
+        operation possible - the caller has to choose a different entry, repair the transcript, or shorten
+        the request first.
       content:
         application/json:
           schema:
@@ -8551,6 +8607,85 @@ components:
                     Machine class when one is known: `transcript-conflict` (a concurrent transcript edit won,
                     nothing overwritten), `thread-running`, `transcript-unsupported`, `provider-failed`,
                     `context-overflow`, `empty-answer`, or another engine class.
+    SampleThreadMessage:
+      type: object
+      description: >-
+        One caller-supplied entry appended to the request-only transcript for one sample. It is NEVER written
+        to a transcript, a turn, or a display journal: the entry exists only in the array handed to this
+        request's preview generation. Closed object: the server refuses an unknown field instead of ignoring
+        it, so a client that mistypes an entry learns immediately that nothing was appended.
+      required: [role, content]
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [user, assistant]
+          description: >-
+            The entry's provider role. There is deliberately no `system` or `tool` role: a client appends
+            conversation text, while trusted instructions and tool pairing belong to the transcript the
+            harness owns.
+        content:
+          type: string
+          description: >-
+            The entry's text, preserved VERBATIM in the request the model receives. A blank string is a legal
+            provider message and is never trimmed, defaulted, or dropped.
+    SampleThreadRequest:
+      type: object
+      description: >-
+        What one sample needs: the EXISTING host conversation whose committed history is the context, and the
+        entries to append to that history for this request only. The dashboard resolves the thread id through
+        the conversation list route for the selected session; it is not an index and not a fresh conversation.
+      required: [thread_id, messages]
+      additionalProperties: false
+      properties:
+        thread_id:
+          type: string
+          minLength: 1
+          description: >-
+            The stable id of an existing conversation in this session. Its complete CURRENT committed history
+            is the prefix; deletion or an unreadable transcript is refused rather than sampled around.
+        messages:
+          type: array
+          description: >-
+            Entries appended AFTER the projected history, in exactly the order given. Required and may be
+            EMPTY (a pure "continue this conversation" sample); the array's order is the provider request's
+            order, and nothing is sorted, coalesced, or renumbered.
+          items:
+            $ref: '#/components/schemas/SampleThreadMessage'
+    SampleThreadAnswer:
+      type: object
+      description: >-
+        The generated assistant answer, projected like the `done.message` of a regenerate stream. `content` is
+        the one required member; the rest is provider metadata reported only when it exists.
+      required: [content]
+      additionalProperties: false
+      properties:
+        content:
+          type: string
+          description: The complete generated answer text.
+        reasoning:
+          type: string
+          description: The generated reasoning/thinking text, when the model produced any.
+        model:
+          type: string
+          description: The model that actually produced this answer.
+        usage:
+          $ref: '#/components/schemas/HarnessUsage'
+    SampleThreadResponse:
+      type: object
+      description: >-
+        One preview answer and the addresses it was generated for. The answer is a PREVIEW only: it was never
+        committed to the conversation's transcript, so accepting it is a client-side write through the
+        client's own field. A sample changes no revision, so this response carries none.
+      required: [session_id, thread_id, message]
+      additionalProperties: false
+      properties:
+        session_id:
+          type: string
+        thread_id:
+          type: string
+        message:
+          $ref: '#/components/schemas/SampleThreadAnswer'
     # ---------------------------------------------------------------------
     # Turn records
     # ---------------------------------------------------------------------

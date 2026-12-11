@@ -335,8 +335,8 @@ describe('POST /v1/harness/models', () => {
 
     it('answers the Origin gate instead of the retired client header', async () => {
         // T15 removed the `X-Harness-Client: ui` requirement: a POST with no such header
-        // now succeeds (see src/server/handler.ts). The surviving network gate is the
-        // Origin policy in src/server/service.ts, which refuses a foreign browser Origin.
+        // now succeeds (see src/server/handler.ts). The surviving network gate is the shared
+        // Origin policy (`src/engine/shared/origin.ts`) that BOTH adapters apply.
         const withoutClientHeader = await fetch(`${base}/v1/harness/models`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -345,19 +345,19 @@ describe('POST /v1/harness/models', () => {
 
         await expectModelIndex(withoutClientHeader, ['model-a', 'model-b']);
 
-        // NOTE (prod observation, not a test-side choice): the browser Origin gate lives in
-        // the GATEWAY adapter (`createHarnessServiceHandler`, src/server/service.ts:455-463)
-        // and is pinned there by src/server/service-start.test.ts:719. `startHarnessServer`
-        // builds its handler from ./handler.ts and applies no Origin gate, so a foreign
-        // Origin on this deployment is served, not refused. If the standalone server is
-        // meant to refuse it, that is a production gap to close — the assertion below pins
-        // today's documented behavior rather than hiding the question.
+        // T3/R6: the standalone Node adapter now applies the SAME inbound Origin gate as the
+        // service mount (`startHarnessServer` -> ./handler.ts -> `isRequestOriginAllowed`). A
+        // foreign Origin is refused before dispatch, so the provider is never dialed and the
+        // response is the shared policy 403 — not a successful model index.
         const foreignOrigin = await fetch(`${base}/v1/harness/models`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Origin: 'https://elsewhere.example' },
             body: JSON.stringify({ settings: { base_url: provider.url, api_key: 'client-key' } })
         });
 
-        await expectModelIndex(foreignOrigin, ['model-a', 'model-b']);
+        expect(foreignOrigin.status).toBe(403);
+        expect(await foreignOrigin.json()).toEqual({
+            error: { message: 'Cross-origin requests are not allowed.' }
+        });
     });
 });

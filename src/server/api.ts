@@ -169,6 +169,9 @@ import type {
     RegenerateStreamFrame,
     RegenerateThreadMessageRequest,
     ResetSessionResult,
+    // R4: the no-write sample request and the answer document.
+    SampleThreadRequest,
+    SampleThreadResponse,
     ServiceCapabilities,
     ServiceInfo,
     SessionAgentListResponse,
@@ -283,6 +286,10 @@ import { decodeCursor, encodeCursor, pageMeta, resolveLimit, slicePage } from '.
 // W1: the pure half of the regenerate route — the prefix projection, the identity-preserving
 // replacement builder, and the total engine-error mapper (see ./regenerate.ts).
 import { projectRegeneratePrefix, regenerateErrorOf, regenerateReplacementOf } from './regenerate';
+// R4: the no-write sample route's pure half — nested body validation, the projected
+// history + appended entries, the answer projection, and the JSON failure mapping
+// (see ./sample.ts). The route below is wiring only.
+import { sampleAnswerOf, sampleFailureOf, sampleMessagesOf, sampleTranscriptOf } from './sample';
 import {
     agentModelsOf,
     agentProfileOf,
@@ -5964,6 +5971,141 @@ export const createHarnessApi = ({
         };
     };
 
+    // R4: THE NO-WRITE SAMPLE ROUTE (`POST /sessions/{session_id}/sample`).
+    //
+    // It answers the next assistant reply for a request-only transcript: the addressed
+    // conversation's COMPLETE current committed history projected by the regenerate
+    // preview rules, plus the caller's `messages` appended verbatim. The preview brain is
+    // a HISTORY-FREE sibling of the conversation's own agent (`createThreadAgent`, the
+    // same seam `postThreadRegenerate` uses above) and the host's preview shaper is applied
+    // through the SAME `store.previewTranscriptFor` read, so the chat preload semantics a
+    // normal send and a regeneration already honour also reach this route.
+    //
+    // THE ONE PROMISE THIS ROUTE MAKES: nothing is written. There is deliberately no turn
+    // record, transcript write, display op, journal row, attachment, or revision bump
+    // below; the appended entries and the generated answer live only inside this request.
+    // That is also why NO live-work / worker-lane refusal applies: a running conversation is
+    // merely a snapshot of committed messages (the route never enters its lane and never
+    // mutates its state), and a worker-lane deployment can answer a model request on the
+    // coordinator without violating an isolation promise about thread BODIES. The client
+    // decides whether to accept the answer; this server forgets it immediately.
+    //
+    // Errors are ordinary JSON envelopes, not SSE frames: the response is one answer, and
+    // nothing was written to repaint. `sampleFailureOf` owns the provider status family.
+    const postSessionSample: Handler = async (ctx) => {
+        const record = requireSession(ctx.params.session_id);
+        const body = requireObjectBody<SampleThreadRequest>(await ctx.body());
+
+        requireKnownFields(body, ['thread_id', 'messages']);
+
+        if (typeof body.thread_id !== 'string' || body.thread_id.trim().length === 0) {
+            throw new HttpError(400, 'A sample request requires a non-empty "thread_id" string.');
+        }
+
+        // The nested array is validated BEFORE the conversation is resolved, matching the
+        // regenerate route's body-first order: a malformed body is a 400 even when the id
+        // it names happens not to exist.
+        const appended = sampleMessagesOf(body.messages);
+        const threadId = body.thread_id;
+        const thread = requireThread(record, threadId);
+
+        // A thread that exists only in the unreadable map has no live transcript to use as
+        // the prefix. `requireThread` answers undefined for it without throwing, exactly as
+        // regenerate documents; refuse rather than sample without the conversation's history.
+        if (thread === undefined || record.invalidThreads.has(threadId)) {
+            throw new HttpError(
+                422,
+                `Thread "${threadId}" has an unreadable transcript; repair it before sampling a reply.`
+            );
+        }
+
+        const brain = record.harness.agents[thread.agent];
+
+        if (brain === undefined) {
+            throw new HttpError(
+                422,
+                `Thread "${threadId}" names agent "${thread.agent}", which is not registered in this session.`
+            );
+        }
+
+        // Snapshot the COMMITTED history now. No revision guard follows, because there is no
+        // write to protect: a concurrent edit changes what a LATER sample sees, never what
+        // this one answers from, and the source transcript keeps its exact value either way.
+        const requestTranscript = sampleTranscriptOf(record.harness.threadMessages(threadId), appended);
+
+        // THE REQUEST-ONLY PREVIEW SHAPER, BEFORE THE BRAIN EXISTS — byte for byte the
+        // regenerate policy (see `postThreadRegenerate`): the built harness's shaper wins
+        // when it did anything, and the store falls back to the deployment's fail-clear
+        // policy for a preset that ignored the report member. `{ stop }` refuses the
+        // generation before any provider request is made, so a missing preload source can
+        // never reach the model as a silent omission. A shaper that throws is a host bug: it
+        // is an unclassified 500, never a 4xx about the client's body.
+        let previewRequest: ReturnType<Harness['previewTranscript']>;
+
+        try {
+            previewRequest = store.previewTranscriptFor(record, {
+                agent: thread.agent,
+                threadId,
+                transcript: requestTranscript
+            });
+        } catch (error) {
+            throw new HttpError(500, messageOf(error));
+        }
+
+        if ('stop' in previewRequest) {
+            throw new HttpError(422, previewRequest.stop);
+        }
+
+        // A history-free sibling, exactly as regenerate builds it: fresh configuration from
+        // the owner, EMPTY conversation, no harness branch record. No model override is
+        // accepted on this route (unlike regenerate's optional `model`), so the answer always
+        // names the configuration the conversation itself would use.
+        let preview: ReturnType<typeof createThreadAgent>;
+
+        try {
+            preview = createThreadAgent(brain);
+        } catch (error) {
+            throw new HttpError(500, messageOf(error));
+        }
+
+        let doneMessage: HarnessAssistantMessage | undefined;
+
+        try {
+            // `tools: []` disables the tool loop: a sample never executes a tool, and the
+            // response contract carries only text/reasoning metadata. `turn` THROWS on a
+            // failed request (it does not yield `error`), so the catch below is the only
+            // failure branch; `retry` needs no handling because there are no deltas to reset.
+            for await (const event of preview.turn({ transcript: previewRequest.transcript, tools: [] })) {
+                if (event.type === 'done') doneMessage = event.message;
+            }
+        } catch (error) {
+            const failure = sampleFailureOf(error);
+
+            throw new HttpError(failure.status, failure.message);
+        }
+
+        if (doneMessage === undefined) {
+            throw new HttpError(422, 'The model completed without producing an answer.');
+        }
+
+        // An empty answer is a REFUSAL, never a preview of nothing: the same rule the
+        // regenerate route applies, so a caller cannot mistake "the model said nothing" for
+        // an answer it should accept into its field.
+        if (doneMessage.content.trim().length === 0) {
+            throw new HttpError(422, 'The model returned an empty answer.');
+        }
+
+        const response: SampleThreadResponse = {
+            session_id: record.id,
+            thread_id: threadId,
+            message: sampleAnswerOf(doneMessage)
+        };
+
+        // No revision header: a sample changes no counter, and claiming one would tell a
+        // watcher something moved when nothing did.
+        return json(200, response);
+    };
+
     // ---- turns ------------------------------------------------------------------
 
     const getSessionTurns: Handler = (ctx) => {
@@ -6554,6 +6696,9 @@ export const createHarnessApi = ({
         // W1: the one REST route that streams. The POST is validation-first; the stream
         // arm is created by `postThreadRegenerate` and sent through `createHarnessSseResponse`.
         sessionsBySessionIdThreadsByThreadIdRegenerate: { POST: postThreadRegenerate },
+        // R4: the no-write sample route. JSON request, JSON answer; it creates no turn and
+        // writes no transcript, so it has no stream arm and no revision counter.
+        sessionsBySessionIdSample: { POST: postSessionSample },
         sessionsBySessionIdTurns: { GET: getSessionTurns },
         sessionsBySessionIdTurnsByTurnId: { GET: getSessionTurn },
         sessionsBySessionIdTurnsByTurnIdDisplay: { GET: getSessionTurnDisplay },

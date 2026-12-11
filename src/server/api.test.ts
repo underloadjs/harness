@@ -1225,7 +1225,8 @@ describe('service origin gate', () => {
             body: { error: { message: 'Cross-origin requests are not allowed.' } }
         });
 
-        // Loopback is allowed by design (dev UI), even on another port; a LAN origin is not.
+        // Loopback is allowed by design (dev UI), even on another port. A LAN origin is
+        // allowed only when its HOSTNAME matches the request Host (see the next test).
         const sameHostDifferentPort = await callHandler(runtime, 'GET', MOUNT, {
             headers: { origin: 'http://127.0.0.1:8800', host: '127.0.0.1:5000' }
         });
@@ -1235,6 +1236,50 @@ describe('service origin gate', () => {
             headers: { origin: 'http://192.168.1.20:8080', host: '127.0.0.1:5000' }
         });
         expect(lanOrigin.status).toBe(403);
+    });
+
+    it('allows the same LAN hostname on another port and rejects a different LAN host', async () => {
+        const runtime = createRuntime();
+
+        // R6/T3: a static dashboard on :8899 calls chat REST on :5181 of the same LAN
+        // host. The shared predicate compares HOSTNAMES, not host:port.
+        const sameHostname = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
+            headers: { origin: 'http://192.168.1.20:8899', host: '192.168.1.20:5181' }
+        });
+        expect((await jsonOf(sameHostname)).status).toBe(200);
+
+        const sameHostnameHttps = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
+            headers: { origin: 'https://192.168.1.20:8899', host: '192.168.1.20:5181' }
+        });
+        expect((await jsonOf(sameHostnameHttps)).status).toBe(200);
+
+        // A sibling LAN address (and a lookalike suffix) is still a foreign page.
+        const sibling = await callHandler(runtime, 'GET', MOUNT, {
+            headers: { origin: 'http://192.168.1.21:8899', host: '192.168.1.20:5181' }
+        });
+        expect(await jsonOf(sibling)).toEqual({
+            status: 403,
+            body: { error: { message: 'Cross-origin requests are not allowed.' } }
+        });
+
+        const lookalike = await callHandler(runtime, 'GET', MOUNT, {
+            headers: { origin: 'http://192.168.1.20.attacker.test:8899', host: '192.168.1.20:5181' }
+        });
+        expect((await jsonOf(lookalike)).status).toBe(403);
+    });
+
+    it('rejects malformed, opaque, and non-http(s) origins at the service mount', async () => {
+        const runtime = createRuntime();
+
+        const rejected = ['null', 'not a url', 'ftp://192.168.1.20:8080', 'file://192.168.1.20'];
+
+        for (const origin of rejected) {
+            const result = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
+                headers: { origin, host: '192.168.1.20:5181' }
+            });
+
+            expect(result.status, origin).toBe(403);
+        }
     });
 
     it('allows the deployed GitHub Pages UI to dial the service cross-origin', async () => {

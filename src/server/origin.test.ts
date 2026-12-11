@@ -14,6 +14,7 @@ import {
     isLoopbackHostname,
     isPagesHostname,
     isPagesOrigin,
+    isRequestOriginAllowed,
     isTrustedRuntimeOrigin,
     LOOPBACK_HOSTNAMES,
     PAGES_HOST_SUFFIX
@@ -116,5 +117,83 @@ describe('isPagesOrigin', () => {
         expect(isPagesOrigin('null')).toBe(false);
         expect(isPagesOrigin('https://evil.example')).toBe(false);
         expect(isPagesOrigin('https://localhost:5180')).toBe(false);
+    });
+});
+
+// THE inbound request-origin rule the standalone listener, service mount and stream
+// handshake share. The cases below pin the exact widening the dashboard needs (same
+// HOSTNAME across ports) and, just as importantly, the boundary that must not widen.
+describe('isRequestOriginAllowed', () => {
+    it('allows a missing or empty Origin (curl, native, server-to-server)', () => {
+        expect(isRequestOriginAllowed(undefined, '192.168.1.20:5181')).toBe(true);
+        expect(isRequestOriginAllowed(undefined, undefined)).toBe(true);
+        expect(isRequestOriginAllowed('', '192.168.1.20:5181')).toBe(true);
+        expect(isRequestOriginAllowed('', undefined)).toBe(true);
+    });
+
+    it('allows the same hostname across ports and schemes', () => {
+        // The dashboard case: static UI on :8899 dialing chat REST on :5181 of the
+        // same LAN host. Hostname equality is the rule; port and scheme do not split it.
+        expect(isRequestOriginAllowed('http://192.168.1.20:8899', '192.168.1.20:5181')).toBe(true);
+        expect(isRequestOriginAllowed('https://192.168.1.20:8899', '192.168.1.20:5181')).toBe(true);
+        expect(isRequestOriginAllowed('http://ui.example', 'ui.example:443')).toBe(true);
+        // Host may be bare (no port) or carry any port; both normalize to the hostname.
+        expect(isRequestOriginAllowed('https://ui.example:8443', 'ui.example')).toBe(true);
+        expect(isRequestOriginAllowed('https://UI.EXAMPLE', 'ui.example:5181')).toBe(true);
+    });
+
+    it('keeps loopback allowed across ports and without a usable Host', () => {
+        expect(isRequestOriginAllowed('http://localhost:5173', '192.168.1.20:5181')).toBe(true);
+        expect(isRequestOriginAllowed('http://127.0.0.1:8800', '10.0.0.5:5000')).toBe(true);
+        expect(isRequestOriginAllowed('https://[::1]:8899', undefined)).toBe(true);
+        // A Host of loopback also lets a loopback origin through; the loopback arm alone
+        // would already allow it, which is the existing dev-UI trust.
+        expect(isRequestOriginAllowed('http://[::1]:8899', '[::1]:5181')).toBe(true);
+    });
+
+    it('retains the https GitHub Pages allowance', () => {
+        expect(isRequestOriginAllowed('https://underloadjs.github.io', '127.0.0.1:5000')).toBe(true);
+        expect(isRequestOriginAllowed('https://any-user.github.io', '192.168.50.109:5181')).toBe(true);
+        expect(isRequestOriginAllowed('https://underloadjs.github.io/harness/', '127.0.0.1:5000')).toBe(true);
+    });
+
+    it('rejects a different LAN/public hostname, well-known lookalikes, and spoofed hosts', () => {
+        // Different LAN host: the dashboard widening must not become "any private address".
+        expect(isRequestOriginAllowed('http://192.168.1.21:8899', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('http://192.168.1.20.evil.test:8899', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('https://evil.example', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://127.0.0.1.evil.test', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://localhost.attacker.test', '127.0.0.1:5000')).toBe(false);
+        // A same-hostname origin with no usable Host cannot prove the hostname arm.
+        expect(isRequestOriginAllowed('http://192.168.1.20:8899', undefined)).toBe(false);
+        expect(isRequestOriginAllowed('http://192.168.1.20:8899', 'not a host')).toBe(false);
+    });
+
+    it('rejects malformed, opaque, non-http(s), and credential-bearing origins', () => {
+        expect(isRequestOriginAllowed('null', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('not a url', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('ftp://192.168.1.20:8899', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('javascript:alert(1)', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('file://192.168.1.20', '192.168.1.20:5181')).toBe(false);
+        // A serialized Origin never carries userinfo; do not trust/reflect the form.
+        expect(isRequestOriginAllowed('http://user:pass@192.168.1.20:8899', '192.168.1.20:5181')).toBe(false);
+        expect(isRequestOriginAllowed('http://user@ui.example', 'ui.example:5181')).toBe(false);
+    });
+
+    it('keeps the Pages allowance to the https subdomain zone only', () => {
+        expect(isRequestOriginAllowed('http://underloadjs.github.io', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://github.io', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://github.io.attacker.test', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://underloadjs.github.io.attacker.test', '127.0.0.1:5000')).toBe(false);
+        expect(isRequestOriginAllowed('https://mygithub.io', '127.0.0.1:5000')).toBe(false);
+    });
+
+    it('parses bracketed IPv6 Hosts and never lets another address shadow one', () => {
+        expect(isRequestOriginAllowed('http://[::1]:8899', '[::1]:5181')).toBe(true);
+        expect(isRequestOriginAllowed('https://[::1]:8899', '[::1]')).toBe(true);
+        expect(isRequestOriginAllowed('http://[::2]:8899', '[::1]:5181')).toBe(false);
+        // A bare IPv6 Host (no brackets) is malformed for HTTP; the loopback origin still
+        // passes through the loopback arm, but a non-loopback IPv6 does not.
+        expect(isRequestOriginAllowed('http://[2001:db8::1]:8899', '2001:db8::1:5181')).toBe(false);
     });
 });
