@@ -96,8 +96,8 @@
 //     thread-capable submit (new or addressed) runs in its lane: two plain submits
 //     are CONCURRENT (F1), while one lane's backlog stays FIFO. The legacy
 //     `session.queue` + pump survive only for a harness handle that predates the
-//     thread API. `queueDepth` counts pending work across every lane, and
-//     MAX_PENDING_TASKS spans them all. A legacy run or a manual tool call still
+//     thread API. `queueDepth` counts pending work across every lane. Submit
+//     admission is unbounded (no pending-task count cap); a legacy run or a manual tool call still
 //     owns the session's exclusive gate and parks every lane.
 //   - A submit to a RUNNING thread is STEERED (`harness.steerThread`) at the next
 //     safe model boundary; no duplicate turn is recorded and the response returns
@@ -397,11 +397,6 @@ const CUSTOM_AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
 // paints for "no agent at all" (src/frontend/ui/agent-color.ts `UNNAMED_AGENT_PLACEHOLDER`), so
 // an agent literally named that would render as a lookup miss everywhere it appears.
 const CUSTOM_AGENT_RESERVED_NAME = 'unknown';
-
-// Maximum number of PENDING (queued, not yet started) tasks per session. The
-// active turn is not part of the queue, so a session can run one task with this
-// many waiting. Exceeding it is a 429, and the submit mutates nothing.
-const MAX_PENDING_TASKS = 100;
 
 // Result references (R2) are bounded by the shared reader (MAX_AGENT_REFERENCES).
 // The per-submit cap is enforced there, so the store and persistence cannot
@@ -3945,8 +3940,8 @@ export class SessionStore {
     }
 
     // Every turn accepted but not yet started, across the legacy backlog and every
-    // lane. This is what MAX_PENDING_TASKS bounds, so a session cannot accumulate
-    // unbounded work by spreading it over threads.
+    // lane. Reported as `queueDepth`; there is deliberately no admission cap on it,
+    // so a session may accumulate as much queued work as the host can hold.
     private pendingCount(session: Session): number {
         let count = session.queue.length;
 
@@ -9696,8 +9691,10 @@ export class SessionStore {
 
     // QUEUE submit (POST /sessions/:id/tasks): accept the task now, execute later.
     //
-    // Validation and the pending cap run BEFORE any mutation, so a 400/413/429
-    // leaves the session exactly as it was. The turn gets its stable id and index
+    // Validation runs BEFORE any mutation, so a 400/413/429 (a domain refusal such
+    // as a thread-budget capacity error) leaves the session exactly as it was.
+    // Pending-task admission is unbounded, so a queued submit is never capacity-refused
+    // for backlog size. The turn gets its stable id and index
     // here — a client can address it as 'queued' immediately — and `startedAt` is
     // deliberately absent until the pump begins it.
     //
@@ -9707,9 +9704,8 @@ export class SessionStore {
     // `attachments` is a TRAILING optional parameter (T3), so `enqueue(id, input)`
     // keeps working unchanged. `references` is an even later trailing parameter
     // (R2), for the same compatibility reason. Media and reference validation run
-    // before the pending-count check and before any mutation, and the accepted
-    // copies are persisted with the queued turn so a restart still has the real
-    // bytes and the bound reference list.
+    // before any mutation, and the accepted copies are persisted with the queued
+    // turn so a restart still has the real bytes and the bound reference list.
     //
     // `threadId` is the FINAL trailing parameter (R1-R6). Absent opens a new
     // standalone host thread (this submit's block); a running thread is STEERED; an
@@ -9741,13 +9737,6 @@ export class SessionStore {
         // The prospective index is the monotonic high-water mark (not the array
         // length), so a deletion never lets a new turn sort before a survivor.
         const boundReferences = this.normalizeReferences(session, session.turnSequence, input, references);
-
-        // Pending only. The active turn is not in a queue, so one task per lane can
-        // run while this many wait; the cap spans every lane so spreading work over
-        // threads cannot bypass the backlog bound.
-        if (this.pendingCount(session) >= MAX_PENDING_TASKS) {
-            throw new SessionError(429, `A session cannot queue more than ${MAX_PENDING_TASKS} pending tasks.`);
-        }
 
         // STEERING (R5/F3): a submit addressed to a RUNNING thread lands at its next
         // safe model boundary. No new turn is recorded — the response names the turn
@@ -9935,7 +9924,7 @@ export class SessionStore {
     // transcript, the reload, and GET /events need ZERO frontend changes; and it is
     // terminal BEFORE the 202 body is produced, which is why nothing enters a queue.
     //
-    // Commands deliberately bypass the single-flight gate and the pending cap: they
+    // Commands deliberately bypass the single-flight gate and never enter a queue: they
     // are short, they never touch a conversation's transcript, and `/task` has to
     // stay readable while a model run is streaming. A command whose tool call is
     // genuinely unsafe right now is refused by the harness itself, and that refusal

@@ -259,11 +259,9 @@ type FakeResponse = EventEmitter & {
     destroyed: boolean;
     headers: Record<string, string>;
     payload?: string;
-    // Real `ServerResponse` reads back a header it already carries: `handler.ts`'s
-    // `appendVary` calls `getHeader('Vary')` to append tokens instead of clobbering an
-    // existing list (handler.ts:134-156). The fake must expose the same case-insensitive
-    // read over the same store `setHeader` writes, otherwise the adapter's CORS path
-    // cannot run at all and this test would be proving nothing.
+    // Real `ServerResponse` reads back a header it already carries; the fake must expose
+    // the same case-insensitive read over the same store `setHeader` writes so the
+    // adapter's header/cors path behaves like the real listener.
     getHeader: (name: string) => string | number | string[] | undefined;
     setHeader: (name: string, value: string) => void;
     flushHeaders: () => void;
@@ -279,8 +277,7 @@ const fakeResponse = (): FakeResponse => {
     response.writableEnded = false;
     response.destroyed = false;
     response.headers = {};
-    // Pre-seeded Vary (if a caller ever sets one before invoking the handler) lives in the
-    // same lowercase map, so `appendVary` sees it exactly as it would on a real response.
+    // Pre-seeded headers live in the same lowercase map, matching a real response.
     response.getHeader = (name) => response.headers[name.toLowerCase()];
     response.setHeader = (name, value) => {
         response.headers[name.toLowerCase()] = value;

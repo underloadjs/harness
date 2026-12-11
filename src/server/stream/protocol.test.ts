@@ -28,13 +28,41 @@ import {
     HARNESS_WS_KIND_RESOURCES,
     HARNESS_WS_SCOPE_BASELINES,
     HARNESS_WS_SCOPE_PUBLISHES,
+    HARNESS_WS_TUNABLE_BOUNDS,
     defaultStreamLink,
     isKindPublishedTo,
+    resolveStreamLimits,
     streamResourceIdFor
 } from './protocol';
 import { hubResourceId } from './mount';
 import { resourceBaselineLink } from '../api-events';
 import { HARNESS_STREAM_RESOURCE_KINDS, HARNESS_WS_STREAM_LIMITS, HARNESS_WS_UPDATE_KINDS } from '../../engine/shared/harness-stream';
+
+describe('admission-limit resolution', () => {
+    it('keeps the unbounded sentinel as the ceiling for the two admission budgets', () => {
+        // The old clamp ceilings were 256 subscriptions and 100 messages/second. They are now
+        // the JSON-safe sentinel, matching the generated contract maximum, so a deployment can
+        // retune upward without a service-enforced practical cap.
+        expect(HARNESS_WS_TUNABLE_BOUNDS.subscriptions_per_connection).toEqual({
+            min: 1,
+            max: Number.MAX_SAFE_INTEGER
+        });
+        expect(HARNESS_WS_TUNABLE_BOUNDS.client_messages_per_second).toEqual({
+            min: 1,
+            max: Number.MAX_SAFE_INTEGER
+        });
+
+        expect(
+            resolveStreamLimits({
+                subscriptions_per_connection: 10_000,
+                client_messages_per_second: 10_000
+            })
+        ).toMatchObject({
+            subscriptions_per_connection: 10_000,
+            client_messages_per_second: 10_000
+        });
+    });
+});
 
 describe('the records scope tables', () => {
     it('publishes records.updated to the session scope, at the contract position', () => {

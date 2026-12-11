@@ -13,7 +13,7 @@
 //
 // Cross-references:
 //   - ./service-route-root.ts — the bare `/v1/harness` bootstrap document
-//   - ../../service.ts — adapter, origin gate, raw SSE response
+//   - ../../service.ts — adapter, unrestricted wildcard CORS, raw SSE response
 //   - ../../runtime.ts — lazy singleton runtime created on first request
 //
 // The sibling root module exists because Hono's `/v1/harness/*` wildcard does

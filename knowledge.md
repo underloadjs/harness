@@ -798,10 +798,13 @@ src/server/
                         the same store through an accessor, and flushes + disposes it exactly
                         once in `close()`
   api.ts                transport-neutral dispatcher: routes, body policy, bootstrap
-  handler.ts            Node adapter on /v1/harness; no header gate (T15); SSE by bridging
-                        `runHarnessSseStream` onto the ONE exported writer
+  cors.ts               ONE unrestricted CORS policy: literal `*`, PNA, expose list,
+                        global OPTIONS/preflight, no credentials
+  handler.ts            Node adapter on /v1/harness; no header gate (T15); wildcard CORS;
+                        SSE by bridging `runHarnessSseStream` onto the ONE exported writer
                         `createHarnessSseResponse` (./service.ts, issue 0006)
-  service.ts            @underload/service adapter: /v1/harness, Origin gate, raw SSE
+  service.ts            @underload/service adapter: /v1/harness, wildcard CORS on JSON and
+                        raw SSE, raw SSE
   runtime.ts            lazy shared store/catalogue for the service routes, keyed by root
                         (and guarded by the boot-configuration signature: the first caller
                         decides, a different later one throws) — and the owner of the ONE
@@ -946,8 +949,8 @@ src/frontend/
   main.ts               app shell: imports styles.css, mounts the DOM (NOT exported)
   vite.config.ts        Vite dev/build/preview; dev binds the dual-stack wildcard
                         (localhost + LAN), /v1/harness proxy
-                        to the service on :5000; proxy stamps target origin so the
-                        service gate accepts LAN-browser traffic without CORS changes
+                        to the service on :5000; proxy Origin/Host stamping is legacy
+                        (the server now allows every origin)
   vite-proxy.ts         /v1/harness proxy map: target, changeOrigin, target-origin
                         header, rewrite, `ws` upgrade
   api.ts                root resolution (query/injected/build/api) + fetch; no SSE
@@ -7731,7 +7734,7 @@ implementation per name — which is the invariant this whole layer exists to pr
   paired by `callId`, NO `text`/`usage`/`done` (nothing generated, nothing billed),
   status `done`/`error`, no `threadId`, and terminal BEFORE the `202` (so nothing
   entered a queue and `settled` resolves immediately). Commands skip the single-flight
-  gate and the pending cap on purpose; `attachments`/`references` are a `400`
+  gate and never enter the pending queue; `attachments`/`references` are a `400`
   (a command has no schema to bind media to) and `threadId` is accepted-and-ignored (a
   command acts on the SESSION, never on one conversation, so its turn never joins a
   lane and is never purged with a focused thread). `session.status`/`lastError` are
@@ -8810,7 +8813,7 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   adapter for the ONE mount `/v1/harness` (no header gate since T15, streamed body
   bound, SSE served by piping `runHarnessSseStream` onto the one exported writer
   `createHarnessSseResponse`) and
-  `service.ts` the `@underload/service` adapter for the SAME mount (Origin gate,
+  `service.ts` the `@underload/service` adapter for the SAME mount (wildcard CORS,
   content-length/serialized body bound, raw SSE `Response` for a streamed result).
   CORRECTED IN PLACE 2026-11-11: this bullet called `handler.ts` "the Node adapter for
   `/api` (client header, …)" — neither the mount nor the `X-Harness-Client` gate exists
@@ -8865,9 +8868,9 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   `src/server/dev.ts:45`); that `/api` spelling survives only as an example of an
   arbitrary upstream mount path inside the proxy's own comment
   (`src/frontend/vite-proxy.ts:17-21`, `:109-115`). The standalone Node mode applies
-  the same restricted Origin/CORS policy as the service mount (reflected allowed Origin,
-  expose list, no credentials); the UI is same-origin in production and proxied (or
-  service-hosted) in development.
+  the SAME unrestricted CORS policy as the service mount (`src/server/cors.ts`: literal
+  `*`, PNA, expose list, no credentials); the UI is same-origin in production and proxied
+  (or service-hosted) in development.
 - **Service host (`src/server/endpoint/` + `src/server/service.ts`)** is the same API on the
   repository's Hono gateway. `@underload/service` scans the repo root for
   `endpoint`/`endpoints` folders and imports every `service-route*.ts` default
@@ -9032,15 +9035,14 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
     requeued IN PLACE, so the evidence of the attempt it abandons is preserved by the journal's
     `rollback` line and the checkpoint's `turnRollbacks` map (see
     [IO workers](#io-workers-ioexecution-worker)).
-  The loader's permissive CORS means no request header is a boundary there — and the
-  standalone `X-Harness-Client: ui` gate is gone as well (T15,
-  `src/server/handler.ts:8-13`), so the header is an inert marker on both hosts.
-  Instead, the adapter rejects a browser `Origin` that is neither the request host
-  nor loopback (`localhost`, `127.0.0.1`, `[::1]`), and allows requests with no
-  `Origin`. That is not authentication: the service binds `0.0.0.0`, so anyone
-  who can reach the port is trusted, and the tools are unsandboxed. Prefer a
-  loopback host for the service when the port is reachable from untrusted
-  networks; this package changes no global host/CORS setting.
+  There is NO request-header or Origin boundary on either host: the standalone
+  `X-Harness-Client: ui` gate is gone (T15) and every request Origin — missing, `null`,
+  malformed or repeated — is allowed. Responses carry literal
+  `Access-Control-Allow-Origin: *`, PNA and `X-Harness-Epoch`/`X-Harness-Revision`, with no
+  credentials; any OPTIONS is a 204 preflight (`src/server/cors.ts`). That is not
+  authentication: the service binds `0.0.0.0`, so anyone who can reach the port is
+  trusted, and the tools are unsandboxed. Prefer a loopback host for the service when the
+  port is reachable from untrusted networks; this package changes no global host setting.
 - **Catalogue (`src/server/harnesses/`)** holds the presets and harness-level tools shared by
   the CLI and server. Presets are factories because a harness bakes its transport
   at construction. `toolbox.ts` owns the one shared toolbox and the factory every
@@ -9088,8 +9090,8 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   through `PUT` (`src/frontend/api.ts` `getThreadTranscript` /
   `updateThreadTranscript`). Runtime
   absolute roots must be the
-  page's own origin or loopback (`src/shared/origin.ts`, shared with the service
-  Origin gate) because the saved provider key is posted to that root;
+  page's own origin or loopback (`src/engine/shared/origin.ts`, the client's outbound
+  trust rule) because the saved provider key is posted to that root;
   `VITE_HARNESS_API` is operator-controlled and deliberately trusted across
   origins. The **saved “Harness server URL”** (step 2 of the ladder) is the other
   source the client trusts, and the only
@@ -9113,9 +9115,9 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   composer's Enter handler runs). Applying a blank field deletes the key and restores automatic
   resolution, which is now the only reset affordance; a refused value is reported inline
   and stores nothing. A saved cross-origin host is accepted on the
-  reader's own authority, so what decides whether it answers is the service Origin
-  gate, CORS and the browser's mixed-content rule (an https page cannot dial a
-  plain-http harness). The value never enters a request body: the dialog's base URL /
+  reader's own authority, so what decides whether it answers is the network path, CORS
+  (every origin is allowed) and the browser's mixed-content rule (an https page cannot
+  dial a plain-http harness). The value never enters a request body: the dialog's base URL /
   API key / model triple is the PROVIDER, and where the UI dials is a separate
   decision; the triple is the same draft, so `Apply` is what saves it, and the model is
   always one the endpoint advertises — editing the base URL debounces a
@@ -9140,7 +9142,7 @@ rebuild path and the `preset-not-rebuildable` handshake rule are in
   `node-stub.ts` and the source alias were deleted. To drive the service host
   from the built UI:
   `http://localhost:5180/?apiRoot=http://localhost:5000/v1/harness` — the Vite
-  dev/preview origin is loopback, so the Origin gate allows it.
+  dev/preview origin is loopback, and the server now allows every origin anyway.
   On a phone (`max-width: 860px`) both rails are **collapsed by default** and the
   topbar grows one toggle per rail (`main.ts` `setRailOpen`): the two are
   mutually exclusive, a backdrop click or `Escape` dismisses the open one, and
@@ -9185,7 +9187,7 @@ below `/v1/harness`". There is now exactly ONE mount on BOTH hosts:
 `STANDALONE_MOUNT = SERVICE_MOUNT = HARNESS_API_ROOT = '/v1/harness'`
 (`src/server/api.ts:307-308`), and the paths below are the contract's
 (`HARNESS_PATH_TEMPLATES`, `src/shared/harness-api.ts:54`). Every collection read is
-paged (`HARNESS_PAGE_LIMIT` — `limit` default 25, max 100, plus an opaque `cursor` —
+paged (`HARNESS_PAGE_LIMIT` — `limit` default 25, no practical maximum, plus an opaque `cursor` —
 `src/shared/harness-api.ts:51`), every write answers a SLIM RECEIPT
 rather than the mutated aggregate, and request/wire field names are snake_case
 (`thread_id`, `agent_models`) while the display subtree keeps the domain's camelCase
@@ -9212,7 +9214,7 @@ table.
 | `POST /v1/harness/sessions` | `{ harness, title?, settings?, messages? }` → `201 { session }`. The harness NAME is the only requirement (`src/server/api.ts:2979-2983`), and `messages` is the optional seeded transcript, validated BEFORE anything exists (`src/server/api.ts:2985-3012`). Session creation is its own operation, not a side effect of a first task: the id is the server's `randomUUID()` (`src/server/sessions.ts:2298`), the session's plugin-settings store is copied from the template at this moment (`:2268`), and the record is written before the answer — a failed write deletes the in-memory entry so a retry cannot observe a phantom (`:2358-2366`). A client holding a `201` may therefore `POST /sessions/:id/tasks` immediately with no retry loop, which is exactly what the UI's `+` relies on (`src/frontend/main.ts:6308` `ensureSession`) |
 | `GET /v1/harness/sessions`, `GET /v1/harness/sessions/:id` | BOUNDED reads, never a snapshot: the list is paged (`limit`/`cursor`, plus `status`/`harness` filters) and one session is its metadata + live `agent_models` + counters. CORRECTED IN PLACE 2026-11-11: this row used to promise "always including `turns` (with `eventTimes`) and the frozen `harnessDefinition`" — turns (`/turns`), threads (`/threads`), the queue (`/queue`), the frozen definition (`/definition`) and the display trees (`/turns/:turnId/display`) are each their own route, and no route assembles a session aggregate (`src/server/api.ts:22-23`). The old additive `invalidThreads` roster is not a session field on this contract either: an unreadable conversation is reported on the transcript read (`transcript_state: 'unreadable'` + `unreadable_reason`, `src/shared/harness-api.ts:2934,2950`). **F7 (2026-11-17) does add one session field: `inactive_thread_ids`** on the identified read (`SessionResource.inactive_thread_ids`, `src/shared/harness-api.ts`; emitted by `sessionResourceOf`, `src/server/api-reads.ts`) — the ids of this session's SOFT-DELETED conversations, ADDITIVE and ABSENT while it never deleted one, sorted by id so a repaint is byte-stable. WHY IT EXISTS: the roster (`GET /sessions/:id/threads`) HIDES those rows and so does the turns page — the right listing rule for a client that WATCHED the delete — but after a RELOAD the client never saw it, and "the roster stopped naming this id" is not evidence: it is indistinguishable from a conversation that never existed, which is exactly why the board painted a retired conversation's sections again. Widening the roster filter is the wrong remedy (it is the single place every roster comes from — `threadRoster` feeds `snapshot()`, `viewOf()` and `viewSummaryOf()`, and `threadRecordsOf` mirrors it for REST — and the gate several routes lean on), so the deletion fact travels BESIDE it and the roster keeps meaning exactly "the conversations this session can still run". The predicate is the one the turns page already hides with: `retiredThreadIdsOf` = the durable `Session.inactiveThreads` ledger UNION the `inactive: true` marks on the retained rows (both restored from the shard), and the in-process twins are `SessionSnapshot.inactiveThreads` / `SessionView.inactiveThreads` (`src/server/protocol.ts`, filled by `SessionStore.inactiveThreadIdsOf` from the same two sources — the WIDE answer, so a ledger that missed one hydration cannot under-report a deletion while the roster filter keeps its narrow one) |
 | `PATCH /v1/harness/sessions/:id` | `{ agent_models: { agent: model } }` (and/or `title`, where `null` clears it) → `{ session }`. Merges into the live map, validates every key against the session's agents and every value as a model id (400 with nothing applied), rejects `{}` as a no-op, is allowed while the session is busy (no abort/rebuild), and leaves the frozen definition untouched. The current request keeps the model it started with; the next request uses the new one. CORRECTED IN PLACE 2026-11-11: the body field is `agent_models`, not `agentModels` |
-| `POST /v1/harness/sessions/:id/tasks` | `{ input, attachments?, references?, thread_id? }` → `202` **`TaskReceipt`** (`{ session_id, turn_id, status, thread_id, … }`, `src/shared/harness-api.ts:2280`) — a task receipt, never the mutated document. Server-queued FIFO task: the turn is `queued`, has a stable id/index, and has no `startedAt` until the pump starts it. Cap 100 pending (`429`); queued turns are durable with a database root and paused after a restart. An `input` starting with `/` is a **slash command**: `dispatch()` runs it in this process through `harness.executeCommand`, never calls the model, never enters a lane, and returns the ALREADY-TERMINAL turn (`status: 'done' \| 'error'`, events `start`/`tool_call`/`tool_result`, no `usage`); `attachments`/`references` are `400` and `thread_id` is accepted and ignored. A `thread_id` that is RUNNING steers instead of queueing. CORRECTED IN PLACE 2026-11-11: the old answer was `202 { session, turn }` and the field was camelCase `threadId` |
+| `POST /v1/harness/sessions/:id/tasks` | `{ input, attachments?, references?, thread_id? }` → `202` **`TaskReceipt`** (`{ session_id, turn_id, status, thread_id, … }`, `src/shared/harness-api.ts:2280`) — a task receipt, never the mutated document. Server-queued FIFO task: the turn is `queued`, has a stable id/index, and has no `startedAt` until the pump starts it. Pending-task count is unbounded (no backlog `429`; a 429 remains only for the separate thread-record budget); queued turns are durable with a database root and paused after a restart. An `input` starting with `/` is a **slash command**: `dispatch()` runs it in this process through `harness.executeCommand`, never calls the model, never enters a lane, and returns the ALREADY-TERMINAL turn (`status: 'done' \| 'error'`, events `start`/`tool_call`/`tool_result`, no `usage`); `attachments`/`references` are `400` and `thread_id` is accepted and ignored. A `thread_id` that is RUNNING steers instead of queueing. CORRECTED IN PLACE 2026-11-11: the old answer was `202 { session, turn }` and the field was camelCase `threadId` |
 | `GET /v1/harness/sessions/:id/threads/:threadId/transcript` | `{ transcript }` = the transcript's cheap HEAD: `transcript_state`, `message_count`, `chars`, `bytes`, `role_counts`, `revision` (plus `unreadable_reason`/`stored_type` when it could not be parsed) — NO content. The messages are the paged `…/transcript/messages` read and the editor's JSON document is `…/transcript/document` (`src/shared/harness-api.ts:2930-2956`, `src/server/api.ts:4899-4911`, messages `:4913-4959`, document `:4961-4985`). `404` unknown session/thread. CORRECTED IN PLACE 2026-11-11: this row described the retired `{ threadId, agent, messages, raw, invalid? }` document |
 | `PUT /v1/harness/sessions/:id/threads/:threadId/transcript` | `{ messages, if_revision? }` → the **`TranscriptWriteReceipt`** (`{ session_id, thread_id, accepted_as, message_count, revision, invalid?, links? }`, `src/shared/harness-api.ts:3039-3063`). Wholesale transcript replace. A structurally invalid value is still a **200**: it is persisted, the live transcript becomes the `[transcript unreadable: …]` placeholder, and `receipt.invalid` explains why. `400` absent `messages`/non-object body, `404` unknown thread, `405` other methods, `409` running thread or a harness handle without `setThreadMessages`. CORRECTED IN PLACE 2026-11-11: the old answer was the `{ session, transcript }` aggregate |
 | `GET /v1/harness/stream` | The ONE live-update channel: a **WebSocket** upgrade on the `harness.v1` subprotocol (`src/shared/harness-api.ts:42`); a plain `GET` is a `400` naming the upgrade (`src/server/api.ts:4759`). Frames, scopes and recovery are in the live-plane note below. CORRECTED IN PLACE 2026-11-11: this row replaces the two deleted SSE rows — `GET /api/sessions/:id/events` (the watcher) and `POST /api/sessions/:id/messages` (the run-owning stream whose close aborted the harness). Neither is aliased, and dropping the socket never cancels a task because execution is server-owned |
@@ -9472,15 +9474,12 @@ nothing, a header-less `GET /v1/harness/health` is answered `200`
 (`src/server/stream/standalone-stream.test.ts:130-133`),
 and the requirement's absence is pinned by `src/server/models.test.ts:21` and `:337`.
 The browser still SENDS the header as an inert marker (`src/frontend/api.ts:601`,
-`:730`). What protects the standalone listener is a restricted CORS layer: it reflects
-only an allowed Origin (same `Host` hostname across ports, loopback, or the https Pages
-host), exposes `X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no
-credentials — never `*`; every other Origin gets the policy `403`, and it binds loopback
-by default. The service mount applies the same rule to REST
-(`isRequestOriginAllowed` in `src/engine/shared/origin.ts`, consumed by
-`decideServiceOrigin` in `src/server/service.ts`) and the stream upgrade applies the same
-rule before runtime work (`refuseServiceUpgradeOrigin`; `src/server/stream/mount.ts`) — a
-policy rule, not authentication, exactly as described above.
+`:730`). The standalone listener serves unrestricted CORS: literal
+`Access-Control-Allow-Origin: *`, PNA and `X-Harness-Epoch`/`X-Harness-Revision`, no
+credentials, and any OPTIONS is a 204 preflight (`src/server/cors.ts`). The service mount
+stamps the same headers on JSON and raw SSE, and the WebSocket mount accepts every Origin
+by default (`src/server/stream/mount.ts`). There is no allowlist, reflection or 403 origin
+gate — trusted-LAN/no-auth, exactly as described above.
 
 **The live plane is a WebSocket, not a stream of SSE frames.** CORRECTED IN PLACE
 2026-11-11: this section described SSE as the current transport. Both SSE routes — the
@@ -9527,11 +9526,12 @@ Retired SSE frames (history only — these routes answer `404` now):
 
 `SessionStore` (`src/server/sessions.ts`) owns the queue; no response does.
 
-- **Submit/accept.** `enqueue()` validates and applies the pending cap before any
-  mutation, then appends a `SessionTurn` with `status: 'queued'`, a `randomUUID` id,
-  the next `index`, and NO `startedAt`; it returns the accepted snapshot + turn and
-  the HTTP layer answers `202`. A rejected submit (`400` empty/too long, `413`,
-  `429` over 100 pending) leaves the session untouched.
+- **Submit/accept.** `enqueue()` validates before any mutation, then appends a
+  `SessionTurn` with `status: 'queued'`, a `randomUUID` id, the next `index`, and NO
+  `startedAt`; it returns the accepted snapshot + turn and the HTTP layer answers
+  `202`. There is no pending-count cap, so a queued submit is never refused for
+  backlog size; a rejected submit (`400` empty/too long, `413`, a domain `429` such
+  as the thread-record budget) leaves the session untouched.
 - **Pump.** A private loop peeks the FIFO head (never shifts until it starts it),
   waits for the shared single-flight gate when a legacy run/manual call holds it,
   retries the same head afterwards, and keeps draining after a per-task error.
@@ -10943,25 +10943,16 @@ the exception a saved chat exposes directly.
   never look busy. Markdown/HTML is untrusted: every rendered response goes through
   DOMPurify, and highlighting is a fixed registered language subset to keep the
   bundle small.
-- **Restricted CORS, no request header (standalone).** CORRECTED IN PLACE 2026-11-11:
-  this record read "explicit client header" and required `X-Harness-Client: ui` on
-  every standalone request. That gate is GONE (T15): the header decides nothing any
-  more (`src/server/handler.ts:8-13`), while the browser still sends it as an inert
-  marker (`src/frontend/api.ts:601`, `:730`). The standalone listener applies the same
-  restricted Origin policy as the service mount: it reflects only an allowed Origin
-  (same `Host` hostname across ports, loopback, or the https Pages host), exposes
-  `X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no credentials —
-  never `*`; every other Origin gets the policy `403`. The service host uses the
-  loader's permissive CORS as transport, but its REST adapter and WebSocket upgrade
-  enforce that policy BEFORE runtime work (`decideServiceOrigin` /
-  `refuseServiceUpgradeOrigin`, one predicate in `src/engine/shared/origin.ts`), so the
-  boundary is an Origin gate and not authentication. Dev proxies forward
-  `/v1/harness` and stamp the target origin so Host and Origin agree
-  (`src/frontend/vite-proxy.ts:31-38`); production serves the UI and API from one
-  origin. V3 F5 deployment note: a reverse proxy must preserve the browser's `Host`
-  header (nginx `proxy_set_header Host $host`, Caddy's default); a proxy that rewrites
-  it to a loopback name makes the fail-closed same-host arm reject same-origin writes
-  with `403`.
+- **Unrestricted CORS, no request header, no Origin gate.** CORRECTED IN PLACE:
+  this record used to describe a reflected-origin allowlist. Both that allowlist and the
+  legacy `X-Harness-Client: ui` gate are GONE: every origin is allowed on every path and
+  listener, including `null`, malformed and repeated Origin headers. Actual responses
+  carry literal `Access-Control-Allow-Origin: *`, PNA and the
+  `X-Harness-Epoch`/`X-Harness-Revision` expose list, with no `Allow-Credentials` and no
+  `Vary: Origin`; ANY OPTIONS is answered 204 before dispatch (`src/server/cors.ts`), and
+  the WebSocket mount accepts every Origin by default (`src/server/stream/mount.ts`).
+  This is an explicit trusted-LAN/no-auth product decision, not a browser boundary — the
+  unsandboxed tools mean the port must stay on a trusted network.
 - **The server key follows the configured provider, never the client's URL.** A
   single `mergeSettings` (`src/server/config.ts`) serves `POST /models` and
   `POST /sessions`: an omitted/blank key falls back to the configured key only
@@ -10989,7 +10980,7 @@ the exception a saved chat exposes directly.
   advertised toolbox through the library's default preload. Choosing a harness
   changes its agents and routing only.
 - **A command turn is terminal before the response.** A `/command` never enters a
-  queue or a lane, so it needs neither the single-flight gate nor the pending cap, and
+  queue or a lane, so it needs neither the single-flight gate nor a queue slot, and
   `POST /tasks` can answer the finished turn in the same `202` envelope a queued task
   gets. The event frames are the ones the renderers already switch on
   (`start`/`tool_call`/`tool_result`, paired by `callId`) with a synthesized

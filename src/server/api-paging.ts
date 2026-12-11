@@ -1,9 +1,10 @@
 // T13: the one paging helper every paginated canonical route shares.
 //
 // WHY (spec `components.parameters.Limit` / `.Cursor`, src/harness-server.swagger.yaml:2887):
-//   - the SAME default (25) and maximum (100) apply to every paginated route, so one
-//     clamp is the contract, not a per-route invention (`HARNESS_PAGE_LIMIT` is the
-//     generated constant the client also uses);
+//   - the SAME default (25) and unbounded maximum (`Number.MAX_SAFE_INTEGER`) apply to
+//     every paginated route, so one clamp is the contract, not a per-route invention
+//     (`HARNESS_PAGE_LIMIT` is the generated constant the client also uses); an explicit
+//     large limit is honoured up to the collection's own length and JS safe integers;
 //   - a page that returns exactly `limit` items ALWAYS carries `next_cursor`, "possibly
 //     to an empty page" - that is how the end is detected without a total;
 //   - a cursor is OPAQUE, issued by the route that accepts it, and an unrecognised or
@@ -88,20 +89,28 @@ export const decodeCursor = (cursor: unknown): number => {
 
 /**
  * Resolve `limit` for any paginated route. An absent limit is the contract default; a
- * non-integer, zero, or over-max value is a 400 naming the parameter (the spec bounds the
- * schema at 1..100, and a schema violation is a 400 on every other surface too).
+ * non-integer, zero, non-safe, or negative value is a 400 naming the parameter. There is
+ * no practical upper bound: `HARNESS_PAGE_LIMIT.max` (the generated contract value) is
+ * `Number.MAX_SAFE_INTEGER`, so an explicit large limit is bounded only by the collection's
+ * own length, never by a service-imposed page cap.
  */
 export const resolveLimit = (limit: unknown): number => {
     if (limit === undefined || limit === null) return HARNESS_PAGE_LIMIT.default;
 
     if (typeof limit !== 'string' && typeof limit !== 'number') {
-        throw new HttpError(400, 'Query parameter "limit" must be an integer between 1 and 100.');
+        throw new HttpError(
+            400,
+            `Query parameter "limit" must be an integer between ${HARNESS_PAGE_LIMIT.min} and ${HARNESS_PAGE_LIMIT.max}.`
+        );
     }
 
     const value = Number(limit);
 
     if (!Number.isSafeInteger(value) || value < HARNESS_PAGE_LIMIT.min || value > HARNESS_PAGE_LIMIT.max) {
-        throw new HttpError(400, 'Query parameter "limit" must be an integer between 1 and 100.');
+        throw new HttpError(
+            400,
+            `Query parameter "limit" must be an integer between ${HARNESS_PAGE_LIMIT.min} and ${HARNESS_PAGE_LIMIT.max}.`
+        );
     }
 
     return value;

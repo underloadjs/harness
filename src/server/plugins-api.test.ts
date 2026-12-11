@@ -864,9 +864,14 @@ describe('GET /v1/harness/plugins', () => {
         expect(third.body.items.map((row: { name: string }) => row.name)).toEqual(['context-trimmer']);
         expect(third.body.next_cursor).toBeNull();
 
-        // A limit outside the contract bounds is a 400 naming the parameter.
+        // Zero is outside the contract bounds (a 400 naming the parameter); 101 is inside the
+        // contract's unbounded page range now, so it returns the whole three-entry collection.
         expect((await call(runtime, 'GET', `${MOUNT}/plugins`, {}, 'limit=0')).status).toBe(400);
-        expect((await call(runtime, 'GET', `${MOUNT}/plugins`, {}, 'limit=101')).status).toBe(400);
+
+        const large = await call(runtime, 'GET', `${MOUNT}/plugins`, {}, 'limit=101');
+        expect(large.status).toBe(200);
+        expect(large.body.items).toHaveLength(3);
+        expect(large.body.next_cursor).toBeNull();
     });
 
     it('is a GET-only collection: a write verb on it is a 405 that names the method it takes', async () => {

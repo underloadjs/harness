@@ -78,7 +78,7 @@ import type { HarnessPreset, HarnessPresetReport, RunnerSettings } from './harne
 import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime, HarnessRuntimeOptions } from './runtime';
 import type { HarnessApiRequest, HarnessApiResult } from './api';
-import { HARNESS_REVISION_HEADER } from '../engine/shared/harness-api';
+import { HARNESS_PAGE_LIMIT, HARNESS_REVISION_HEADER } from '../engine/shared/harness-api';
 
 const MOUNT = '/v1/harness';
 
@@ -562,12 +562,12 @@ describe('GET /v1/harness/sessions/{session_id}/plugins', () => {
         // The SAME page-size rule as every other collection, the global plugin page included.
         expect(await sessionPage(runtime, sessionId, 'limit=0')).toEqual({
             status: 400,
-            body: { error: { message: 'Query parameter "limit" must be an integer between 1 and 100.' } },
+            body: { error: { message: `Query parameter "limit" must be an integer between 1 and ${HARNESS_PAGE_LIMIT.max}.` } },
             headers: {}
         });
         expect(await call(runtime, 'GET', `${MOUNT}/plugins`, {}, 'limit=0')).toEqual({
             status: 400,
-            body: { error: { message: 'Query parameter "limit" must be an integer between 1 and 100.' } },
+            body: { error: { message: `Query parameter "limit" must be an integer between 1 and ${HARNESS_PAGE_LIMIT.max}.` } },
             headers: {}
         });
     });

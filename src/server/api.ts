@@ -16,8 +16,9 @@
 //     client that wants state pages through these routes.
 //   - A boot document that is CONSTANT SIZE: identity, links, capabilities, limits, epoch,
 //     server time. Catalogues, defaults, and sessions are each their own bounded read.
-//   - Every collection is paged (`limit` default 25 max 100, opaque `cursor`), and every
-//     page stamps the collection `revision` of the shared hub (./api-events.ts).
+//   - Every collection is paged (`limit` default 25 with no practical maximum, opaque
+//     `cursor`), and every page stamps the collection `revision` of the shared hub
+//     (./api-events.ts).
 //   - Heavy children are lazy by construction: turns, threads, events, transcripts, one
 //     display tree, one step, one block, one attachment. No route assembles a session
 //     aggregate, so no route calls `store.list()`, `store.get()`, `snapshot()`, or

@@ -109,7 +109,9 @@ describe('harness contract root and headers', () => {
     });
 
     it('states the one paging envelope every collection route shares', () => {
-        expect(HARNESS_PAGE_LIMIT).toEqual({ min: 1, default: 25, max: 100 });
+        // No practical page cap: an explicit large limit is a safe integer the routes accept,
+        // and `ServiceLimits.page_limit_max` publishes the same sentinel.
+        expect(HARNESS_PAGE_LIMIT).toEqual({ min: 1, default: 25, max: 9007199254740991 });
         // The published ServiceLimits numbers must agree with the paging constants.
         expect(HARNESS_SERVICE_LIMITS.page_limit_default).toBe(HARNESS_PAGE_LIMIT.default);
         expect(HARNESS_SERVICE_LIMITS.page_limit_max).toBe(HARNESS_PAGE_LIMIT.max);
@@ -222,7 +224,8 @@ describe('harness contract published numbers', () => {
         expect(HARNESS_SERVICE_LIMITS).toEqual({
             // No body_bytes/submit_body_bytes: request bodies have no byte-size cap.
             input_chars: 9007199254740991,
-            pending_tasks: 100,
+            // Pending-task admission has no count cap.
+            pending_tasks: 9007199254740991,
             thread_records: 256,
             attachments_per_turn: 9007199254740991,
             attachment_bytes: 9007199254740991,
@@ -240,7 +243,7 @@ describe('harness contract published numbers', () => {
             // A client that trusted the old 256 KiB would keep text the server truncates.
             tool_result_bytes: 32768,
             page_limit_default: 25,
-            page_limit_max: 100,
+            page_limit_max: 9007199254740991,
         });
     });
 
@@ -272,14 +275,16 @@ describe('harness contract published numbers', () => {
 describe('harness stream contract', () => {
     it('carries the exact WsStreamLimits defaults in force', () => {
         expect(HARNESS_WS_STREAM_LIMITS).toEqual({
-            subscriptions_per_connection: 64,
+            // Admission budgets are unbounded by default: they are the JSON-safe sentinel,
+            // not a practical count/rate ceiling.
+            subscriptions_per_connection: 9007199254740991,
             ops_per_update_frame: 32,
             delta_chars_per_append_op: 2000,
             events_per_update_frame: 16,
             ids_per_invalidation_frame: 64,
             max_client_frame_bytes: 9007199254740991,
             max_server_frame_bytes: 65536,
-            client_messages_per_second: 32,
+            client_messages_per_second: 9007199254740991,
             heartbeat_interval_ms: 15000,
             heartbeat_timeout_intervals: 3,
             heartbeat_timeout_close_code: 4408,

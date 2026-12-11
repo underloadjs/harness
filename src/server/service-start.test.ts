@@ -786,18 +786,21 @@ describeService('service endpoint discovery and canonical API', () => {
         expect((await response.json() as { ok: boolean }).ok).toBe(false);
     });
 
-    it('blocks foreign browser origins but allows loopback dev origins', async () => {
-        const hostile = await fetch(`${base}/v1/harness`, {
-            headers: { Origin: 'https://evil.example' }
-        });
-        expect(hostile.status).toBe(403);
-        expect(await hostile.json()).toEqual({
-            error: { message: 'Cross-origin requests are not allowed.' }
-        });
+    it('serves every browser origin with literal wildcard CORS', async () => {
+        for (const origin of ['https://evil.example', 'http://192.168.1.21:8899', 'null', 'not a url']) {
+            const response = await fetch(`${base}/v1/harness`, { headers: { Origin: origin } });
 
-        const dev = await fetch(`${base}/v1/harness`, {
-            headers: { Origin: 'http://localhost:5173' }
-        });
-        expect(dev.status).toBe(200);
+            expect(response.status, origin).toBe(200);
+            expect(response.headers.get('access-control-allow-origin'), origin).toBe('*');
+            expect(response.headers.get('access-control-allow-private-network'), origin).toBe('true');
+            expect(response.headers.get('access-control-expose-headers'), origin).toBe(
+                'X-Harness-Epoch, X-Harness-Revision'
+            );
+            expect(response.headers.get('access-control-allow-credentials'), origin).toBeNull();
+        }
+
+        const native = await fetch(`${base}/v1/harness`);
+        expect(native.status).toBe(200);
+        expect(native.headers.get('access-control-allow-origin')).toBe('*');
     });
 });

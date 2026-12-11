@@ -903,10 +903,11 @@ describe('POST /sessions/:id/tasks slash commands', () => {
         expect(runtime.store.get(id).turns).toEqual([]);
     });
 
-    // C8-m6: the pending cap (100 queued tasks) bounds MODEL work. A command is not a
-    // queue entry — it is terminal before the 202 leaves — so a full backlog must not
-    // turn `/task` into a 429 (sessions.ts `dispatch` never consults `pendingCount`).
-    it('bypasses the pending cap and still executes with a full backlog', async () => {
+    // C8-m6: a command is not a queue entry — it is terminal before the 202 leaves — so
+    // a large backlog must not turn `/task` into a 429 (sessions.ts `dispatch` never
+    // consults `pendingCount`) and accepting the command must not consume a queue slot.
+    // The old 100-pending admission cap is gone, so the backlog here deliberately passes it.
+    it('executes a command with a large backlog and never consumes a queue slot', async () => {
         pinClock();
         const fixture = gatedFixture();
         const runtime = runtimeOf([fixture.preset]);
@@ -914,31 +915,19 @@ describe('POST /sessions/:id/tasks slash commands', () => {
         const store = runtime.store;
 
         // Park the exclusive gate with a legacy run so accepted lane work genuinely
-        // stays PENDING (the same setup queue.test.ts uses for the 101st-pending 429).
+        // stays PENDING (the same setup queue.test.ts uses for the >100-pending acceptance).
         fixture.gate('legacy');
         void store.run(id, 'legacy', async () => {});
         await fixture.started('legacy').promise;
 
-        for (let index = 0; index < 100; index += 1) {
+        for (let index = 0; index < 120; index += 1) {
             await store.enqueue(id, `queued-${index}`);
         }
 
-        expect(store.get(id).queueDepth).toBe(100);
+        expect(store.get(id).queueDepth).toBe(120);
 
-        // A MODEL submit at the cap is refused — the cap is really in force here.
-        const overflow = jsonBody<{ error: { message: string } }>(
-            await callApi(runtime, 'POST', `/v1/harness/sessions/${id}/tasks`, { input: 'one more' })
-        );
-
-        expect(overflow.status).toBe(429);
-        expect(overflow.body.error.message).toBe(
-            'A session cannot queue more than 100 pending tasks.'
-        );
-
-        // The command is accepted anyway: 202 with an ALREADY TERMINAL record, and the
-        // backlog is exactly as full as it was (the command never entered it).
-        // The command is accepted anyway: a receipt whose record is ALREADY terminal, and
-        // the backlog is exactly as full as it was (the command never entered it).
+        // The command is accepted with a receipt whose record is ALREADY terminal, and the
+        // backlog is exactly as large as it was (the command never entered it).
         const accepted = await submitTask(canonicalCall(runtime), id, { input: '/task' });
 
         expect(accepted.status).toBe('done');
@@ -956,7 +945,7 @@ describe('POST /sessions/:id/tasks slash commands', () => {
         // The session is `running` because the parked legacy run still owns the gate —
         // the command neither started nor displaced anything.
         expect(store.get(id).status).toBe('running');
-        expect(store.get(id).queueDepth).toBe(100);
+        expect(store.get(id).queueDepth).toBe(120);
 
         // The listing the empty task store answers (core/task.ts page shape rendered
         // by core/command-builtins.ts `formatTaskPage`), verbatim on the events route.
@@ -972,10 +961,20 @@ describe('POST /sessions/:id/tasks slash commands', () => {
             outcome: 'completed'
         });
 
-        // Still no room for model work, and the command turn is terminal in the
-        // session as well as in the receipt.
-        expect(store.get(id).queueDepth).toBe(100);
+        // The command turn is terminal in the session as well as in the receipt, and the
+        // backlog has not moved: a command never consumes a model-work queue slot.
+        expect(store.get(id).queueDepth).toBe(120);
         expect(turnOf(store, id, accepted.turn_id).status).toBe('done');
+
+        // A MODEL submit past the old 100-pending cap is accepted too: the HTTP route
+        // answers 202 with a queued receipt (no capacity 429) and the backlog grows by one.
+        const queuedModel = jsonBody<{ status: string }>(
+            await callApi(runtime, 'POST', `/v1/harness/sessions/${id}/tasks`, { input: 'still accepted' })
+        );
+
+        expect(queuedModel.status).toBe(202);
+        expect(queuedModel.body.status).toBe('queued');
+        expect(store.get(id).queueDepth).toBe(121);
 
         // Release the parked run so the fixture cannot leak a live gate.
         await store.cancel(id, { all: true });

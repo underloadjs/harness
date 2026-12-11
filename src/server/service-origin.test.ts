@@ -1,11 +1,15 @@
-// Service-seam origin evidence for T5/V3 findings F2 and F3.
+// Service-seam CORS evidence for the unrestricted policy.
 //
-// The harness adapter's REST gate used to run before runtime work, but the UPGRADE hook
-// resolved the root-keyed runtime first: with a corrupt database a foreign Origin got a
-// readable 503 naming the absolute store path instead of the generic policy 403. These
-// tests pin the ordering (same shared predicate as REST), the no-path-leak property, the
-// allowed/native compatibility, and the new CORS expose stamp on JSON and raw SSE
-// responses. The chat wrapper's parity regressions live in
+// The former inbound Origin gate (and its pre-runtime 403s on REST and the upgrade) is
+// GONE. These tests pin the replacement contract:
+//   - every Origin (arbitrary public, different LAN, `null`, malformed, repeated) and no
+//     Origin receive the same wildcard CORS/PNA/expose headers on JSON and raw SSE;
+//   - 400/403-domain/404/405/500 results keep them;
+//   - the upgrade resolves the runtime for a hostile Origin exactly like a native one, so a
+//     corrupt store answers its 503 on every origin (no origin-based 403 exists);
+//   - a non-stream path still returns false and writes nothing.
+//
+// The chat wrapper's parity regressions live in
 // packages/underload/chat/src/server/service-origin.test.ts.
 
 import fs from 'node:fs';
@@ -15,21 +19,16 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { HARNESS_EPOCH_HEADER, HARNESS_REVISION_HEADER } from '../engine/shared/harness-api';
 import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
-import {
-    createHarnessServiceHandler,
-    createHarnessServiceUpgrade,
-    decideServiceOrigin,
-    refuseServiceUpgradeOrigin
-} from './service';
+import { createHarnessServiceHandler, createHarnessServiceUpgrade } from './service';
 import type { ServiceEndpointContext } from './service';
 
 const REPO_ROOT = path.resolve(process.cwd());
-const WORK_ROOT = fs.mkdtempSync(path.join(REPO_ROOT, 'Temp', 'harness-service-origin-'));
+// The package-local Temp is git-ignored scratch; create it first so a fresh checkout can run
+// this file without depending on another suite having made it.
+fs.mkdirSync(path.join(REPO_ROOT, 'Temp'), { recursive: true });
+const WORK_ROOT = fs.mkdtempSync(path.join(REPO_ROOT, 'Temp', 'harness-service-cors-'));
 const CORRUPT_ROOT = path.join(WORK_ROOT, 'corrupt');
 const CORRUPT_INDEX = path.join(CORRUPT_ROOT, 'harness', 'index.json');
-const CROSS_ORIGIN_UPGRADE_BODY = JSON.stringify({
-    error: { message: 'Cross-origin stream upgrades are not allowed.' }
-});
 
 fs.mkdirSync(path.dirname(CORRUPT_INDEX), { recursive: true });
 fs.writeFileSync(CORRUPT_INDEX, '{ not json', 'utf8');
@@ -38,16 +37,20 @@ afterAll(() => {
     fs.rmSync(WORK_ROOT, { recursive: true, force: true });
 });
 
-const contextFor = (headers: Record<string, string>, target: string): ServiceEndpointContext => ({
+const contextFor = (headers: Record<string, string | string[]>, target: string): ServiceEndpointContext => ({
     req: {
         path: target,
-        header: (name) => headers[name.toLowerCase()],
+        header: (name) => {
+            const value = headers[name.toLowerCase()];
+
+            return typeof value === 'string' ? value : undefined;
+        },
         raw: { method: 'GET' }
     }
 });
 
-const headersFor = (origin?: string): Record<string, string> => {
-    const headers: Record<string, string> = { host: '192.168.1.20:5181' };
+const headersFor = (origin?: string | string[]): Record<string, string | string[]> => {
+    const headers: Record<string, string | string[]> = { host: '192.168.1.20:5181' };
 
     if (origin !== undefined) headers.origin = origin;
 
@@ -99,250 +102,176 @@ const refusalOf = (wire: string): { statusLine: string; body: string } => {
     return { statusLine: head.split('\r\n')[0] ?? '', body: rest.join('\r\n\r\n') };
 };
 
-describe('harness service origin ordering', () => {
-    it('answers a foreign Origin on a corrupt REST store with the exact policy 403 and no store path', async () => {
-        const result = await createHarnessServiceHandler({ root: CORRUPT_ROOT })(
-            contextFor(headersFor('https://evil.example'), '/v1/harness/health'),
-            { body: {} }
-        );
+const EXPECTED_CORS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Private-Network': 'true',
+    'Access-Control-Expose-Headers': `${HARNESS_EPOCH_HEADER}, ${HARNESS_REVISION_HEADER}`
+};
 
-        // The whole result: no headers, unlike the allowed-origin runtime failure below.
-        expect(result).toEqual({
-            status: 403,
-            response: { error: { message: 'Cross-origin requests are not allowed.' } }
-        });
-        // A corrupt store would throw a message containing CORRUPT_ROOT if it were touched.
-        expect(JSON.stringify(result)).not.toContain(CORRUPT_ROOT);
-    });
+describe('unrestricted service CORS on JSON results', () => {
+    it('serves arbitrary, different-LAN, null, malformed and repeated origins with wildcard headers', async () => {
+        const runtime = createHarnessRuntime({ loadEnvironment: false });
+        const handler = createHarnessServiceHandler({ runtime });
 
-    it('rejects a foreign upgrade Origin before runtime creation, with no path leak', async () => {
-        const { handled, wire } = await upgrade(
-            createHarnessServiceUpgrade({ root: CORRUPT_ROOT }),
-            '/v1/harness/stream',
-            headersFor('https://evil.example')
-        );
-        const { statusLine, body } = refusalOf(wire);
+        const origins: Array<string | string[] | undefined> = [
+            'https://evil.example',
+            'http://192.168.1.21:8899',
+            'null',
+            'not a url',
+            ['https://one.example', 'https://two.example'],
+            undefined
+        ];
 
-        expect(handled).toBe(true);
-        expect(statusLine).toBe('HTTP/1.1 403 Forbidden');
-        expect(body).toBe(CROSS_ORIGIN_UPGRADE_BODY);
-        expect(wire.includes(CORRUPT_ROOT)).toBe(false);
-    });
+        for (const origin of origins) {
+            const result = await handler(contextFor(headersFor(origin), '/v1/harness/config'), { body: {} });
 
-    it('treats a repeated Origin header as present-but-malformed, not as absent', async () => {
-        const { handled, wire } = await upgrade(
-            createHarnessServiceUpgrade({ root: CORRUPT_ROOT }),
-            '/v1/harness/stream',
-            {
-                host: '192.168.1.20:5181',
-                origin: ['http://192.168.1.20:8899', 'https://evil.example']
-            }
-        );
-        const { statusLine, body } = refusalOf(wire);
-
-        expect(handled).toBe(true);
-        expect(statusLine).toBe('HTTP/1.1 403 Forbidden');
-        expect(body).toBe(CROSS_ORIGIN_UPGRADE_BODY);
-        expect(wire.includes(CORRUPT_ROOT)).toBe(false);
-    });
-
-    it('still resolves a corrupt runtime for allowed same-host and native upgrades (503 convention preserved)', async () => {
-        const handler = createHarnessServiceUpgrade({ root: CORRUPT_ROOT });
-
-        for (const headers of [
-            headersFor('http://192.168.1.20:8899'),
-            { host: '192.168.1.20:5181' } as Record<string, string | string[]>
-        ]) {
-            const { handled, wire } = await upgrade(handler, '/v1/harness/stream', headers);
-            const { statusLine, body } = refusalOf(wire);
-            const message = (JSON.parse(body) as { error: { message: string } }).error.message;
-
-            expect(handled).toBe(true);
-            expect(statusLine).toBe('HTTP/1.1 503 Service Unavailable');
-            // The allowed/native path reaches the SAME pre-existing failure convention:
-            // the real message naming the corrupt file. This is what makes the 403 above
-            // proof that runtime creation did not run for a hostile Origin.
-            expect(message.slice(0, CORRUPT_INDEX.length)).toBe(CORRUPT_INDEX);
+            expect(result.status, String(origin)).toBe(200);
+            expect(result.raw).toBeUndefined();
+            expect(result.headers, String(origin)).toEqual({
+                ...EXPECTED_CORS,
+                [HARNESS_EPOCH_HEADER]: runtime.events.epoch,
+                [HARNESS_REVISION_HEADER]: '0'
+            });
         }
     });
 
-    it('returns false and writes nothing for a non-stream path even with a hostile Origin', () => {
-        const socket = new RecordingSocket();
-        const handled = createHarnessServiceUpgrade({ root: CORRUPT_ROOT })(
-            requestFor('/v1/harness/health', headersFor('https://evil.example')),
-            socket,
-            Buffer.alloc(0)
-        );
-
-        expect(handled).toBe(false);
-        expect(socket.chunks).toEqual([]);
-        socket.destroy();
-    });
-});
-
-describe('harness service exposed headers', () => {
-    it('adds the expose stamp beside the dispatcher epoch/revision headers for an allowed Origin', async () => {
-        const runtime = createHarnessRuntime({ loadEnvironment: false });
-        const handler = createHarnessServiceHandler({ runtime });
-        const allowed = await handler(
-            contextFor(headersFor('http://192.168.1.20:8899'), '/v1/harness/config'),
-            { body: {} }
-        );
-
-        expect(allowed.status).toBe(200);
-        expect(allowed.raw).toBeUndefined();
-        expect(allowed.headers).toEqual({
-            'Access-Control-Expose-Headers': `${HARNESS_EPOCH_HEADER}, ${HARNESS_REVISION_HEADER}`,
-            [HARNESS_EPOCH_HEADER]: runtime.events.epoch,
-            [HARNESS_REVISION_HEADER]: '0'
-        });
-
-        const native = await handler(
-            contextFor(headersFor(), '/v1/harness/config'),
-            { body: {} }
-        );
-
-        // No-Origin callers have no CORS response to expose anything on: the contract
-        // headers are byte-identical to the pre-change shape.
-        expect(native.status).toBe(200);
-        expect(native.headers).toEqual({
-            [HARNESS_EPOCH_HEADER]: runtime.events.epoch,
-            [HARNESS_REVISION_HEADER]: '0'
-        });
-    });
-
-    it('keeps the denied result header-free', async () => {
+    it('keeps the headers on a 400 (plain HTTP on the upgrade path)', async () => {
         const runtime = createHarnessRuntime({ loadEnvironment: false });
         const result = await createHarnessServiceHandler({ runtime })(
-            contextFor(headersFor('https://evil.example'), '/v1/harness/config'),
+            contextFor(headersFor('https://evil.example'), '/v1/harness/stream'),
+            { body: {} }
+        );
+
+        expect(result.status).toBe(400);
+        expect(result.response).toEqual({
+            error: {
+                message:
+                    'GET /v1/harness/stream is a WebSocket upgrade: send Upgrade: websocket and Connection: Upgrade.'
+            }
+        });
+        expect(result.headers).toEqual(EXPECTED_CORS);
+    });
+
+    it('keeps the headers on a 404 and a 405', async () => {
+        const runtime = createHarnessRuntime({ loadEnvironment: false });
+        const handler = createHarnessServiceHandler({ runtime });
+
+        const missing = await handler(contextFor(headersFor('https://evil.example'), '/v1/harness/not-a-route'), {
+            body: {}
+        });
+        expect(missing.status).toBe(404);
+        expect(missing.headers).toEqual(EXPECTED_CORS);
+
+        const post: ServiceEndpointContext = {
+            req: {
+                path: '/v1/harness/health',
+                header: (name) => (name.toLowerCase() === 'origin' ? 'null' : undefined),
+                raw: { method: 'POST' }
+            }
+        };
+        const notAllowed = await handler(post, { body: {} });
+        expect(notAllowed.status).toBe(405);
+        expect(notAllowed.headers).toEqual(EXPECTED_CORS);
+    });
+
+    it('keeps the headers on a DOMAIN 403 returned by the dispatcher', async () => {
+        const stub = {
+            store: { ioReady: () => undefined },
+            api: async () => ({ kind: 'json', status: 403, body: { error: { message: 'policy refusal' } } })
+        } as unknown as HarnessRuntime;
+
+        const result = await createHarnessServiceHandler({ runtime: stub })(
+            contextFor(headersFor('https://evil.example'), '/v1/harness/tools/anything/executions'),
             { body: {} }
         );
 
         expect(result).toEqual({
             status: 403,
-            response: { error: { message: 'Cross-origin requests are not allowed.' } }
+            response: { error: { message: 'policy refusal' } },
+            headers: EXPECTED_CORS
         });
-        expect(result.headers).toBeUndefined();
     });
 
-    it('puts the same expose stamp on the raw SSE Response, and only for an allowed Origin', async () => {
+    it('keeps the headers on a corrupt-runtime 500 for every origin', async () => {
+        for (const origin of ['https://evil.example', 'null', undefined]) {
+            const result = await createHarnessServiceHandler({ root: CORRUPT_ROOT })(
+                contextFor(headersFor(origin), '/v1/harness/health'),
+                { body: {} }
+            );
+
+            expect(result.status, String(origin)).toBe(500);
+            expect(result.headers, String(origin)).toEqual(EXPECTED_CORS);
+            // No origin-based ordering remains: a corrupt store answers its real reason to
+            // every caller, including the absolute path it names.
+            expect(JSON.stringify(result)).toContain(CORRUPT_INDEX);
+        }
+    });
+});
+
+describe('unrestricted service CORS on raw SSE results', () => {
+    it('puts the wildcard origin/PNA/expose on the Response for every origin', async () => {
         const stub = {
             store: { ioReady: () => undefined },
             api: async () => ({ kind: 'stream', start: async () => undefined })
         } as unknown as HarnessRuntime;
 
         const handler = createHarnessServiceHandler({ runtime: stub });
-        const allowed = await handler(
-            contextFor(headersFor('http://192.168.1.20:8899'), '/v1/harness/health'),
-            { body: {} }
-        );
 
-        expect(allowed.status).toBe(200);
-        expect(allowed.raw).toBeDefined();
-        // The service loader passes `raw` through untouched, so these Response headers are
-        // the ONLY place the browser can read the expose list from.
-        expect(Object.fromEntries(allowed.raw!.headers.entries())).toEqual({
-            'access-control-expose-headers': `${HARNESS_EPOCH_HEADER}, ${HARNESS_REVISION_HEADER}`,
-            'cache-control': 'no-cache, no-transform',
-            connection: 'keep-alive',
-            'content-type': 'text/event-stream; charset=utf-8',
-            'x-accel-buffering': 'no'
-        });
+        for (const origin of ['https://evil.example', 'null', undefined]) {
+            const result = await handler(contextFor(headersFor(origin), '/v1/harness/health'), { body: {} });
 
-        const native = await handler(
-            contextFor(headersFor(), '/v1/harness/health'),
-            { body: {} }
-        );
-
-        expect(Object.fromEntries(native.raw!.headers.entries())).toEqual({
-            'cache-control': 'no-cache, no-transform',
-            connection: 'keep-alive',
-            'content-type': 'text/event-stream; charset=utf-8',
-            'x-accel-buffering': 'no'
-        });
+            expect(result.status, String(origin)).toBe(200);
+            expect(result.raw).toBeDefined();
+            // The service loader passes `raw` through untouched, so these Response headers are
+            // the ONLY place the browser can read CORS/expose from.
+            expect(Object.fromEntries(result.raw!.headers.entries()), String(origin)).toEqual({
+                'access-control-allow-origin': '*',
+                'access-control-allow-private-network': 'true',
+                'access-control-expose-headers': `${HARNESS_EPOCH_HEADER}, ${HARNESS_REVISION_HEADER}`,
+                'cache-control': 'no-cache, no-transform',
+                connection: 'keep-alive',
+                'content-type': 'text/event-stream; charset=utf-8',
+                'x-accel-buffering': 'no'
+            });
+        }
     });
 });
 
-// The optional EXACT-origin allowlist chat's facade passes for its configured dashboard. A
-// caller that omits it must stay on the historical policy; a supplied list only adds full
-// scheme+host+port equality and is applied identically to REST and the upgrade pre-gate.
-describe('harness service exact-origin allowlist', () => {
-    const DASHBOARD = 'https://dashboard.example';
-    const ALLOW = [DASHBOARD];
+describe('unrestricted service upgrade', () => {
+    it('resolves a corrupt runtime for a hostile Origin exactly like a native one (503, no 403)', async () => {
+        const handler = createHarnessServiceUpgrade({ root: CORRUPT_ROOT });
 
-    it('accepts the configured origin only when the exact allowlist is supplied', () => {
-        const context = contextFor(headersFor(DASHBOARD), '/v1/chat-assistant/conversations');
-
-        // Old caller: unchanged generic policy 403 (the host is a different name).
-        expect(decideServiceOrigin(context)).toEqual({
-            allowed: false,
-            result: {
-                status: 403,
-                response: { error: { message: 'Cross-origin requests are not allowed.' } }
-            }
-        });
-
-        expect(decideServiceOrigin(context, ALLOW)).toEqual({ allowed: true, origin: DASHBOARD });
-        // URL normalization, same as the shared predicate: case/default port are one origin.
-        expect(
-            decideServiceOrigin(contextFor(headersFor('https://DASHBOARD.example:443'), '/v1/chat-assistant/models'), ALLOW)
-        ).toEqual({ allowed: true, origin: 'https://DASHBOARD.example:443' });
-    });
-
-    it('keeps wrong scheme/port, lookalikes, and path-shaped configuration denied', () => {
-        const denied = {
-            allowed: false,
-            result: {
-                status: 403,
-                response: { error: { message: 'Cross-origin requests are not allowed.' } }
-            }
-        };
-        const targets = [
-            'http://dashboard.example',
-            'https://dashboard.example:8443',
-            'https://dashboard.example.attacker.test'
+        const origins: Array<string | string[] | undefined> = [
+            'https://evil.example',
+            'http://192.168.1.21:8899',
+            'null',
+            'not a url',
+            ['https://one.example', 'https://two.example'],
+            undefined
         ];
 
-        for (const origin of targets) {
-            expect(decideServiceOrigin(contextFor(headersFor(origin), '/v1/chat-assistant/models'), ALLOW)).toEqual(denied);
+        for (const origin of origins) {
+            const { handled, wire } = await upgrade(handler, '/v1/harness/stream', headersFor(origin));
+            const { statusLine, body } = refusalOf(wire);
+
+            expect(handled, String(origin)).toBe(true);
+            expect(statusLine, String(origin)).toBe('HTTP/1.1 503 Service Unavailable');
+            expect(body).toContain(CORRUPT_INDEX);
         }
-
-        // A configured URL is not an origin and must not be normalized down to one.
-        expect(
-            decideServiceOrigin(
-                contextFor(headersFor(DASHBOARD), '/v1/chat-assistant/models'),
-                ['https://dashboard.example/app']
-            )
-        ).toEqual(denied);
     });
 
-    it('applies the same allowlist to the upgrade pre-gate before any runtime work', () => {
-        const before = new RecordingSocket();
-        const refused = refuseServiceUpgradeOrigin(
-            requestFor('/v1/chat-assistant/stream', headersFor(DASHBOARD)),
-            before
-        );
+    it('returns false and writes nothing for a non-stream path on any origin', () => {
+        for (const origin of ['https://evil.example', 'null', undefined]) {
+            const socket = new RecordingSocket();
+            const handled = createHarnessServiceUpgrade({ root: CORRUPT_ROOT })(
+                requestFor('/v1/harness/health', headersFor(origin)),
+                socket,
+                Buffer.alloc(0)
+            );
 
-        expect(refused).toBe(true);
-        expect(refusalOf(before.chunks.join('')).statusLine).toBe('HTTP/1.1 403 Forbidden');
-        before.destroy();
-
-        const after = new RecordingSocket();
-        const allowed = refuseServiceUpgradeOrigin(
-            requestFor('/v1/chat-assistant/stream', headersFor(DASHBOARD)),
-            after,
-            ALLOW
-        );
-
-        expect(allowed).toBe(false);
-        expect(after.chunks).toEqual([]);
-        after.destroy();
-    });
-
-    it('keeps native (no Origin) service calls allowed beside an allowlist', () => {
-        expect(decideServiceOrigin(contextFor(headersFor(), '/v1/chat-assistant/conversations'), ALLOW)).toEqual({
-            allowed: true,
-            origin: undefined
-        });
+            expect(handled, String(origin)).toBe(false);
+            expect(socket.chunks, String(origin)).toEqual([]);
+            socket.destroy();
+        }
     });
 });

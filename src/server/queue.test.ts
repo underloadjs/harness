@@ -633,7 +633,7 @@ describe('SessionStore task queue', () => {
         });
     });
 
-    it('rejects invalid submits and the 101st pending task before mutating anything', async () => {
+    it('accepts more than 100 pending tasks in FIFO order and still rejects invalid submits before mutating', async () => {
         pinClock(2_000);
         const fixture = gatedFixture();
         const store = createStore([fixture.preset]);
@@ -654,27 +654,27 @@ describe('SessionStore task queue', () => {
 
         const queuedBefore = store.get(created.id).turns.length;
 
-        // Fill the backlog to the cap (100 pending; the active turn is not pending).
-        for (let index = 0; index < 100; index += 1) {
+        // The old 100-pending admission cap is gone: 120 accepted submits all stay queued
+        // (the active legacy turn is not pending) and each one adds a turn record.
+        for (let index = 0; index < 120; index += 1) {
             await store.enqueue(created.id, `queued-${index}`);
         }
 
-        expect(store.get(created.id).queueDepth).toBe(100);
-        expect(store.get(created.id).turns).toHaveLength(queuedBefore + 100);
+        const session = store.get(created.id);
+        const queued = session.turns.filter((turn) => turn.status === 'queued');
 
-        // The 101st pending submit is a 429 and adds no turn.
-        let rejection: unknown;
-        try {
-            await store.enqueue(created.id, 'overflow');
-        } catch (error) {
-            rejection = error;
-        }
-        expect(rejection).toBeInstanceOf(SessionError);
-        expect(rejection).toMatchObject({
-            status: 429,
-            message: 'A session cannot queue more than 100 pending tasks.'
-        });
-        expect(store.get(created.id).turns).toHaveLength(queuedBefore + 100);
+        expect(session.queueDepth).toBe(120);
+        expect(session.turns).toHaveLength(queuedBefore + 120);
+        expect(queued.map((turn) => turn.prompt)).toEqual(
+            Array.from({ length: 120 }, (_, index) => `queued-${index}`)
+        );
+        expect(queued.map((turn) => turn.index)).toEqual(
+            Array.from({ length: 120 }, (_, index) => queuedBefore + index)
+        );
+
+        // A domain refusal still happens before a mutation: the queue is unchanged.
+        await expect(store.enqueue(created.id, '   ')).rejects.toThrow('A task cannot be empty.');
+        expect(store.get(created.id).turns).toHaveLength(queuedBefore + 120);
 
         // Stop everything so the fixture cannot leak a parked run.
         await store.cancel(created.id, { all: true });

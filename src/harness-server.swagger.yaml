@@ -131,23 +131,23 @@ info:
 
     LIMITS (the same numbers travel to a client in `GET /v1/harness`, so they are contract, not
     folklore). There is NO request-body byte cap: the server reads whatever the client sends. Task
-    input 200,000 characters. At most 100 pending (queued) tasks per
-    session, 429 beyond that. At most 256 persistent thread records per session - the cap answers 429
-    when a task submit has to open a conversation for it, and 500 on `POST .../threads`, where the
-    runtime's refusal is not classified into a status. At most 4 attachments per turn, 4,194,304 bytes
-    each, 8,388,608 bytes per turn. At most 16 result references per submit. At most 4 live pending
-    action requests per session, and at most 64 steered-submit audit records on one turn. At most 32
-    tools created per harness lifetime, and going past that answers 400 naming the budget - a
-    registration is refused, not conflicted, because the caller's fix is to reuse a name rather than to
-    wait for state to change. A model-facing tool result is bounded to 32,768 bytes of text (the
-    8192-token share of the built-in 200,000-token default context window, at 4 bytes per token —
-    sized to match the `read` tool's own output budget so a full-budget result survives the wire
-    intact); the bound is a FIXED byte count, declared once for the default window and applied
-    identically whatever model a session runs — the server does not re-derive it from a model's
-    context window, so the published number is the number in force. One turn's results also share a
-    98,304-byte aggregate (24,576 tokens), and a call past it is cut to what the turn has left;
-    the detail routes answer recorded bytes verbatim and state the cap they were measured
-    against. Stream limits are stated on the stream operation itself.
+    input is unbounded (the published value is the largest exact integer), and pending (queued) tasks
+    per session are unbounded as well. At most 256 persistent thread records per session - the cap
+    answers 429 when a task submit has to open a conversation for it, and 500 on `POST .../threads`,
+    where the runtime's refusal is not classified into a status. Attachments per turn and their byte
+    caps are unbounded, as are result references per submit. At most 10 live pending action requests
+    per session, and at most 64 steered-submit audit records on one turn. At most 32 tools created per
+    harness lifetime, and going past that answers 400 naming the budget - a registration is refused,
+    not conflicted, because the caller's fix is to reuse a name rather than to wait for state to
+    change. A model-facing tool result is bounded to 32,768 bytes of text (the 8192-token share of the
+    built-in 200,000-token default context window, at 4 bytes per token — sized to match the `read`
+    tool's own output budget so a full-budget result survives the wire intact); the bound is a FIXED
+    byte count, declared once for the default window and applied identically whatever model a session
+    runs — the server does not re-derive it from a model's context window, so the published number is
+    the number in force. One turn's results also share a 98,304-byte aggregate (24,576 tokens), and a
+    call past it is cut to what the turn has left; the detail routes answer recorded bytes verbatim and
+    state the cap they were measured against. Pages default to 25 rows with no practical maximum.
+    Stream limits are stated on the stream operation itself.
 
 
     ERRORS. Every failure answers `{ "error": { "message": string } }` with one of 400, 403, 404, 405,
@@ -284,7 +284,7 @@ paths:
                   persistent_threads: true
                 limits:
                   input_chars: 9007199254740991
-                  pending_tasks: 100
+                  pending_tasks: 9007199254740991
                   thread_records: 256
                   attachments_per_turn: 9007199254740991
                   attachment_bytes: 9007199254740991
@@ -298,7 +298,7 @@ paths:
                   # default window, and applied on every model. Per-turn aggregate is 98304 bytes.
                   tool_result_bytes: 32768
                   page_limit_default: 25
-                  page_limit_max: 100
+                  page_limit_max: 9007199254740991
                 links:
                   self: /v1/harness
                   health: /v1/harness/health
@@ -1523,13 +1523,11 @@ paths:
         completes. Typed `#LABEL` tokens inside `input` are also resolved server-side, so a client
         without metadata still works. Validation is complete up front: a task over 200,000 characters is
         413 whatever the JSON weighs, an unusable media type or a kind that disagrees with its MIME is 415, and
-        nothing is mutated by a refusal. Two refusals are BACKPRESSURE rather than bad input, so both answer
-        429: the pending-task cap of 100 is counted across EVERY conversation lane at once (a running turn is
-        not in a queue, so one task per lane may execute while 100 wait, and spreading work over more threads
-        cannot bypass the bound), and an unfocused submit that would have to open a new conversation on a
-        session already at its 256-thread budget says so and names the remedy - delete a terminal
-        conversation. Every new thread gets its own execution lane, so two unfocused
-        submits run concurrently.
+        nothing is mutated by a refusal. Pending-task admission has no count cap, so a queued submit is
+        never refused for backlog size. The one BACKPRESSURE refusal on this route answers 429: an
+        unfocused submit that would have to open a new conversation on a session already at its
+        256-thread budget says so and names the remedy - delete a terminal conversation. Every new
+        thread gets its own execution lane, so two unfocused submits run concurrently.
       requestBody:
         required: true
         content:
@@ -3463,7 +3461,7 @@ paths:
           payload_encoding: utf-8 json, one message object per text frame
           max_client_frame_bytes: 9007199254740991
           max_server_frame_bytes: 65536
-          client_messages_per_second: 32
+          client_messages_per_second: 9007199254740991
         handshake:
           method: GET
           upgrade: websocket
@@ -3620,14 +3618,14 @@ paths:
             sequence it has sent; an `ack` that never arrives for 5000 ms converts that subscription to
             `resync_required` rather than queueing without bound.
         limits:
-          subscriptions_per_connection: 64
+          subscriptions_per_connection: 9007199254740991
           ops_per_update_frame: 32
           delta_chars_per_append_op: 2000
           events_per_update_frame: 16
           ids_per_invalidation_frame: 64
           max_client_frame_bytes: 9007199254740991
           max_server_frame_bytes: 65536
-          client_messages_per_second: 32
+          client_messages_per_second: 9007199254740991
           heartbeat_interval_ms: 15000
           heartbeat_timeout_intervals: 3
           heartbeat_timeout_close_code: 4408
@@ -3723,14 +3721,14 @@ paths:
                 epoch: 9f2c17a4
                 at: 1762250001000
                 limits:
-                  subscriptions_per_connection: 64
+                  subscriptions_per_connection: 9007199254740991
                   ops_per_update_frame: 32
                   delta_chars_per_append_op: 2000
                   events_per_update_frame: 16
                   ids_per_invalidation_frame: 64
                   max_client_frame_bytes: 9007199254740991
                   max_server_frame_bytes: 65536
-                  client_messages_per_second: 32
+                  client_messages_per_second: 9007199254740991
                   heartbeat_interval_ms: 15000
                   heartbeat_timeout_intervals: 3
                   heartbeat_timeout_close_code: 4408
@@ -4064,9 +4062,11 @@ components:
       in: query
       required: false
       description: >-
-        Entries per page, 1 to 100, default 25. The same bounds apply to every paginated route in this
-        contract, so a client writes one paging helper, and a value outside the range (including 0) is a
-        400 naming the parameter. The end of a collection is `next_cursor: null`. A page that returned
+        Entries per page, at least 1, default 25. The same bounds apply to every paginated route in this
+        contract, so a client writes one paging helper. There is no practical upper bound: `maximum` is
+        the largest exact integer, so an explicit large limit is honoured up to the collection's own
+        length, and a value outside the range (including 0 or a non-safe integer) is a 400 naming the
+        parameter. The end of a collection is `next_cursor: null`. A page that returned
         exactly `limit` rows does NOT always carry a cursor: these collections know their own total, so a
         full page that also reached that total ends the walk with `next_cursor: null`. The `limit` a
         response reports is the number of rows that page actually carries, not the size that was asked
@@ -4075,7 +4075,7 @@ components:
       schema:
         type: integer
         minimum: 1
-        maximum: 100
+        maximum: 9007199254740991
         default: 25
     Cursor:
       name: cursor
@@ -4270,24 +4270,20 @@ components:
             $ref: '#/components/schemas/ErrorBody'
     TooManyRequests:
       description: >-
-        A bounded budget is full. On a task submit it means the session already holds 100 pending tasks -
-        the active turn is not counted - so the caller must wait for a slot rather than assume its work
-        was accepted. A submit that has to OPEN a conversation for an unfocused task also answers 429 when
-        the session already holds the 256 thread records, because that route classifies the runtime's
-        capacity refusal as retryable; the same condition on `POST /sessions/{session_id}/threads` is not
-        classified and answers 500 instead, which is the one place the two routes disagree about the same
-        full budget. Both caps are HTTP-side only. Stream rate pressure never answers this status: the
-        connection is already open, so an over-fast client gets a `WsProtocolError{ code: rate_limited }`
-        frame and close 4429 instead.
+        A bounded budget is full. On a task submit this means the session already holds the 256 thread
+        records and the submit would have to OPEN a new conversation for an unfocused task, because that
+        route classifies the runtime's capacity refusal as retryable; the same condition on `POST
+        /sessions/{session_id}/threads` is not classified and answers 500 instead, which is the one place
+        the two routes disagree about the same full budget. Pending-task admission has no count cap, so a
+        queued submit is never refused for backlog size. The thread budget is HTTP-side only. Stream rate
+        pressure never answers this status: the connection is already open, and a deployment that retunes
+        a finite `client_messages_per_second` answers a `WsProtocolError{ code: rate_limited }` frame and
+        close 4429 instead.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorBody'
           examples:
-            pending-full:
-              value:
-                error:
-                  message: A session cannot queue more than 100 pending tasks.
             threads-full:
               value:
                 error:
@@ -4342,7 +4338,7 @@ components:
         limit:
           type: integer
           minimum: 0
-          maximum: 100
+          maximum: 9007199254740991
           description: >-
             The number of rows THIS page carries, which is the effective page size: a short final page
             reports its own length, and a page read past the end carries zero rows. It is never the
@@ -4507,7 +4503,10 @@ components:
         pending_tasks:
           type: integer
           minimum: 0
-          description: Queued tasks allowed per session before a submit answers 429.
+          maximum: 9007199254740991
+          description: >-
+            Queued tasks accepted per session. Unbounded - the published value is the largest exact integer and
+            no route refuses a queued submit for backlog size; queued turns keep FIFO order across every lane.
         thread_records:
           type: integer
           minimum: 1
@@ -4575,7 +4574,7 @@ components:
         page_limit_max:
           type: integer
           minimum: 1
-          maximum: 100
+          maximum: 9007199254740991
     ServiceInfo:
       type: object
       description: >-
@@ -10410,9 +10409,11 @@ components:
         subscriptions_per_connection:
           type: integer
           minimum: 1
-          maximum: 256
-          default: 64
-          description: Deployment-tunable. A 65th concurrent subscription answers `too_many_subscriptions`, then close 4401.
+          maximum: 9007199254740991
+          default: 9007199254740991
+          description: >-
+            Deployment-tunable. Unbounded by default: concurrent subscriptions are not refused for count. A
+            deployment may retune a lower budget, which answers `too_many_subscriptions` and close 4401 when full.
         ops_per_update_frame:
           type: integer
           minimum: 32
@@ -10454,9 +10455,12 @@ components:
         client_messages_per_second:
           type: integer
           minimum: 1
-          maximum: 100
-          default: 32
-          description: Deployment-tunable. Sustained excess answers `rate_limited`, then close 4429. Mirrors `x-websocket.framing.client_messages_per_second`.
+          maximum: 9007199254740991
+          default: 9007199254740991
+          description: >-
+            Deployment-tunable. Unbounded by default: sustained traffic is not refused for rate. A deployment
+            may retune a lower budget, which answers `rate_limited` and close 4429 on excess. Mirrors
+            `x-websocket.framing.client_messages_per_second`.
         heartbeat_interval_ms:
           type: integer
           minimum: 15000

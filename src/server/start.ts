@@ -32,7 +32,10 @@ import type { ServerRuntimeConfiguration } from './config';
 import { loadEnvironmentFile } from './environment';
 import { createHarnessHandler } from './handler';
 import type { HarnessHandler } from './handler';
-// The mount constant is the REST owner's single source of truth (./api.ts); the stream path is
+// The ONE unrestricted CORS policy. It is applied at the OUTER listener, before the harness
+// mount, the host extension, static files and the 404, so EVERY path on 5181/5182 is covered
+// (including SPA fallbacks and errors), and a preflight is answered before any runtime work.
+import { answerCorsPreflight, applyCorsHeaders, isCorsPreflight } from './cors';// The mount constant is the REST owner's single source of truth (./api.ts); the stream path is
 // derived from it rather than repeated here, so the two can never disagree.
 import { STANDALONE_MOUNT } from './api';
 // The dispatcher type handed to the optional host extension (see `StartServerOptions.requestHandler`).
@@ -123,7 +126,7 @@ export type StartServerOptions = {
     // `HarnessApi` this listener created. It is tried AFTER `/v1/harness` has declined the request
     // and BEFORE the static handler / 404, so an extension can claim its own namespace (the chat
     // facade claims `/v1/chat-assistant`) without touching the harness routes, static files, the
-    // CORS gate, or the stream upgrade. Omitted leaves the listener's behaviour byte-identical.
+    // outer CORS stamp, or the stream upgrade. Omitted leaves the listener's behaviour byte-identical.
     // The factory is called once, before the port is bound, so a broken extension fails startup
     // instead of serving a half-mounted host.
     requestHandler?: (api: HarnessApi) => HarnessHandler;
@@ -432,6 +435,19 @@ export const startHarnessServer = async (options: StartServerOptions = {}): Prom
     const serveStatic = staticRoot === undefined ? undefined : createStaticHandler(staticRoot);
 
     const server = http.createServer((request, response) => {
+        // OUTER CORS STAMP. Everything this listener can answer — harness JSON/SSE, the chat
+        // extension, static files, the SPA fallback and the plain 404 — goes out through here,
+        // so stamping first is what makes the policy apply to ALL paths on 5181/5182.
+        // `./handler.ts` stamps again for direct callers; setting a header twice is harmless.
+        applyCorsHeaders(response);
+
+        // ANY OPTIONS is answered globally: a 204 with wildcard origin/PNA, the fixed method
+        // union and a validated header echo. No runtime, extension or file lookup runs first.
+        if (isCorsPreflight(request)) {
+            answerCorsPreflight(request, response);
+            return;
+        }
+
         void (async () => {
             try {
                 // Order is the contract: the canonical harness mount first (so an extension can

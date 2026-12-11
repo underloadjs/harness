@@ -333,10 +333,10 @@ describe('POST /v1/harness/models', () => {
         expect(await response.json()).toEqual({ error: { message: 'Use POST for /v1/harness/models.' } });
     });
 
-    it('answers the Origin gate instead of the retired client header', async () => {
+    it('serves the retired client header and an arbitrary Origin alike (no inbound gate)', async () => {
         // T15 removed the `X-Harness-Client: ui` requirement: a POST with no such header
-        // now succeeds (see src/server/handler.ts). The surviving network gate is the shared
-        // Origin policy (`src/engine/shared/origin.ts`) that BOTH adapters apply.
+        // succeeds. The server also has NO inbound Origin gate now, so a foreign public Origin
+        // reaches the same dispatch and receives the literal wildcard CORS headers.
         const withoutClientHeader = await fetch(`${base}/v1/harness/models`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -345,19 +345,14 @@ describe('POST /v1/harness/models', () => {
 
         await expectModelIndex(withoutClientHeader, ['model-a', 'model-b']);
 
-        // T3/R6: the standalone Node adapter now applies the SAME inbound Origin gate as the
-        // service mount (`startHarnessServer` -> ./handler.ts -> `isRequestOriginAllowed`). A
-        // foreign Origin is refused before dispatch, so the provider is never dialed and the
-        // response is the shared policy 403 — not a successful model index.
         const foreignOrigin = await fetch(`${base}/v1/harness/models`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Origin: 'https://elsewhere.example' },
             body: JSON.stringify({ settings: { base_url: provider.url, api_key: 'client-key' } })
         });
 
-        expect(foreignOrigin.status).toBe(403);
-        expect(await foreignOrigin.json()).toEqual({
-            error: { message: 'Cross-origin requests are not allowed.' }
-        });
+        await expectModelIndex(foreignOrigin, ['model-a', 'model-b']);
+        expect(foreignOrigin.headers.get('access-control-allow-origin')).toBe('*');
+        expect(foreignOrigin.headers.get('access-control-allow-private-network')).toBe('true');
     });
 });

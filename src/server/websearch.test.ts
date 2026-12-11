@@ -61,7 +61,7 @@ const startCatalogueServer = () => {
 // The one canonical API root (see the header above).
 const API = '/v1/harness';
 
-// Catalogue pages are bounded (default 25, cap 100 — ./api-paging.ts), and core entries
+// Catalogue pages are bounded by the caller's limit (default 25, no practical maximum — ./api-paging.ts), and core entries
 // are concatenated BEFORE the deployment catalogue (./api.ts:750). Asking for the cap
 // keeps `search` — a core entry — on the first page no matter how many created tools the
 // host carries, which is what "the catalogue lists search" has to mean.

@@ -26,14 +26,14 @@
 
 /** The stream numbers in force, from `WsStreamLimits.default` (welcome frame carries these). */
 export const HARNESS_WS_STREAM_LIMITS = {
-    subscriptions_per_connection: 64,
+    subscriptions_per_connection: 9007199254740991,
     ops_per_update_frame: 32,
     delta_chars_per_append_op: 2000,
     events_per_update_frame: 16,
     ids_per_invalidation_frame: 64,
     max_client_frame_bytes: 9007199254740991,
     max_server_frame_bytes: 65536,
-    client_messages_per_second: 32,
+    client_messages_per_second: 9007199254740991,
     heartbeat_interval_ms: 15000,
     heartbeat_timeout_intervals: 3,
     heartbeat_timeout_close_code: 4408,
@@ -222,7 +222,10 @@ export interface TurnDisplayOp {
  * Closed object: the server sends no property outside this set (additionalProperties: false).
  */
 export interface WsStreamLimits {
-    /** Deployment-tunable. A 65th concurrent subscription answers `too_many_subscriptions`, then close 4401. */
+    /**
+     * Deployment-tunable. Unbounded by default: concurrent subscriptions are not refused for count. A
+     * deployment may retune a lower budget, which answers `too_many_subscriptions` and close 4401 when full.
+     */
     subscriptions_per_connection: number;
     /**
      * Fixed. Maximum `TurnDisplayOp` entries in one `display.ops` frame; more ops become more frames, never a
@@ -252,7 +255,8 @@ export interface WsStreamLimits {
     /** Fixed. The server never emits a larger frame, so a client can size one buffer and keep it. */
     max_server_frame_bytes: number;
     /**
-     * Deployment-tunable. Sustained excess answers `rate_limited`, then close 4429. Mirrors
+     * Deployment-tunable. Unbounded by default: sustained traffic is not refused for rate. A deployment may
+     * retune a lower budget, which answers `rate_limited` and close 4429 on excess. Mirrors
      * `x-websocket.framing.client_messages_per_second`.
      */
     client_messages_per_second: number;

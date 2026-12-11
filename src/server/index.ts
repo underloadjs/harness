@@ -7,7 +7,11 @@
 //     this module never binds a port; only calling the function does.
 //   - `createHarnessRuntime` / `getHarnessRuntime` — the lazy store+catalogue the
 //     @underload/service routes share; the service gateway owns the listener.
-//   - `createHarnessServiceHandler` — endpoint adapter, Origin gate, raw SSE.
+//   - `createHarnessServiceHandler` — endpoint adapter, unrestricted CORS, raw SSE.
+//   - `cors` — the ONE wildcard policy: `CORS_ALLOW_ORIGIN`/`CORS_ALLOW_METHODS`/
+//     `CORS_EXPOSE_HEADERS`, `corsResponseHeaders`, `withCorsHeaders`, `applyCorsHeaders`,
+//     `answerCorsPreflight`, `isCorsPreflight` and the validated header echo. Every origin is
+//     allowed; no reflection, no allowlist, no credentials.
 //   - `createHarnessSseResponse` / `runHarnessSseStream` — the package's ONE SSE writer
 //     (frame contract, preamble, `X-Accel-Buffering`, backpressure, cancel->abort) and the
 //     Node `ServerResponse` bridge over it, so a host streaming harness events from its own
@@ -48,6 +52,7 @@ export * from './protocol';
 export * from './config';
 export * from './environment';
 export * from './package-root';
+export * from './cors';
 export * from './handler';
 export * from './runtime';
 export * from './service';

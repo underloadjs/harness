@@ -287,10 +287,11 @@ src/server/
   start.ts              startHarnessServer: the ONLY listener, created when called; takes the
                         explicit `harness` boot configuration (templates/agents/plugins/tools)
   api.ts                transport-neutral dispatcher: routes, body policy, bootstrap
-  handler.ts            Node adapter: the /v1/harness mount, no header gate, Origin gate +
-                        CORS/preflight for the allowed origins (no credentials, never `*`)
-  service.ts            @underload/service adapter: /v1/harness, Origin gate before runtime,
-                        loader CORS + exposed harness headers, the stream upgrade
+  cors.ts               the ONE unrestricted CORS policy: literal wildcard origin, PNA,
+                        epoch/revision expose, global OPTIONS/preflight, no credentials
+  handler.ts            Node adapter: the /v1/harness mount, wildcard CORS on JSON/errors/SSE
+  service.ts            @underload/service adapter: /v1/harness, wildcard CORS on JSON + raw
+                        SSE, the stream upgrade
   runtime.ts            lazy shared store/catalogue for the discovered service routes, one per
                         database root and guarded by the boot-configuration signature
   persistence.ts        durable database: versioned JSON, atomic write, DTO validation
@@ -3529,12 +3530,9 @@ Only the harness dev server should be listening; anything else on `::1:5180`
 takes `localhost` away from it. The fix is a restart with only one owner — no
 hosts-file, firewall or DNS change is needed.
 
-The proxy rewrites the outgoing `Origin` to the target's own origin (for the
-default target, `http://127.0.0.1:5000`) while `changeOrigin` makes `Host`
-match. That keeps the existing service Origin gate intact for a LAN browser (its
-`http://<LAN-IP>:5181` origin is never forwarded as-is) without widening the
-service's CORS or loopback allowlist. This is Vite-only: `preview:frontend`
-stays loopback-bound.
+The proxy rewrites `Origin`/`Host` for older deployments. That is no longer needed for
+access: the server accepts every origin and emits wildcard CORS. This is Vite-only:
+`preview:frontend` stays loopback-bound.
 
 There is **no authentication**. A LAN device that can reach the Vite port can use
 the UI and therefore drive the unsandboxed harness tools through the proxy; the
@@ -3747,7 +3745,7 @@ cached part in `cached`). A queued task is a turn immediately: `status: 'queued'
 a stable `id` and `index`, and **no `startedAt`** until the server pump begins it,
 so a client can render the backlog before execution. Reads are bounded and lazy:
 `GET /v1/harness/sessions` answers a PAGE of `SessionSummary` rows (`limit` default
-25 and max 100, an opaque `cursor`, plus the `status` and `harness` filters) and
+25 with no practical maximum, an opaque `cursor`, plus the `status` and `harness` filters) and
 `GET /v1/harness/sessions/:id` answers one session's metadata; NEITHER embeds the
 heavy children. Turns, threads, transcripts, recorded events and each display tree
 are their own named, paged routes, so a browser reload — or
@@ -3811,7 +3809,7 @@ were deleted rather than kept behind a flag. See
 | `GET /v1/harness/sessions/:id/commands` | The slash commands this session can run (discovery only — execution is a task submit) |
 | `GET /v1/harness/sessions/:id/records` | The session record store, whole or as a `?since=` delta; read-only, so polling it moves no revision. A delta is a CLOSED object — `{ session_id, revision, store_rev, collections_rev, changes, reset }` — and `reset: true` says your `since` is no longer answerable: the store rewound under that watermark (a session `reset()` takes `store_rev` to 0), or the retained window trimmed past it, or a restore/restart cleared the feed. It is a `200`, not an error, and `changes` still carries what IS retained; the recovery is the snapshot read of this same path, and only that. The per-collection window keys (`oldestAvailableRev` / `droppedEvents`) are not published on either form of this route |
 | `GET /v1/harness/sessions/:id/queue` | The tasks waiting in this session's queue |
-| `POST /v1/harness/sessions/:id/tasks` | Submit a task (`{ input, attachments?, references?, thread_id? }`) or steer a running conversation → `202` **`TaskReceipt`** (see above). Each thread runs its own lane FIFO (cap 100 pending across all lanes, `429`) and continues after a task fails. Omitting `thread_id` opens a new thread; a running `thread_id` steers, or queues a continuation when attachments/an unfinished reference prevent it |
+| `POST /v1/harness/sessions/:id/tasks` | Submit a task (`{ input, attachments?, references?, thread_id? }`) or steer a running conversation → `202` **`TaskReceipt`** (see above). Each thread runs its own lane FIFO (pending count is unbounded across all lanes; no backlog `429`) and continues after a task fails. Omitting `thread_id` opens a new thread; a running `thread_id` steers, or queues a continuation when attachments/an unfinished reference prevent it |
 | `POST /v1/harness/sessions/:id/reset` | Discard a session's conversation state — `{ reset: true, session_id, discarded_turns, discarded_threads, dropped_queued_tasks, revision }`; `409` while a run or queued work is pending. The cleared toolbox is immediately re-seeded (`SessionStore.reset`), so the next `GET .../tools` shows the same rows a brand-new session shows — unlike a restart, which keeps the set the conversation committed |
 | `POST /v1/harness/sessions/:id/cancel` | Optional `{ all?: true }` → the cancel receipt. Default cancels the active run only; `all: true` (the UI Stop button) also drains every queued turn, which stays in `/turns` as a `cancelled` row |
 | `GET /v1/harness/sessions/:id/actions` | The owner questions still waiting for an answer |
@@ -4068,15 +4066,15 @@ unusable body is `502`, and an empty catalogue is `200` with
 
 No request header is required any more: the legacy `X-Harness-Client: ui` gate is GONE
 (`src/server/handler.ts`), and the browser still sends the header as an inert marker.
-Access control is an ORIGIN policy, not authentication — the service gateway applies it to
-REST, and the SAME rule guards the stream handshake (`isStreamOriginAllowed`,
-`src/server/stream/mount.ts`, one definition in `src/engine/shared/origin.ts`). The
-standalone listener applies that same restricted rule itself: it reflects only an allowed
-Origin (same `Host` hostname across ports, loopback, or the https Pages host), exposes
-`X-Harness-Epoch`/`X-Harness-Revision`, answers preflight, and sends no credentials — never
-`*`. A foreign/malformed Origin gets the policy `403` on either mount, so a page on any
-unrelated host cannot read the API; the service mount remains the deployment path for a
-remote dashboard because the standalone listener binds loopback by default.
+There is **no inbound Origin gate**. EVERY origin is allowed on every path and listener
+(`src/server/cors.ts`), including `null`, malformed and repeated Origin headers: actual
+responses carry the literal `Access-Control-Allow-Origin: *`,
+`Access-Control-Allow-Private-Network: true` and the
+`X-Harness-Epoch`/`X-Harness-Revision` expose list, with no `Access-Control-Allow-
+Credentials` and no `Vary: Origin`. Any `OPTIONS` is a 204 preflight answered before
+dispatch; the WebSocket mount accepts every Origin by default. This is trusted-LAN /
+no-auth behaviour by explicit product decision — bind the standalone listener to loopback
+(or a trusted interface) because CORS is not authentication.
 
 ### Live updates (the WebSocket stream)
 
@@ -4861,17 +4859,15 @@ the gate.
 `--tools` (and `/tools` in an interactive CLI session) uses the same runtime
 catalogue and appends `[unconfigured — …]` to an entry that needs a missing key.
 
-**No sandbox.** The standalone server binds to `127.0.0.1` by default and applies a
-restricted CORS layer: it reflects only an allowed Origin (same `Host` hostname across
-ports, loopback, or the https Pages host), exposes `X-Harness-Epoch`/`X-Harness-Revision`,
-and sends no credentials — never `*`; every other Origin gets a policy `403`. It is still a process with
-the server's permissions: `workspace`, `shell`, `write`, and direct tool
-calls can change the host. Do not expose it to a network you do not trust. The
-service host is stricter in transport but not in trust: `0.0.0.0` plus permissive
-CORS, with only the loopback/same-host Origin gate described above. Serving the
-UI at `/harness/` on that LAN bind does not add authentication: anyone who can
-reach the port can use the page and its API, so keep it on a trusted LAN and
-allow the port through the firewall only there.
+**No sandbox.** The standalone server binds to `127.0.0.1` by default and serves
+unrestricted CORS: literal `Access-Control-Allow-Origin: *` with PNA and the
+`X-Harness-Epoch`/`X-Harness-Revision` expose list, no credentials, and a 204 preflight
+for any OPTIONS. It is still a process with the server's permissions: `workspace`,
+`shell`, `write`, and direct tool calls can change the host. Do not expose it to a network
+you do not trust. The service host binds `0.0.0.0` with the same wildcard policy. Serving
+the UI at `/harness/` on that LAN bind does not add authentication: anyone who can reach
+the port can use the page and its API, so keep it on a trusted LAN and allow the port
+through the firewall only there.
 
 `src/frontend/vite.config.ts` no longer aliases `@underload/harness` or stubs
 `node:`: the browser bundle never reaches the package. `yarn dev:frontend` starts
@@ -4985,11 +4981,10 @@ building, which opts into the validated `/harness` mount. Locally open
 `http://localhost:5000/harness/`. The service still binds `0.0.0.0` and logs its
 LAN addresses, so another device on the same router can open
 `http://<LAN-IP>:5000/harness/`; allow TCP port 5000 through the host firewall
-first. The page's API calls are same-origin, so the existing Origin gate applies
-unchanged — a browser origin that is neither the same host nor loopback still
-gets a 403; this feature does not broaden the service's Origin/CORS policy.
-There is **no authentication**: anyone who can reach port 5000 on the LAN can
-create sessions and drive tools, so use this only on a trusted network.
+first. The page's API calls are same-origin, and every origin is allowed with
+wildcard CORS in any case. There is **no authentication**: anyone who can reach port
+5000 on the LAN can create sessions and drive tools, so use this only on a trusted
+network.
 
 `GET /v1/harness` is the canonical bootstrap document:
 
@@ -5006,12 +5001,13 @@ create sessions and drive tools, so use this only on a trusted network.
     "harness_definition_writes": true, "agent_writes": true, "persistent_threads": true
   },
   "limits": {
-    "input_chars": 200000,
-    "pending_tasks": 100, "thread_records": 256, "attachments_per_turn": 4,
-    "attachment_bytes": 4194304, "total_attachment_bytes": 8388608,
-    "result_references": 16, "pending_actions": 10, "steer_records": 64,
-    "created_tools": 32, "tool_result_bytes": 262144,
-    "page_limit_default": 25, "page_limit_max": 100
+    "input_chars": 9007199254740991,
+    "pending_tasks": 9007199254740991, "thread_records": 256,
+    "attachments_per_turn": 9007199254740991,
+    "attachment_bytes": 9007199254740991, "total_attachment_bytes": 9007199254740991,
+    "result_references": 9007199254740991, "pending_actions": 10, "steer_records": 64,
+    "created_tools": 32, "tool_result_bytes": 32768,
+    "page_limit_default": 25, "page_limit_max": 9007199254740991
   },
   "links": {
     "self": "/v1/harness", "health": "/v1/harness/health", "config": "/v1/harness/config",
@@ -5027,7 +5023,8 @@ This document is **constant size** (`ServiceInfo`, `src/shared/harness-api.ts`):
 carries identity (`api_root`, `service`, `api_version`, optional `build_version`,
 `server_time`), the per-process `epoch` every revision and stream cursor is compared
 within, the capability advertisement, the enforced `limits` (the same numbers a refusal
-quotes — 100 pending tasks, 4 attachments per turn, 25/100 page limit), and the link map
+quotes — unbounded queued tasks, unbounded attachments per turn, a 25-row default page with
+no practical maximum), and the link map
 a client follows from there. NO harnesses, agents, tools or sessions are embedded: each is
 its own paged read, so booting costs one small response instead of the whole catalogue.
 
@@ -5562,19 +5559,15 @@ either host, and the legacy `/api` root is not mounted at all: a request to it a
 flag, and so was the `X-Harness-Client: ui` header gate — the service loader installs
 permissive CORS, so a custom header was never an access boundary there.
 
-**Access control is an Origin gate, not authentication.** The service app is built
-with `cors({ origin: '*', allowHeaders: '*' })`, and it listens on `0.0.0.0` by
-default. The harness endpoint therefore rejects a browser request whose `Origin`
-is none of: the request's own host, a loopback hostname (`localhost`,
-`127.0.0.1`, `[::1]`), or an **https `*.github.io`** origin (this package's
-deployed UI — see “GitHub Pages” below). Requests with no `Origin` (curl,
-server-to-server) are allowed. That stops an arbitrary public web page from
-reading transcripts or driving tools **through a browser**, but it does not
-authenticate anyone who can reach the port directly. Combined with unsandboxed
-tools (`shell`, `write`, `toolCreate`), that means: bind the service to a
-trusted network only, and prefer loopback (`host: '127.0.0.1'`) when the port is
-reachable from elsewhere. No global service host/CORS settings are changed by this
-package.
+**CORS is unrestricted; there is no authentication.** The service app is built with
+permissive CORS and listens on `0.0.0.0` by default. The harness adds the literal
+`Access-Control-Allow-Origin: *`, PNA and the epoch/revision expose list to every JSON and
+SSE answer on every path (standalone and service), with no credentials and no Origin
+parsing; the WebSocket accepts every Origin. That is deliberate trusted-LAN behaviour,
+not a security boundary: anyone who can reach the port can read transcripts and drive
+tools. Combined with unsandboxed tools (`shell`, `write`, `toolCreate`), bind the service
+to a trusted network only, and prefer loopback (`host: '127.0.0.1'`) when the port is
+reachable from elsewhere.
 
 **Connecting the UI to the service.** The UI is server-agnostic: nothing about the
 built bundle names a host, and the browser picks its API root at runtime. The ladder,
@@ -5642,10 +5635,8 @@ http://localhost:5180/?apiRoot=http://localhost:5000/v1/harness
 `yarn dev:frontend` (Vite) and `yarn preview:frontend` (built UI) serve on `:5180`
 and proxy `/v1/harness` (REST and the WebSocket upgrade alike) to the service gateway
 on `:5000`, so the explicit `?apiRoot=` above is only needed when bypassing that
-proxy. A loopback Vite origin is allowed by the Origin gate directly; a LAN browser's
-non-loopback origin is not, so the dev proxy stamps the target's origin on its
-server-to-server request (the gate still rejects a foreign origin that reaches the
-service without that proxy). For a LAN browser keep the default relative
+proxy. The server accepts every origin, so the dev proxy's Origin stamping is no longer
+needed for access. For a LAN browser keep the default relative
 `/v1/harness` root; an absolute `?apiRoot=http://<LAN-IP>:5000/...` is a different page
 origin and the runtime gate ignores it — the exceptions are a root that names an entry
 of the compiled Pages chain exactly (see “GitHub Pages” below) and the **saved** server
@@ -5665,11 +5656,11 @@ be changed by a URL a user is tricked into opening. The **saved** server URL is
 trusted for the same reason — it can only have been typed by someone using this app —
 so it may name any host the browser can reach, and it outranks `VITE_HARNESS_API` so
 an operator-built bundle stays re-pointable without a rebuild. What decides whether
-that host answers is the service, not the client: an absolute root must be an origin
-the service's Origin gate accepts and that answers CORS, and an **https** page cannot
-dial a plain-`http` harness at all (the browser blocks the mixed content), so an https
-deployment needs an https (or loopback) server URL. The loopback list is shared
-with the service Origin gate (`src/server/origin.ts`), so "local" has one definition.
+that host answers is the network path and the server itself, not an Origin gate: every
+origin is allowed with wildcard CORS, and an **https** page cannot dial a plain-`http`
+harness at all (the browser blocks the mixed content), so an https deployment needs an
+https (or loopback) server URL. The loopback list is shared with the client's
+runtime-root trust rule (`src/engine/shared/origin.ts`), so "local" has one definition.
 
 **GitHub Pages (`https://underloadjs.github.io/harness/`).** `.github/workflows/ci.yml`
 publishes `src/frontend/dist` to Pages, a host that serves the bundle and **no API**.
@@ -5695,20 +5686,16 @@ provider key saved in this browser on the viewer's own host whenever possible.
 
 What the client cannot do alone:
 
-- **Origin gate** — the service accepts an https `*.github.io` origin
-  (`isPagesOrigin` in `src/engine/shared/origin.ts`); every other public origin is
-  still 403. The same-hostname arm matches the request `Host`, across ports, so a
-  reverse proxy in front of the mount must preserve the browser's `Host` (nginx
-  `proxy_set_header Host $host`, Caddy's default) — a proxy that rewrites it to a
-  loopback name makes the fail-closed gate reject same-origin writes with 403.
-- **CORS / Private Network Access** — the service loader supplies permissive transport
-  CORS (`cors({ origin: '*', allowHeaders: '*' })` plus
-  `Access-Control-Allow-Private-Network: true`), while the harness adapters enforce the
-  restricted Origin policy before runtime work and expose `X-Harness-Epoch`/
-  `X-Harness-Revision`. The standalone listener answers its own CORS/preflight for the
-  same restricted set (reflected origin, no credentials, never `*`). The Pages UI still
-  dials the **service** mount because the standalone `:5181` server binds loopback by
-  default and the deployed chain targets a gateway.
+- **CORS** — the server allows every origin, so any static host (including the
+  deployed `*.github.io` page) can dial it when the network path exists; the
+  remaining blockers are the browser's mixed-content rule (an https page cannot
+  call a plain-http listener) and its own Private Network Access policy, not a
+  server-side gate.
+- **Private Network Access** — every harness response and preflight advertises
+  `Access-Control-Allow-Private-Network: true` and exposes `X-Harness-Epoch`/
+  `X-Harness-Revision`; the browser still applies its own PNA policy. The Pages UI dials
+  the **service** mount because the deployed chain targets a gateway, not because of any
+  server-side origin restriction.
 - **Mixed content** — Pages serves HTTPS while the harness serves plain HTTP.
   Browsers exempt `localhost`/`127.0.0.1`, but Chrome blocks an HTTPS page fetching a
   plain-HTTP LAN address, so the third entry needs relaxed mixed-content blocking or an

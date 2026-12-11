@@ -288,7 +288,7 @@ describe('subscribe registration', () => {
         expect(session.subscriptionCount).toBe(1);
     });
 
-    it('refuses the 65th subscription with too_many_subscriptions and close code 4401', () => {
+    it('refuses a subscription past a deployment-retuned lower budget with too_many_subscriptions and close code 4401', () => {
         const fixture = makeFixture({ limits: { subscriptions_per_connection: 2 } });
         const session = openSession(fixture);
 
@@ -306,6 +306,22 @@ describe('subscribe registration', () => {
                 close_code: 4401
             }
         });
+    });
+
+    it('accepts more than 64 subscriptions at the unbounded default', () => {
+        // The old 64-subscription admission cap is gone: the public default is
+        // `Number.MAX_SAFE_INTEGER`, so a busy pane is never refused for subscription count.
+        const fixture = makeFixture();
+        const session = openSession(fixture);
+
+        for (let index = 0; index < 100; index += 1) {
+            expect(
+                session.subscribe({ subscription_id: `s${index}`, scope: 'global', ids: {}, pace: 'ordered' }).status
+            ).toBe('ok');
+        }
+
+        expect(session.subscriptionCount).toBe(100);
+        expect(fixture.delivered().filter((frame) => frame.type === 'error')).toEqual([]);
     });
 });
 

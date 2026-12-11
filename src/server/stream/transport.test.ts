@@ -118,6 +118,7 @@ const rawConnect = (
         version?: string;
         protocol?: string;
         origin?: string;
+        repeatedOrigin?: string;
         host?: string;
         upgradeHeader?: string;
         connectionHeader?: string;
@@ -134,6 +135,7 @@ const rawConnect = (
     lines.push(`Sec-WebSocket-Version: ${options.version ?? '13'}`);
     if (options.protocol !== undefined) lines.push(`Sec-WebSocket-Protocol: ${options.protocol}`);
     if (options.origin !== undefined) lines.push(`Origin: ${options.origin}`);
+    if (options.repeatedOrigin !== undefined) lines.push(`Origin: ${options.repeatedOrigin}`);
 
     const request = `${lines.join('\r\n')}\r\n\r\n`;
 
@@ -278,44 +280,42 @@ describe('the upgrade handshake', () => {
         socket.destroy();
     });
 
-    it('refuses a foreign Origin with 403, which is a policy refusal and not an auth challenge', async () => {
+    it('accepts an arbitrary public Origin (WS has no origin gate)', async () => {
         const { socket, handshake } = rawConnect({ origin: 'https://evil.example' });
         const response = await handshake;
 
-        expect(response.statusLine).toBe('HTTP/1.1 403 Forbidden');
+        expect(response.statusLine).toBe('HTTP/1.1 101 Switching Protocols');
 
         socket.destroy();
     });
 
-    it('accepts a loopback Origin (the dev UI) and a same-host Origin', async () => {
-        const loopback = rawConnect({ origin: 'http://localhost:5180' });
-        expect((await loopback.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
-        loopback.socket.destroy();
+    it('accepts loopback, same-host and different-LAN origins alike', async () => {
+        const cases = [
+            { origin: 'http://localhost:5180' },
+            { origin: `http://127.0.0.1:${port}` },
+            { origin: 'http://192.168.1.20:8899', host: '192.168.1.20:5181' },
+            { origin: 'http://192.168.1.21:8899', host: '192.168.1.20:5181' }
+        ];
 
-        const sameHost = rawConnect({ origin: `http://127.0.0.1:${port}` });
-        expect((await sameHost.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
-        sameHost.socket.destroy();
+        for (const options of cases) {
+            const { socket, handshake } = rawConnect(options);
+            expect((await handshake).statusLine, options.origin).toBe('HTTP/1.1 101 Switching Protocols');
+            socket.destroy();
+        }
     });
 
-    it('accepts the same hostname on another port and rejects a different LAN host', async () => {
-        // R6/T3: the WS handshake consumes the same shared predicate as REST, so a
-        // dashboard static origin on :8899 may open the stream on :5181 of the same host.
-        const sameHostname = rawConnect({ origin: 'http://192.168.1.20:8899', host: '192.168.1.20:5181' });
-        expect((await sameHostname.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
-        sameHostname.socket.destroy();
+    it('accepts opaque, malformed and repeated Origins without parsing them', async () => {
+        for (const origin of ['null', 'not a url']) {
+            const { socket, handshake } = rawConnect({ origin });
+            expect((await handshake).statusLine, origin).toBe('HTTP/1.1 101 Switching Protocols');
+            socket.destroy();
+        }
 
-        const siblingHost = rawConnect({ origin: 'http://192.168.1.21:8899', host: '192.168.1.20:5181' });
-        expect((await siblingHost.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
-        siblingHost.socket.destroy();
-
-        // Opaque/malformed Origins are denied, not skipped as if the header were absent.
-        const opaque = rawConnect({ origin: 'null' });
-        expect((await opaque.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
-        opaque.socket.destroy();
-
-        const malformed = rawConnect({ origin: 'not a url' });
-        expect((await malformed.handshake).statusLine).toBe('HTTP/1.1 403 Forbidden');
-        malformed.socket.destroy();
+        // Two Origin header lines (a repeated header). Node may hand the mount a joined string
+        // or an array; the default policy reads neither, so the upgrade succeeds either way.
+        const repeated = rawConnect({ origin: 'https://one.example', repeatedOrigin: 'https://two.example' });
+        expect((await repeated.handshake).statusLine).toBe('HTTP/1.1 101 Switching Protocols');
+        repeated.socket.destroy();
     });
 
     it('answers 404 for another path on the same listener, and leaves plain GETs to the REST handler', async () => {
@@ -352,7 +352,7 @@ describe('the upgrade handshake', () => {
             protocol: HARNESS_WS_SUBPROTOCOL,
             epoch: 'aabbccdd',
             at: expect.any(Number),
-            limits: expect.objectContaining({ subscriptions_per_connection: 64, replay_frames: 512 })
+            limits: expect.objectContaining({ subscriptions_per_connection: 9007199254740991, replay_frames: 512 })
         });
         expect(client.protocol).toBe(HARNESS_WS_SUBPROTOCOL);
 

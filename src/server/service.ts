@@ -23,33 +23,15 @@
 // standalone Node adapter (`./handler.ts`, `runHarnessSseStream`) consumes the same
 // function and pipes its body onto a `ServerResponse`.
 //
-// ACCESS CONTROL — read this before exposing the service beyond loopback.
-// The service loader installs permissive CORS (`origin: '*'`, `allowHeaders:
-// '*'`) on every app, so the standalone API's `X-Harness-Client` header is NOT a
-// boundary here: any page can send it. Instead this endpoint rejects a browser
-// request whose `Origin` is not one of the hosts it knows:
-//
-//   - no Origin (curl, server-to-server, same-origin GET)      → allowed
-//   - Origin hostname === the request Host hostname            → allowed,
-//     across ports (a static dashboard on the same LAN host, e.g. :8899, may
-//     call the chat API on :5182; a different LAN/public host stays denied)
-//   - Origin hostname is localhost/127.0.0.1/[::1]             → allowed (dev UI)
-//   - https Origin on the github.io zone                       → allowed (the
-//     deployed Pages UI — see ./frontend/deployment.ts — which has no API on its
-//     own origin and must dial this gateway directly)
-//   - malformed / `null` / non-http(s) / anything else         → 403
-//
-// The predicate itself is ../engine/shared/origin.ts `isRequestOriginAllowed`; the
-// standalone listener (./handler.ts) and the WebSocket handshake
-// (./stream/mount.ts) consume the same one, so REST and WS cannot disagree about a
-// browser origin. This keeps `yarn dev:frontend` (Vite on localhost) able to proxy
-// `/api` to http://127.0.0.1:5000/v1/harness (or point `VITE_HARNESS_API` at it)
-// while a public web page cannot read transcripts or drive tools. It does NOT add
-// authentication: the service still listens on 0.0.0.0 by default, so anyone who
-// can reach the port directly (not through a browser's CORS enforcement) is
-// trusted — the same trust model as the standalone loopback server. Restrict the
-// service's host to 127.0.0.1 in its start options if the port is reachable from
-// untrusted networks.
+// ACCESS CONTROL — every origin is allowed (explicit trusted-LAN/no-auth decision).
+// There is NO inbound Origin gate on this mount and no allowlist: a missing, `null`,
+// malformed or repeated Origin cannot change server access. Every JSON result carries the
+// literal `Access-Control-Allow-Origin: *` plus PNA and the epoch/revision expose list
+// (`./cors.ts`, `withCorsHeaders`), and every raw SSE Response carries the same headers;
+// the service loader's own CORS already uses `origin: '*'`. No `Access-Control-Allow-
+// Credentials` is ever set. This adds no authentication: anyone who can reach the port is
+// trusted regardless of browser CORS enforcement. Bind the service to 127.0.0.1 if the
+// port is reachable from an untrusted network.
 //
 // BODY READING — no byte bound. The service loader's DEFAULT mode calls
 // `context.req.json()` BEFORE this handler exists (see
@@ -92,7 +74,9 @@
 
 import { SERVICE_MOUNT } from './api';
 import type { HarnessApi, HarnessApiEmit, HarnessApiStream } from './api';
-import { isRequestOriginAllowed } from '../engine/shared/origin';
+// The ONE unrestricted CORS policy: literal wildcard origin, PNA and the epoch/revision
+// expose list, merged into every JSON result and every raw SSE Response.
+import { corsResponseHeaders, withCorsHeaders } from './cors';
 import { HARNESS_EPOCH_HEADER, HARNESS_REVISION_HEADER } from '../engine/shared/harness-api';
 import type { HarnessRuntime } from './runtime';
 import { getHarnessRuntime, prepareHarnessKnowledge } from './runtime';
@@ -156,131 +140,6 @@ export type ServiceEndpointHandler = (
     variables?: Record<string, unknown>
 ) => Promise<ServiceEndpointResult>;
 
-// The two policy messages the service mount answers with. Chat's wrapper imports the
-// decision helpers below, so its earlier runtime resolution cannot invent a third wording
-// (V3 F1/F2).
-const CROSS_ORIGIN_REQUEST_MESSAGE = 'Cross-origin requests are not allowed.';
-const CROSS_ORIGIN_UPGRADE_MESSAGE = 'Cross-origin stream upgrades are not allowed.';
-
-// The standalone adapter stamps `Access-Control-Expose-Headers` with exactly these names
-// (handler.ts `CORS_EXPOSE_HEADERS`). The service loader's CORS is `origin: '*'` and names
-// no expose list, so a same-host dashboard could otherwise not READ the harness-stamped
-// epoch/revision headers from a service response (V3 F3). No-Origin callers get no CORS
-// header at all, matching standalone.
-const EXPOSE_HEADERS = `${HARNESS_EPOCH_HEADER}, ${HARNESS_REVISION_HEADER}`;
-
-// The CORS stamp for an allowed request, or undefined for a no/empty-Origin caller. The
-// empty string is treated as absent because that is how every boundary reads an Origin.
-export const serviceExposeHeaders = (origin: string | undefined): Record<string, string> | undefined =>
-    origin === undefined || origin.length === 0
-        ? undefined
-        : { 'Access-Control-Expose-Headers': EXPOSE_HEADERS };
-
-// Merge the dispatcher's contract headers (epoch/revision) over the CORS stamp. Last write
-// wins, so a result that already names a header keeps its value; undefined means "no headers
-// at all", which is what keeps every existing no-Origin result shape byte-identical.
-const mergeServiceHeaders = (
-    base: Record<string, string> | undefined,
-    override: Record<string, string> | undefined
-): Record<string, string> | undefined => {
-    if (base === undefined) return override;
-    if (override === undefined) return base;
-
-    return { ...base, ...override };
-};
-
-// THE REST Origin decision, shared by this adapter and the chat wrapper. Chat resolves its
-// runtime before delegating every DATA route (it composes chat's own catalogue), which is why the policy has
-// to be decidable from the context alone and run FIRST there: a corrupt store must answer a
-// foreign page with the generic policy 403, never a 500 naming an absolute local path
-// (V3 F1). The predicate stays ../engine/shared/origin.ts `isRequestOriginAllowed`, the one
-// definition the standalone listener and the stream handshake also consume.
-//
-// `allowOrigins` is the deployment's own EXACT-origin allowlist (normalized serialized
-// origins; see ../engine/shared/origin.ts). It is optional and additive: a caller that
-// omits it keeps exactly the historical same-host/loopback/Pages policy, and a supplied
-// entry only ever matches full scheme+host+port equality. The chat facade passes its
-// configured dashboard origin here before resolving its runtime (V3 F1 ordering).
-export type ServiceOriginDecision =
-    | { allowed: true; origin: string | undefined }
-    | { allowed: false; result: ServiceEndpointResult };
-
-export const decideServiceOrigin = (
-    context: ServiceEndpointContext,
-    allowOrigins?: readonly string[]
-): ServiceOriginDecision => {
-    const origin = context.req.header('origin');
-    const host = context.req.header('host');
-
-    if (!isRequestOriginAllowed(origin, host, allowOrigins)) {
-        return {
-            allowed: false,
-            result: {
-                status: 403,
-                response: { error: { message: CROSS_ORIGIN_REQUEST_MESSAGE } }
-            }
-        };
-    }
-
-    return { allowed: true, origin };
-};
-
-// THE WebSocket Origin decision, applied BEFORE the root-keyed runtime is resolved. The
-// mount repeats the same predicate when it accepts (stream/mount.ts `policyFor`), but that
-// check is too late at the service seam: resolving a corrupt runtime throws first and
-// `createHarnessServiceUpgrade` would answer 503 with the store path instead of the policy
-// 403 (V3 F2). A repeated Origin header arrives as an array; present-but-not-a-serialized
-// Origin is refused exactly as the mount's policy refuses it. Returns true when this helper
-// wrote the refusal and the caller must stop. A missing/empty Origin stays native-compatible.
-// `allowOrigins` is the same optional EXACT-origin allowlist `decideServiceOrigin` takes, so
-// the REST and upgrade halves of one facade cannot disagree about a configured dashboard.
-export const refuseServiceUpgradeOrigin = (
-    request: IncomingMessage,
-    socket: Duplex,
-    allowOrigins?: readonly string[]
-): boolean => {
-    const origin = request.headers.origin;
-
-    if (origin === undefined || origin === '') return false;
-
-    if (typeof origin !== 'string') {
-        rejectUpgrade(socket, 403, CROSS_ORIGIN_UPGRADE_MESSAGE);
-
-        return true;
-    }
-
-    const host = request.headers.host;
-    const hostHeader = typeof host === 'string' ? host : undefined;
-
-    if (isRequestOriginAllowed(origin, hostHeader, allowOrigins)) return false;
-
-    rejectUpgrade(socket, 403, CROSS_ORIGIN_UPGRADE_MESSAGE);
-
-    return true;
-};
-
-// Same-hostname (ANY port) OR a loopback hostname OR this package's own GitHub
-// Pages UI. THE rule lives in ../engine/shared/origin.ts `isRequestOriginAllowed`;
-// this file deliberately keeps no copy, because the stream handshake and the
-// standalone listener must agree with the service mount about every origin.
-//
-// The same-hostname arm is what lets a deployed static dashboard (same LAN host,
-// another port) call this mount, while a different LAN/public hostname remains a
-// 403. The Pages entry exists because the deployed bundle (`.github/workflows/ci.yml`
-// publishes src/frontend/dist to `https://<user>.github.io/harness/`) has no API on
-// its own origin and therefore dials a loopback or LAN gateway directly
-// (../frontend/deployment.ts). Without it the static deployment could only ever
-// reach the service as a 403: the Origin is neither the gateway's host nor
-// loopback. HTTPS is required — Pages serves the UI over https only, so an
-// `http://…github.io` Origin is a redirect artifact or a spoofed header.
-//
-// This widens the browser-facing gate to same-hostname, loopback and ONE known
-// zone, not to the world: every other public Origin is still 403, and the
-// service's CORS is already `origin: '*'`, so this gate never claimed to stop a
-// non-browser client — it stops an arbitrary web page from reading transcripts.
-// A Pages page is a page the operator deployed, which is the same trust the
-// loopback dev UI already gets.
-
 // THE PACKAGE'S ONE SSE WRITER, published from `@underload/harness/server` (issue 0006).
 // Both in-package adapters consume it — this mount returns it as `{ raw: Response }`, the
 // Node adapter pipes its body onto a `ServerResponse` — so a host writing an SSE endpoint
@@ -307,10 +166,10 @@ export const refuseServiceUpgradeOrigin = (
 // from it is swallowed on purpose: the dispatcher already converts a failed run into a
 // `failed` frame, and anything that reaches here means the writer is gone.
 //
-// `extraHeaders` (V3 F3): the service loader passes a `raw` Response through untouched, so
-// CORS headers a JSON result would receive from `result.headers` must ride on the Response
-// itself. The standalone adapter keeps its gate-stamped headers on the ServerResponse and
-// passes none; the service adapter passes `serviceExposeHeaders(origin)`. The writer's own
+// `extraHeaders`: the service loader passes a `raw` Response through untouched, so CORS
+// headers a JSON result would receive from `result.headers` must ride on the Response
+// itself. The service adapter passes `corsResponseHeaders()` (wildcard origin, PNA, expose);
+// the standalone adapter has them already stamped on the ServerResponse. The writer's own
 // frame contract headers win on collision because they are applied last.
 export const createHarnessSseResponse = (
     start: HarnessApiStream,
@@ -408,9 +267,11 @@ export const createHarnessSseResponse = (
     return new Response(stream, {
         status: 200,
         headers: {
-            // CORS/contract extras first, then the writer's own frame headers, so a caller
-            // cannot silently replace the content-type/backpressure contract.
+            // Caller extras first, then the wildcard policy and the frame headers, so a
+            // host importing this writer directly gets CORS and no caller can replace the
+            // content-type/backpressure contract.
             ...extraHeaders,
+            ...corsResponseHeaders(),
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
             Connection: 'keep-alive',
@@ -580,18 +441,14 @@ export type ServiceUpgradeHandler = (
  */
 export const createHarnessServiceUpgrade = (options: HarnessServiceHandlerOptions = {}): ServiceUpgradeHandler => {
     return (request, socket, head, variables): boolean => {
-        // V3 F2: the policy decision comes before ANY runtime work. A foreign Origin on a
-        // corrupt database used to resolve the store first and answer 503 with the local
-        // path; the shared gate now answers the same generic 403 the REST mount does. This
-        // also keeps the published contract ("false leaves the socket untouched") for a
-        // request that is not this mount's exact stream path.
+        // No origin decision exists here: the upgrade path is unrestricted and the mount
+        // itself accepts every Origin. This also keeps the published contract ("false leaves
+        // the socket untouched") for a request that is not this mount's exact stream path.
         const raw = request.url ?? '/';
         const marker = raw.indexOf('?');
         const pathname = marker === -1 ? raw : raw.slice(0, marker);
 
         if (pathname !== HARNESS_WS_STREAM_PATH) return false;
-
-        if (refuseServiceUpgradeOrigin(request, socket)) return true;
 
         let mount: HarnessStreamMount;
 
@@ -610,27 +467,18 @@ export const createHarnessServiceHandler = (
     options: HarnessServiceHandlerOptions = {}
 ): ServiceEndpointHandler => {
     return async (context, parameters, variables) => {
-        // Access boundary, before any runtime work (and before touching env). The shared
-        // predicate also allows a missing/empty Origin; a malformed/null/foreign value is
-        // the generic policy 403. `decideServiceOrigin` is the same helper the chat wrapper
-        // calls BEFORE its runtime resolution, so the two adapters cannot order differently.
-        const decision = decideServiceOrigin(context);
-
-        if (!decision.allowed) return decision.result;
-
-        const origin = decision.origin;
-        // The service loader's CORS names no expose list, so an allowed cross-origin caller
-        // needs this stamp on EVERY JSON/SSE response to read the harness headers (V3 F3).
-        // No-Origin callers get undefined, keeping their result shape unchanged.
-        const exposeHeaders = serviceExposeHeaders(origin);
-
-        // All JSON answers below share one header merge: the dispatcher's epoch/revision
-        // contract headers override the CORS stamp, and an absent pair stays absent.
-        const reply = (status: number, response: unknown, headers?: Record<string, string>): ServiceEndpointResult => {
-            const merged = mergeServiceHeaders(exposeHeaders, headers);
-
-            return { status, response, ...(merged === undefined ? {} : { headers: merged }) };
-        };
+        // No access decision exists: every Origin (and no Origin) reaches the dispatcher.
+        // The CORS stamp below is on every result regardless of the request's Origin, so a
+        // browser on any origin can read the harness epoch/revision headers (the loader's own
+        // CORS names no expose list). No credentials header is ever added.
+        //
+        // All JSON answers below share one header merge: CORS is always present and wins on
+        // its own names, while the dispatcher's epoch/revision contract headers ride beside it.
+        const reply = (status: number, response: unknown, headers?: Record<string, string>): ServiceEndpointResult => ({
+            status,
+            response,
+            headers: withCorsHeaders(headers)
+        });
 
         const pathname = context.req.path;
 
@@ -744,7 +592,10 @@ export const createHarnessServiceHandler = (
 
         // Raw SSE bypasses the loader's JSON/header wrapping, so the CORS stamp rides on
         // the Response itself; standalone already has it on the ServerResponse pre-dispatch.
-        return { status: 200, raw: createHarnessSseResponse(result.start, context.req.raw?.signal, exposeHeaders) };
+        return {
+            status: 200,
+            raw: createHarnessSseResponse(result.start, context.req.raw?.signal, corsResponseHeaders())
+        };
     };
 };
 

@@ -23,8 +23,8 @@
 //   6. EXECUTION       - global `POST /tools/{id}/executions` vs session-scoped
 //                        `POST /sessions/{id}/tools/{id}/executions`; the gate is advertised on the
 //                        detail read, and a 403 is a policy refusal rather than an absence.
-//   7. ADAPTER         - origin gate, unbounded body reading, loader query forwarding, and the
-//                        epoch/revision headers the contract stamps on every response.
+//   7. ADAPTER         - unrestricted wildcard CORS, unbounded body reading, loader query forwarding,
+//                        and the epoch/revision headers the contract stamps on every response.
 //
 // Determinism: every status, key list, count, and message below is an EXACT value taken from the
 // contract or from the scripted demo's own recorded numbers. Timestamps are never compared to
@@ -110,6 +110,15 @@ import {
 } from './canonical-reads.test-support';
 
 const MOUNT = '/v1/harness';
+
+// Every service JSON result now carries the unrestricted CORS headers. Exact-result assertions
+// spread this constant so the whole header map is still pinned (no reflected origin, no
+// credentials, no Vary).
+const CORS_HEADERS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Private-Network': 'true',
+    'Access-Control-Expose-Headers': 'X-Harness-Epoch, X-Harness-Revision'
+} as const;
 
 const SETTINGS: RunnerSettings = {
     baseURL: 'http://provider.test/v1',
@@ -725,7 +734,7 @@ describe('canonical root and provider document', () => {
         // still under 2 KB. The legacy bootstrap carried every descriptor, every session and every
         // recorded turn of the same state.
         expect(Buffer.byteLength(JSON.stringify(result.body), 'utf8')).toBeLessThan(2_048);
-        expect(result.headers).toEqual({ 'X-Harness-Epoch': runtime.events.epoch });
+        expect(result.headers).toEqual({ ...CORS_HEADERS, 'X-Harness-Epoch': runtime.events.epoch });
     });
 
     it('rejects a verb the root does not declare, naming the one it does', async () => {
@@ -743,7 +752,7 @@ describe('canonical root and provider document', () => {
         expect(await callWithHeaders(runtime, 'GET', `${MOUNT}/health`)).toEqual({
             status: 200,
             body: { ok: true, sessions: 0, epoch: runtime.events.epoch },
-            headers: { 'X-Harness-Epoch': runtime.events.epoch }
+            headers: { ...CORS_HEADERS, 'X-Harness-Epoch': runtime.events.epoch }
         });
 
         await createDemo(runtime);
@@ -783,7 +792,11 @@ describe('canonical root and provider document', () => {
             worker_handshake_ms: 60_000
         });
         expect(before.body.writable_fields).toEqual(['settings.base_url', 'settings.model', 'settings.api_key']);
-        expect(before.headers).toEqual({ 'X-Harness-Epoch': runtime.events.epoch, 'X-Harness-Revision': '0' });
+        expect(before.headers).toEqual({
+            ...CORS_HEADERS,
+            'X-Harness-Epoch': runtime.events.epoch,
+            'X-Harness-Revision': '0'
+        });
 
         const patched = await call(runtime, 'PATCH', `${MOUNT}/config`, { settings: { model: 'next/model' } });
 
@@ -795,7 +808,11 @@ describe('canonical root and provider document', () => {
         const reload = await callWithHeaders(runtime, 'GET', `${MOUNT}/config`);
         expect(reload.body.defaults.model).toBe('next/model');
         expect(reload.body.revision).toBe(1);
-        expect(reload.headers).toEqual({ 'X-Harness-Epoch': runtime.events.epoch, 'X-Harness-Revision': '1' });
+        expect(reload.headers).toEqual({
+            ...CORS_HEADERS,
+            'X-Harness-Epoch': runtime.events.epoch,
+            'X-Harness-Revision': '1'
+        });
 
         // A credential write never echoes the secret back: `defaults` stays key-free.
         const keyed = await call(runtime, 'PATCH', `${MOUNT}/config`, { settings: { api_key: 'client-key' } });
@@ -1194,130 +1211,77 @@ describe('legacy surface is gone', () => {
     });
 });
 
-// The browser access boundary. Unchanged semantics from the old file; only the URLs it is applied
-// to moved.
-describe('service origin gate', () => {
-    it('allows requests with no Origin, same-origin, and loopback origins', async () => {
+// The browser CORS policy: every origin allowed, literal wildcard headers on every result.
+// The former inbound Origin gate is deleted.
+describe('unrestricted service CORS', () => {
+    it('serves no-Origin, arbitrary public, LAN, null and malformed origins alike', async () => {
         const runtime = createRuntime();
 
-        const noOrigin = await callWithHeaders(runtime, 'GET', `${MOUNT}/health`);
-        expect(noOrigin.status).toBe(200);
-
-        const sameOrigin = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-            headers: { origin: 'http://127.0.0.1:5000', host: '127.0.0.1:5000' }
-        });
-        expect(sameOrigin.status).toBe(200);
-
-        const devLoopback = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-            headers: { origin: 'http://localhost:5173', host: '127.0.0.1:5000' }
-        });
-        expect(devLoopback.status).toBe(200);
-    });
-
-    it('rejects a non-loopback cross-origin browser request with 403', async () => {
-        const runtime = createRuntime();
-
-        const hostile = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'https://evil.example', host: '127.0.0.1:5000' }
-        });
-        expect(await jsonOf(hostile)).toEqual({
-            status: 403,
-            body: { error: { message: 'Cross-origin requests are not allowed.' } }
-        });
-
-        // Loopback is allowed by design (dev UI), even on another port. A LAN origin is
-        // allowed only when its HOSTNAME matches the request Host (see the next test).
-        const sameHostDifferentPort = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'http://127.0.0.1:8800', host: '127.0.0.1:5000' }
-        });
-        expect(sameHostDifferentPort.status).toBe(200);
-
-        const lanOrigin = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'http://192.168.1.20:8080', host: '127.0.0.1:5000' }
-        });
-        expect(lanOrigin.status).toBe(403);
-    });
-
-    it('allows the same LAN hostname on another port and rejects a different LAN host', async () => {
-        const runtime = createRuntime();
-
-        // R6/T3: a static dashboard on :8899 calls chat REST on :5181 of the same LAN
-        // host. The shared predicate compares HOSTNAMES, not host:port.
-        const sameHostname = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-            headers: { origin: 'http://192.168.1.20:8899', host: '192.168.1.20:5181' }
-        });
-        expect((await jsonOf(sameHostname)).status).toBe(200);
-
-        const sameHostnameHttps = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-            headers: { origin: 'https://192.168.1.20:8899', host: '192.168.1.20:5181' }
-        });
-        expect((await jsonOf(sameHostnameHttps)).status).toBe(200);
-
-        // A sibling LAN address (and a lookalike suffix) is still a foreign page.
-        const sibling = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'http://192.168.1.21:8899', host: '192.168.1.20:5181' }
-        });
-        expect(await jsonOf(sibling)).toEqual({
-            status: 403,
-            body: { error: { message: 'Cross-origin requests are not allowed.' } }
-        });
-
-        const lookalike = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'http://192.168.1.20.attacker.test:8899', host: '192.168.1.20:5181' }
-        });
-        expect((await jsonOf(lookalike)).status).toBe(403);
-    });
-
-    it('rejects malformed, opaque, and non-http(s) origins at the service mount', async () => {
-        const runtime = createRuntime();
-
-        const rejected = ['null', 'not a url', 'ftp://192.168.1.20:8080', 'file://192.168.1.20'];
-
-        for (const origin of rejected) {
-            const result = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-                headers: { origin, host: '192.168.1.20:5181' }
-            });
-
-            expect(result.status, origin).toBe(403);
-        }
-    });
-
-    it('allows the deployed GitHub Pages UI to dial the service cross-origin', async () => {
-        const runtime = createRuntime();
-
-        const pagesHealth = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-            headers: { origin: 'https://underloadjs.github.io', host: '127.0.0.1:5000' }
-        });
-        expect((await jsonOf(pagesHealth)).status).toBe(200);
-
-        // The LAN host is the chain's last entry, and the root document is the first request the
-        // deployed UI makes.
-        const pagesRoot = await callHandler(runtime, 'GET', MOUNT, {
-            headers: { origin: 'https://underloadjs.github.io', host: '192.168.50.109:5000' }
-        });
-        expect(pagesRoot.status).toBe(200);
-    });
-
-    it('keeps the Pages allowance to an https github.io origin', async () => {
-        const runtime = createRuntime();
-
-        const rejected = [
-            'http://underloadjs.github.io', // Pages serves the UI over https only
-            'https://github.io', // the zone itself is not a Pages site
-            'https://github.io.attacker.test', // label-boundary lookalike
-            'https://underloadjs.github.io.attacker.test', // same, with a subdomain
-            'https://evil.example' // any other public page
+        const origins: Array<string | undefined> = [
+            undefined,
+            'http://127.0.0.1:5000',
+            'http://localhost:5173',
+            'https://evil.example',
+            'http://192.168.1.20:8080',
+            'http://192.168.1.21:8899',
+            'null',
+            'not a url',
+            'ftp://192.168.1.20:8080'
         ];
 
-        for (const origin of rejected) {
-            const result = await callHandler(runtime, 'GET', `${MOUNT}/health`, {
-                headers: { origin, host: '127.0.0.1:5000' }
+        for (const origin of origins) {
+            const result = await callHandler(runtime, 'GET', `${MOUNT}/config`, {
+                headers: {
+                    host: '192.168.1.20:5181',
+                    ...(origin === undefined ? {} : { origin })
+                }
             });
+            const parsed = await jsonOf(result);
 
-            expect(result.status, origin).toBe(403);
+            expect(parsed.status, String(origin)).toBe(200);
+            expect(parsed.headers, String(origin)).toEqual({
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Private-Network': 'true',
+                'Access-Control-Expose-Headers': 'X-Harness-Epoch, X-Harness-Revision',
+                'X-Harness-Epoch': runtime.events.epoch,
+                'X-Harness-Revision': '0'
+            });
         }
     });
+
+    it('keeps the wildcard headers on adapter 400 and dispatcher 404/405 results', async () => {
+        const runtime = createRuntime();
+
+        const upgradePath = await callHandler(runtime, 'GET', `${MOUNT}/stream`, {
+            headers: { origin: 'https://evil.example' }
+        });
+        expect(upgradePath.status).toBe(400);
+        expect(upgradePath.headers).toEqual({
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Private-Network': 'true',
+            'Access-Control-Expose-Headers': 'X-Harness-Epoch, X-Harness-Revision'
+        });
+
+        const missing = await callHandler(runtime, 'GET', `${MOUNT}/not-a-route`, {
+            headers: { origin: 'null' }
+        });
+        expect(missing.status).toBe(404);
+        expect(missing.headers?.['Access-Control-Allow-Origin']).toBe('*');
+
+        const post: ServiceEndpointContext = {
+            req: {
+                path: `${MOUNT}/health`,
+                header: (name) => (name.toLowerCase() === 'origin' ? 'https://evil.example' : undefined),
+                raw: { method: 'POST' }
+            }
+        };
+        const notAllowed = await createHarnessServiceHandler({ runtime })(post, { body: {} });
+        expect(notAllowed.status).toBe(405);
+        expect(notAllowed.headers?.['Access-Control-Allow-Origin']).toBe('*');
+    });
+
 });
+
 // Catalogue reads: paged summaries on the collection routes, the heavy member one named read away.
 //
 // Replaces the old 'preset descriptor tool metadata' block and the old 'GET /tools' listing test.
@@ -1468,6 +1432,25 @@ describe('harness catalogue reads', () => {
             { limit: '2', cursor: first.body.next_cursor as string }
         );
         expect(second.body.items.map((card: any) => card.name)).toEqual(['research', 'workspace']);
+
+        // A limit above the old 100-row cap is no longer a 400: the request is honoured and
+        // returns every available row, with the effective page length echoed in `limit`.
+        const all = await call(runtime, 'GET', HARNESS_ROUTES.harnesses(), {}, { limit: '150' });
+        expect(all.status).toBe(200);
+        expect(all.body.items.map((card: any) => card.name)).toEqual([
+            'general',
+            'instruct',
+            'research',
+            'workspace',
+            'reviewer',
+            'planner',
+            'debugger',
+            'chat',
+            'demo',
+            'flaky'
+        ]);
+        expect(all.body.limit).toBe(10);
+        expect(all.body.next_cursor).toBeNull();
 
         expect(await call(runtime, 'GET', HARNESS_ROUTES.harnesses(), {}, { limit: '0' })).toEqual({
             status: 400,
@@ -2088,6 +2071,7 @@ describe('a zero-harness registry', () => {
             instruction_summary: [{ agent: 'instruct', source: 'catalogue', overridden: false, chars: 132 }]
         });
         expect(created.headers).toEqual({
+            ...CORS_HEADERS,
             'X-Harness-Epoch': runtime.events.epoch,
             'X-Harness-Revision': '1'
         });
@@ -2155,7 +2139,11 @@ describe('canonical sessions', () => {
         expect('messages' in session).toBe(false);
         expect('harnessDefinition' in session).toBe(false);
         // The create response is a receipt: the epoch AND the row revision are both stamped.
-        expect(created.headers).toEqual({ 'X-Harness-Epoch': runtime.events.epoch, 'X-Harness-Revision': String(session.revision) });
+        expect(created.headers).toEqual({
+            ...CORS_HEADERS,
+            'X-Harness-Epoch': runtime.events.epoch,
+            'X-Harness-Revision': String(session.revision)
+        });
 
         const list = await call(runtime, 'GET', HARNESS_ROUTES.sessions());
         expect(list.status).toBe(200);
@@ -2194,7 +2182,13 @@ describe('canonical sessions', () => {
         });
         // A delete receipt is stamped with both contract headers; WHICH revision the hub landed on
         // is the hub's own number, so it is compared to the hub rather than guessed here.
-        expect(Object.keys(removed.headers ?? {}).sort()).toEqual(['X-Harness-Epoch', 'X-Harness-Revision']);
+        expect(Object.keys(removed.headers ?? {}).sort()).toEqual([
+            'Access-Control-Allow-Origin',
+            'Access-Control-Allow-Private-Network',
+            'Access-Control-Expose-Headers',
+            'X-Harness-Epoch',
+            'X-Harness-Revision'
+        ]);
 
         const missing = await call(runtime, 'GET', HARNESS_ROUTES.sessionsBySessionId(session.id));
         expect(missing).toEqual({
@@ -2386,7 +2380,11 @@ describe('canonical sessions', () => {
                     agent_models: { general: 'next/model' }
                 }
             },
-            headers: { 'X-Harness-Epoch': runtime.events.epoch, 'X-Harness-Revision': String(session.revision + 1) }
+            headers: {
+                ...CORS_HEADERS,
+                'X-Harness-Epoch': runtime.events.epoch,
+                'X-Harness-Revision': String(session.revision + 1)
+            }
         });
 
         // A reload reports the change, and no second session was made.
@@ -2668,6 +2666,7 @@ describe('task submit and recorded history', () => {
             stream: `${MOUNT}/stream`
         });
         expect(fresh.headers).toEqual({
+            ...CORS_HEADERS,
             'X-Harness-Epoch': runtime.events.epoch,
             'X-Harness-Revision': String(fresh.body.session_revision)
         });
@@ -4332,6 +4331,7 @@ describe('body policy and reading', () => {
 
         // Every response carries the epoch; every response that has a revision carries it too.
         expect(page.headers).toEqual({
+            ...CORS_HEADERS,
             'X-Harness-Epoch': runtime.events.epoch,
             'X-Harness-Revision': String(body.revision)
         });
@@ -4341,6 +4341,7 @@ describe('body policy and reading', () => {
         });
         const settled = (await jsonOf(receipt)).body;
         expect(receipt.headers).toEqual({
+            ...CORS_HEADERS,
             'X-Harness-Epoch': runtime.events.epoch,
             'X-Harness-Revision': String(settled.session_revision)
         });
@@ -4401,6 +4402,7 @@ describe('harness registry writes over HTTP', () => {
         });
         // A write response is stamped with the definition revision the hub just moved to.
         expect(created.headers).toEqual({
+            ...CORS_HEADERS,
             'X-Harness-Epoch': runtime.events.epoch,
             'X-Harness-Revision': String(created.body.harness.definition_revision)
         });

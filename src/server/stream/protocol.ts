@@ -302,12 +302,17 @@ export const decodeStreamCursor = (cursor: string | undefined): StreamCursor | u
 
 /**
  * Declared bounds for the six `deployment_tunable_within_declared_bounds` numbers, copied from
- * the `WsStreamLimits` property schemas (swagger lines 7102-7207). A `fixed_by_contract` value is
- * never overridable, so a host cannot retune the replay window or the heartbeat cadence.
+ * the `WsStreamLimits` property schemas. A `fixed_by_contract` value is never overridable, so a
+ * host cannot retune the replay window or the heartbeat cadence.
+ *
+ * The two REQUEST-ADMISSION entries (`subscriptions_per_connection`,
+ * `client_messages_per_second`) have no practical ceiling: their maximum is the JSON-safe
+ * unbounded sentinel, matching the generated contract defaults. A deployment may still tune a
+ * lower value, but the service itself never refuses a busy connection for either budget.
  */
 export const HARNESS_WS_TUNABLE_BOUNDS = {
-    subscriptions_per_connection: { min: 1, max: 256 },
-    client_messages_per_second: { min: 1, max: 100 },
+    subscriptions_per_connection: { min: 1, max: Number.MAX_SAFE_INTEGER },
+    client_messages_per_second: { min: 1, max: Number.MAX_SAFE_INTEGER },
     send_queue_frames: { min: 1, max: 4096 },
     send_queue_bytes: { min: 65_536, max: 16_777_216 },
     sustained_stall_ms: { min: 1_000, max: 60_000 },

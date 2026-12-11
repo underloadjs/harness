@@ -9,24 +9,24 @@
 // keeps the epoch, the counters, and the subscriptions consistent between HTTP and WS in one
 // process.
 //
-// ORIGIN POLICY IS NOT AUTHENTICATION. The handshake has no credential (spec `handshake.authentication`:
-// "None"), so this gate is the same browser-origin rule the service's HTTP adapter applies, and it
-// refuses with 403 BEFORE the upgrade: a policy refusal, not an authentication challenge. A client
-// with no `Origin` header (curl, a native app, server-to-server) is not a cross-origin page and
-// passes, exactly like the HTTP rule.
+// ORIGIN POLICY: NONE. Every WebSocket Origin is accepted by default — missing, `null`,
+// malformed and repeated values included — because the product decision is unrestricted
+// trusted-LAN access and the handshake has no credential (spec `handshake.authentication`:
+// "None"). The repo's servers never pass a restrictive policy. `StreamOriginPolicy` remains
+// as an opt-in LIBRARY seam for an embedder that owns its own listener; it is the only way
+// a refusal can still happen, and no chat/harness server sets it.
 //
 // Cross-references:
 //   - ./transport.ts            — the handshake itself (`performUpgrade`)
 //   - ./connection.ts           — the conversation started for an accepted peer
 //   - ./broker.ts               — counters, subscriptions, replay
-//   - ../service.ts             — the same origin gate at the HTTP layer (shared predicate)
-//   - ../handler.ts             — the same gate + CORS on the standalone listener
-//   - ../../engine/shared/origin.ts — the one definition of the inbound request-origin rule
+//   - ../service.ts             — unrestricted CORS + upgrade at the HTTP layer
+//   - ../handler.ts             — unrestricted CORS on the standalone listener
+//   - ../cors.ts                — the actual-response CORS policy
 
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { HARNESS_WS_SUBPROTOCOL } from '../../engine/shared/harness-api';
-import { isRequestOriginAllowed } from '../../engine/shared/origin';
 import type { StreamResourceKind, WsStreamLimits, WsSubscriptionScope, WsRevisionRecord } from '../../engine/shared/harness-stream';
 // T13's shared epoch/revision hub. The stream MUST report the epoch the REST surface reports, and
 // MUST read the same counters a REST read stamps in `X-Harness-Revision`, so the hub — not this
@@ -39,42 +39,39 @@ import { HARNESS_WS_STREAM_PATH } from './protocol';
 import { performUpgrade, rejectUpgrade } from './transport';
 
 /**
- * The stream's browser-origin rule, kept exported for hosts/tests that pin it, but no
- * longer a second implementation: it is the SAME `isRequestOriginAllowed` the service
- * mount (../service.ts) and the standalone listener (../handler.ts) consume. That is
- * what makes a same-hostname/different-port dashboard work on WS exactly as it does on
- * REST, while a foreign host stays a 403. There is no service.ts back-import (which
- * would cycle): service.ts already imports this mount, and the shared module is
- * transport-free, so this stays a leaf dependency.
+ * Optional LIBRARY seam. Default (no policy, or `enabled: false`) is "accept every
+ * handshake": the Origin header is not read for access at all, so `null`, malformed and
+ * repeated values are accepted like any other. An embedder that genuinely needs its OWN
+ * listener policy can supply `allow`; the repo's harness/chat servers never do.
  */
-export const isStreamOriginAllowed = (origin: string, host: string | undefined): boolean =>
-    isRequestOriginAllowed(origin, host);
-
-/** Hosts may widen the gate for their own deployed UI without touching the default rule. */
 export type StreamOriginPolicy = {
+    /** `false` is the default-equivalent explicit spelling; kept for existing embedders. */
     enabled?: boolean;
+    /** Custom predicate. Only consulted when supplied; `true` accepts, anything else refuses. */
     allow?: (origin: string, host: string | undefined) => boolean;
 };
 
 const policyFor = (policy: StreamOriginPolicy | undefined) => (request: IncomingMessage): { ok: true } | { ok: false; status: number; message: string } => {
-    if (policy?.enabled === false) return { ok: true };
+    // No custom predicate means unrestricted, which is the shipped behaviour. Reading an
+    // Origin here (to compare, normalize or reject it) is exactly what the product decision
+    // forbids for the repo's own listeners.
+    if (policy?.enabled === false || policy?.allow === undefined) return { ok: true };
 
     const origin = request.headers.origin;
 
+    // Absent/empty Origin is not a cross-origin page and never consults a custom predicate.
     if (origin === undefined || origin === '') return { ok: true };
 
-    // A repeated header is parsed as an array; it is not a serialized Origin and must
-    // be refused rather than treated as absent (which would skip the policy entirely).
+    // A repeated header arrives as an array; a custom predicate can only receive one string,
+    // so refuse it rather than pretending it was absent. This refusal exists ONLY when an
+    // embedder supplied `allow`; the repo servers accept the repeated header.
     if (typeof origin !== 'string') {
         return { ok: false, status: 403, message: 'Cross-origin stream upgrades are not allowed.' };
     }
 
     const host = request.headers.host;
 
-    // A caller-supplied allow override still wins FIRST, so a host can widen the gate
-    // for its own UI without changing the shared default.
-    if (policy?.allow?.(origin, typeof host === 'string' ? host : undefined) === true) return { ok: true };
-    if (isStreamOriginAllowed(origin, typeof host === 'string' ? host : undefined)) return { ok: true };
+    if (policy.allow(origin, typeof host === 'string' ? host : undefined)) return { ok: true };
 
     return { ok: false, status: 403, message: 'Cross-origin stream upgrades are not allowed.' };
 };

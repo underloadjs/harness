@@ -334,7 +334,25 @@ describe('the open conversation', () => {
         expect(client.closes[0]).toBe(1007);
     });
 
-    it('closes 4401 when the subscription budget is full, after the error frame', async () => {
+    it('accepts more than 32 client messages in one burst at the unbounded default', async () => {
+        // The old default was 32 messages/second with a 4429 close. The public default is now
+        // `Number.MAX_SAFE_INTEGER`, so a burst is answered frame by frame, never rate-refused.
+        const client = await connect();
+
+        for (let index = 0; index < 40; index += 1) client.send({ type: 'ping', at: index });
+
+        expect(await client.until(() => byType(client, 'pong').length === 40)).toBe(true);
+        expect(byType(client, 'pong').map((frame) => (frame as { at: number }).at)).toEqual(
+            Array.from({ length: 40 }, (_, index) => index)
+        );
+        expect(byType(client, 'error')).toEqual([]);
+        expect(client.closes).toEqual([]);
+
+        client.send({ type: 'bye' });
+        await poll(() => client.closes.length > 0);
+    });
+
+    it('closes 4401 when a deployment-retuned subscription budget is full, after the error frame', async () => {
         // These three tests retune the CONTRACT budgets, so they run on their own listener and
         // restore the default mount afterwards (the shared listener belongs to the tests above).
         await withRetunedMount({ limits: { subscriptions_per_connection: 1 } }, async () => {
@@ -360,7 +378,7 @@ describe('the open conversation', () => {
         });
     });
 
-    it('answers rate_limited and closes 4429 when the client floods the connection', async () => {
+    it('answers rate_limited and closes 4429 when a deployment-retuned message budget is exceeded', async () => {
         await withRetunedMount({ limits: { client_messages_per_second: 2 } }, async () => {
             const client = await connect();
 
