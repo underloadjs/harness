@@ -1,4 +1,5 @@
-// Server-side helpers for `POST /v1/harness/sessions/{session_id}/sample` (R4).
+// Server-side helpers for `POST /v1/harness/sessions/{session_id}/sample` (R4) and its
+// streaming form `POST .../sample/stream`.
 //
 // WHAT THE ROUTE IS. `sample` answers ONE question without a side effect: "if this
 // conversation had these extra entries appended, what would the assistant say next?"

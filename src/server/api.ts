@@ -170,7 +170,9 @@ import type {
     RegenerateStreamFrame,
     RegenerateThreadMessageRequest,
     ResetSessionResult,
-    // R4: the no-write sample request and the answer document.
+    // R4: the no-write sample request and the answer document. `SampleStreamFrame` is the
+    // streaming form's frame union (same route, SSE), which the emit channel below carries.
+    SampleStreamFrame,
     SampleThreadRequest,
     SampleThreadResponse,
     ServiceCapabilities,
@@ -442,14 +444,15 @@ export type HarnessApiRequest = {
  * Push a stream item to the client.
  *
  * Two families share this writer: the realtime transport's store frames
- * (`SessionStreamItem` / `SessionViewStreamItem`) and, since W1, the ONE REST route that
- * streams — `POST .../regenerate` emits `RegenerateStreamFrame` objects down the same
+ * (`SessionStreamItem` / `SessionViewStreamItem`) and, since W1, the REST routes that
+ * stream — `POST .../regenerate` emits `RegenerateStreamFrame` objects and, since R4,
+ * `POST .../sample/stream` emits `SampleStreamFrame` objects down the same
  * `createHarnessSseResponse` path (./service.ts). The writer JSON-encodes whatever it is
  * handed, so widening the union is the whole integration; every consumer that only knows
- * the store frames can keep ignoring the extra arm.
+ * the store frames can keep ignoring the extra arms.
  */
 export type HarnessApiEmit = (
-    item: SessionStreamItem | SessionViewStreamItem | RegenerateStreamFrame
+    item: SessionStreamItem | SessionViewStreamItem | RegenerateStreamFrame | SampleStreamFrame
 ) => void | Promise<void>;
 
 /** A stream that has already passed validation (a status line may already be sent). */
@@ -5972,33 +5975,62 @@ export const createHarnessApi = ({
         };
     };
 
-    // R4: THE NO-WRITE SAMPLE ROUTE (`POST /sessions/{session_id}/sample`).
+    // R4: THE NO-WRITE SAMPLE ROUTES (`POST /sessions/{session_id}/sample` JSON and
+    // `POST /sessions/{session_id}/sample/stream` SSE).
     //
-    // It answers the next assistant reply for a request-only transcript: the addressed
+    // They answer the next assistant reply for a request-only transcript: the addressed
     // conversation's COMPLETE current committed history projected by the regenerate
     // preview rules, plus the caller's `messages` appended verbatim. The preview brain is
     // a HISTORY-FREE sibling of the conversation's own agent (`createThreadAgent`, the
     // same seam `postThreadRegenerate` uses above) and the host's preview shaper is applied
     // through the SAME `store.previewTranscriptFor` read, so the chat preload semantics a
-    // normal send and a regeneration already honour also reach this route. The optional
+    // normal send and a regeneration already honour also reach these routes. The optional
     // `model` is regenerate's one-shot model override: it is set on that transient brain
     // only, so the response can name a model while the conversation keeps its own.
     //
-    // THE ONE PROMISE THIS ROUTE MAKES: nothing is written. There is deliberately no turn
+    // THE ONE PROMISE THESE ROUTES MAKE: nothing is written. There is deliberately no turn
     // record, transcript write, display op, journal row, attachment, or revision bump
     // below; the appended entries and the generated answer live only inside this request.
     // That is also why NO live-work / worker-lane refusal applies: a running conversation is
-    // merely a snapshot of committed messages (the route never enters its lane and never
-    // mutates its state), and a worker-lane deployment can answer a model request on the
+    // merely a snapshot of committed messages (the routes never enter its lane and never
+    // mutate its state), and a worker-lane deployment can answer a model request on the
     // coordinator without violating an isolation promise about thread BODIES. The client
     // decides whether to accept the answer; this server forgets it immediately.
     //
-    // Errors are ordinary JSON envelopes, not SSE frames: the response is one answer, and
-    // nothing was written to repaint. `sampleFailureOf` owns the provider status family.
-    const postSessionSample: Handler = async (ctx) => {
-        const record = requireSession(ctx.params.session_id);
-        const body = requireObjectBody<SampleThreadRequest>(await ctx.body());
+    // THE ONLY DIFFERENCE IS DELIVERY. The JSON arm answers one document and reports every
+    // failure as an error envelope (`sampleFailureOf` owns the provider status family). The
+    // stream arm opens SSE only AFTER the same pre-generation assembly succeeded; after the
+    // headers are out a retry emits `reset`, a provider failure emits `error`, an empty
+    // answer emits `error` with `code: 'empty-answer'` (never a `done` with empty content),
+    // and a consumer disconnect aborts the turn silently. No frame carries a revision
+    // because nothing was written to repaint.
+    //
+    // The pre-generation half is `prepareSessionSample` below: ONE function, so the two
+    // routes cannot drift on body validation, source-state refusals, the preview shaper,
+    // or the one-shot model. Each route owns its own `turn()` because the JSON arm ignores
+    // text/retry events while the stream arm maps them onto frames.
 
+    /** What `prepareSessionSample` hands a route: the approved request and the preview brain. */
+    type PreparedSessionSample = {
+        /** The addressed host conversation id (validated, never empty). */
+        threadId: string;
+        /** The shaper-approved request transcript (the `{ stop }` arm never escapes the helper). */
+        transcript: HarnessMessage[];
+        /** The history-free preview brain the route runs `turn()` on. */
+        preview: ReturnType<typeof createThreadAgent>;
+    };
+
+    /**
+     * Everything both sample routes do BEFORE the first provider request: body validation,
+     * source-state refusals, the request-only transcript, the host preview shaper, and the
+     * history-free preview brain.
+     *
+     * A throw here is an ordinary JSON error envelope on BOTH routes (400/404/422/500):
+     * the stream arm calls this before it returns `{kind:'stream'}`, so the headers have not
+     * been sent yet. That is also why the `{ stop }` shaper refusal is a 422 envelope here
+     * and not an error frame, unlike regenerate where the shaper runs after the status line.
+     */
+    const prepareSessionSample = (record: SessionRecord, body: SampleThreadRequest): PreparedSessionSample => {
         requireKnownFields(body, ['thread_id', 'messages', 'model']);
 
         if (typeof body.thread_id !== 'string' || body.thread_id.trim().length === 0) {
@@ -6084,6 +6116,16 @@ export const createHarnessApi = ({
             throw new HttpError(500, messageOf(error));
         }
 
+        return { threadId, transcript: previewRequest.transcript, preview };
+    };
+
+    // THE JSON ARM. Errors are ordinary JSON envelopes, not SSE frames: the response is one
+    // answer, and nothing was written to repaint. `sampleFailureOf` owns the provider family.
+    const postSessionSample: Handler = async (ctx) => {
+        const record = requireSession(ctx.params.session_id);
+        const body = requireObjectBody<SampleThreadRequest>(await ctx.body());
+        const prepared = prepareSessionSample(record, body);
+
         let doneMessage: HarnessAssistantMessage | undefined;
 
         try {
@@ -6091,7 +6133,7 @@ export const createHarnessApi = ({
             // response contract carries only text/reasoning metadata. `turn` THROWS on a
             // failed request (it does not yield `error`), so the catch below is the only
             // failure branch; `retry` needs no handling because there are no deltas to reset.
-            for await (const event of preview.turn({ transcript: previewRequest.transcript, tools: [] })) {
+            for await (const event of prepared.preview.turn({ transcript: prepared.transcript, tools: [] })) {
                 if (event.type === 'done') doneMessage = event.message;
             }
         } catch (error) {
@@ -6113,13 +6155,110 @@ export const createHarnessApi = ({
 
         const response: SampleThreadResponse = {
             session_id: record.id,
-            thread_id: threadId,
+            thread_id: prepared.threadId,
             message: sampleAnswerOf(doneMessage)
         };
 
         // No revision header: a sample changes no counter, and claiming one would tell a
         // watcher something moved when nothing did.
         return json(200, response);
+    };
+
+    // THE STREAM ARM (`SampleStreamFrame`, one `data:` frame each). The pre-generation
+    // assembly above already passed, so from here the status is 200 and every failure is a
+    // frame. The event mapping is the regenerate route's, minus the write: `text` becomes
+    // `delta`, `retry` becomes `reset` (every delta since the last boundary belongs to the
+    // failed attempt), `done` supplies the aggregate, and `reasoning`/`progress` are ignored
+    // — no frame in this union carries them and the done payload carries the whole reasoning.
+    const postSessionSampleStream: Handler = async (ctx) => {
+        const record = requireSession(ctx.params.session_id);
+        const body = requireObjectBody<SampleThreadRequest>(await ctx.body());
+        const prepared = prepareSessionSample(record, body);
+
+        return {
+            kind: 'stream',
+            start: async (emit, signal) => {
+                // The response headers may already be out by the time this runs; an aborted
+                // consumer has nobody to tell and NOTHING may be written.
+                if (signal.aborted) return;
+
+                let doneMessage: HarnessAssistantMessage | undefined;
+
+                try {
+                    // `signal` is the ONLY difference from the JSON arm's turn: a client
+                    // disconnect aborts the provider request instead of streaming into a dead
+                    // socket (the writer's cancel() -> abort wiring feeds it).
+                    for await (const event of prepared.preview.turn({
+                        transcript: prepared.transcript,
+                        tools: [],
+                        signal
+                    })) {
+                        if (signal.aborted) return;
+
+                        if (event.type === 'text') {
+                            await emit({ type: 'delta', delta: event.delta });
+                            continue;
+                        }
+
+                        if (event.type === 'retry') {
+                            // The frame union carries no attempt numbers; `reset` is the whole
+                            // instruction to discard what was painted since the last boundary.
+                            await emit({ type: 'reset' });
+                            continue;
+                        }
+
+                        if (event.type === 'done') {
+                            doneMessage = event.message;
+                            continue;
+                        }
+
+                        // `reasoning` deltas and tool-composition `progress` have no frame in
+                        // this union; ignoring them is deliberate (tools are off, and the done
+                        // payload carries the complete reasoning text).
+                    }
+                } catch (error) {
+                    // A consumer disconnect aborts the turn through `signal`; the run throws an
+                    // abort error, but there is nobody to tell. Every other failure is a frame,
+                    // using the regenerate code vocabulary (provider-failed/context-overflow
+                    // and the engine's own code otherwise).
+                    if (signal.aborted) return;
+
+                    await emit({ type: 'error', error: regenerateErrorOf(error) });
+                    return;
+                }
+
+                if (signal.aborted) return;
+
+                if (doneMessage === undefined) {
+                    await emit({
+                        type: 'error',
+                        error: { message: 'The model completed without producing an answer.', code: 'generation-failed' }
+                    });
+                    return;
+                }
+
+                // An empty answer is an ERROR frame, never a `done` with empty content: the
+                // client's field must not accept "the model said nothing" as the answer, and
+                // the JSON arm refuses the same completion with 422.
+                if (doneMessage.content.trim().length === 0) {
+                    await emit({
+                        type: 'error',
+                        error: { message: 'The model returned an empty answer.', code: 'empty-answer' }
+                    });
+                    return;
+                }
+
+                // The addresses ride on `done` exactly as they ride on the JSON response; the
+                // chat facade folds them into its own `conversation_id`. No revision: this
+                // route wrote nothing, so nothing moved.
+                await emit({
+                    type: 'done',
+                    session_id: record.id,
+                    thread_id: prepared.threadId,
+                    message: sampleAnswerOf(doneMessage)
+                });
+            }
+        };
     };
 
     // ---- turns ------------------------------------------------------------------
@@ -6712,9 +6851,12 @@ export const createHarnessApi = ({
         // W1: the one REST route that streams. The POST is validation-first; the stream
         // arm is created by `postThreadRegenerate` and sent through `createHarnessSseResponse`.
         sessionsBySessionIdThreadsByThreadIdRegenerate: { POST: postThreadRegenerate },
-        // R4: the no-write sample route. JSON request, JSON answer; it creates no turn and
-        // writes no transcript, so it has no stream arm and no revision counter.
+        // R4: the no-write sample routes. The JSON one answers one document and creates no
+        // turn / writes no transcript, so it carries no revision; the `/sample/stream` arm is
+        // the SAME assembly delivered as `SampleStreamFrame` SSE (`prepareSessionSample`). The
+        // dispatcher return path needs nothing new: `kind: 'stream'` is the regenerate arm.
         sessionsBySessionIdSample: { POST: postSessionSample },
+        sessionsBySessionIdSampleStream: { POST: postSessionSampleStream },
         sessionsBySessionIdTurns: { GET: getSessionTurns },
         sessionsBySessionIdTurnsByTurnId: { GET: getSessionTurn },
         sessionsBySessionIdTurnsByTurnIdDisplay: { GET: getSessionTurnDisplay },

@@ -3041,6 +3041,53 @@ paths:
           $ref: '#/components/responses/InternalError'
         '502':
           $ref: '#/components/responses/BadGateway'
+  /v1/harness/sessions/{session_id}/sample/stream:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Threads]
+      operationId: sampleSessionThreadStream
+      summary: Stream the next assistant reply from a request-only transcript
+      description: >-
+        The STREAMING form of `POST .../sample`: the same request-only transcript (the addressed conversation's
+        complete committed history projected by the regenerate preview rules, then the caller's `messages`
+        appended verbatim), the same host preview shaper, the same history-free preview brain, and the same
+        no-tool-loop generation. The only difference is the response: instead of one JSON answer it is
+        `text/event-stream`, one JSON object per `data:` frame, emitted as the model produces text.
+        NOTHING IS WRITTEN, exactly like the JSON route: no turn, no transcript entry, no display op, no journal
+        row, no attachment, and no revision bump. That is why - unlike regenerate - no frame carries a revision.
+        Frames are `{ type: 'delta', delta }` text as it arrives, `{ type: 'reset' }` when an attempt failed and
+        the client must discard the deltas accumulated since the last boundary, `{ type: 'done', session_id,
+        thread_id, message }` once the final attempt completed, and `{ type: 'error', error: { message, code? } }`
+        for a failure that began after the headers were sent. A provider/engine failure emits
+        `code: 'provider-failed'` (or `context-overflow`), an empty generated answer emits `code: 'empty-answer'`
+        (never a `done` with empty content), and a consumer disconnect aborts the generation with NO frame.
+        Every failure BEFORE the stream opens - malformed body, unknown session/conversation, an unreadable
+        transcript, a `{ stop }` preview shaper - is an ordinary JSON error envelope with the status named here,
+        exactly like the JSON sample route.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SampleThreadRequest'
+      responses:
+        '200':
+          description: SSE stream of the preview answer, the reset/done boundaries, or a late error frame.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/SampleStreamFrame'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
   /v1/harness/sessions/{session_id}/turns:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -8687,6 +8734,68 @@ components:
           type: string
         message:
           $ref: '#/components/schemas/SampleThreadAnswer'
+    SampleStreamFrame:
+      description: >-
+        One `data:` frame of the sample SSE response, discriminated by `type`. `delta` text accumulates into the
+        visible preview answer; a `reset` means the previous attempt failed and every delta since the last
+        `done`/`reset` boundary must be discarded; `done` is emitted exactly once, after the final attempt
+        completed, and carries the addresses plus the complete answer a client renders; `error` is terminal and
+        means no answer was produced. Nothing is ever written by this route, so - unlike
+        `RegenerateStreamFrame` - no frame carries a revision.
+      oneOf:
+        - type: object
+          required: [type, delta]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [delta]
+            delta:
+              type: string
+              description: The next fragment of the answer text, in model order.
+        - type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [reset]
+          description: >-
+            A retry boundary. The attempt that just failed is abandoned by the runtime, so a client discards
+            every delta it accumulated for this response and keeps the connection open for the next attempt.
+        - type: object
+          required: [type, session_id, thread_id, message]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [done]
+            session_id:
+              type: string
+            thread_id:
+              type: string
+            message:
+              $ref: '#/components/schemas/SampleThreadAnswer'
+        - type: object
+          required: [type, error]
+          additionalProperties: false
+          properties:
+            type:
+              type: string
+              enum: [error]
+            error:
+              type: object
+              required: [message]
+              additionalProperties: false
+              properties:
+                message:
+                  type: string
+                  description: Human-readable failure; never a stack trace and never a credential.
+                code:
+                  type: string
+                  description: >-
+                    Machine class when one is known: `provider-failed`, `context-overflow`, `empty-answer`, or
+                    another engine class.
     # ---------------------------------------------------------------------
     # Turn records
     # ---------------------------------------------------------------------

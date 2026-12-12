@@ -98,6 +98,7 @@ export const HARNESS_PATH_TEMPLATES = {
     sessionsBySessionIdThreadsByThreadIdTranscriptDocument: '/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document',
     sessionsBySessionIdThreadsByThreadIdRegenerate: '/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate',
     sessionsBySessionIdSample: '/v1/harness/sessions/{session_id}/sample',
+    sessionsBySessionIdSampleStream: '/v1/harness/sessions/{session_id}/sample/stream',
     sessionsBySessionIdTurns: '/v1/harness/sessions/{session_id}/turns',
     sessionsBySessionIdTurnsByTurnId: '/v1/harness/sessions/{session_id}/turns/{turn_id}',
     sessionsBySessionIdTurnsByTurnIdDisplay: '/v1/harness/sessions/{session_id}/turns/{turn_id}/display',
@@ -202,6 +203,8 @@ export const HARNESS_ROUTES = {
     sessionsBySessionIdThreadsByThreadIdRegenerate: (sessionId: string, threadId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/threads/${threadId}/regenerate`,
     /** `/v1/harness/sessions/{session_id}/sample` */
     sessionsBySessionIdSample: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/sample`,
+    /** `/v1/harness/sessions/{session_id}/sample/stream` */
+    sessionsBySessionIdSampleStream: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/sample/stream`,
     /** `/v1/harness/sessions/{session_id}/turns` */
     sessionsBySessionIdTurns: (sessionId: string) => `${HARNESS_API_ROOT}/sessions/${sessionId}/turns`,
     /** `/v1/harness/sessions/{session_id}/turns/{turn_id}` */
@@ -3517,6 +3520,20 @@ export interface SampleThreadResponse {
     thread_id: string;
     message: SampleThreadAnswer;
 }
+
+/**
+ * One `data:` frame of the sample SSE response, discriminated by `type`. `delta` text accumulates into the
+ * visible preview answer; a `reset` means the previous attempt failed and every delta since the last
+ * `done`/`reset` boundary must be discarded; `done` is emitted exactly once, after the final attempt completed,
+ * and carries the addresses plus the complete answer a client renders; `error` is terminal and means no answer
+ * was produced. Nothing is ever written by this route, so - unlike `RegenerateStreamFrame` - no frame carries a
+ * revision.
+ */
+export type SampleStreamFrame = 
+    | { type: "delta"; /** The next fragment of the answer text, in model order. */ delta: string; }
+    | { type: "reset"; }
+    | { type: "done"; session_id: string; thread_id: string; message: SampleThreadAnswer; }
+    | { type: "error"; error: { /** Human-readable failure; never a stack trace and never a credential. */ message: string; /** * Machine class when one is known: `provider-failed`, `context-overflow`, `empty-answer`, or another * engine class. */ code?: string; }; };
 
 /**
  * One attachment WITHOUT its bytes: identity, the prompt marker that positions it, and the size the bytes would

@@ -119,18 +119,25 @@ describe('harness contract root and headers', () => {
 });
 
 describe('harness contract route tables', () => {
-    it('covers all 54 spec paths', () => {
-        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(54);
-        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(54);
+    it('covers all 55 spec paths', () => {
+        expect(Object.keys(HARNESS_PATH_TEMPLATES)).toHaveLength(55);
+        expect(Object.keys(HARNESS_ROUTES)).toHaveLength(55);
         // T6: the session sample (POST an ephemeral, non-persisted sample run) is addressed
-        // on the session's own `sample` child — the one template this feature added, which
-        // is why the count above moved 53 → 54. Pinned here as well as in ./sample.test.ts
-        // so the route table's count and this path cannot drift apart.
+        // on the session's own `sample` child — the first template that feature added (the
+        // count moved 53 → 54 then). R4 streaming added its `sample/stream` sibling, which is
+        // why the count above now reads 55. Pinned here as well as in ./sample.test.ts so the
+        // route table's count and these paths cannot drift apart.
         expect(HARNESS_PATH_TEMPLATES.sessionsBySessionIdSample).toBe(
             '/v1/harness/sessions/{session_id}/sample',
         );
         expect(HARNESS_ROUTES.sessionsBySessionIdSample('ses_1')).toBe(
             '/v1/harness/sessions/ses_1/sample',
+        );
+        expect(HARNESS_PATH_TEMPLATES.sessionsBySessionIdSampleStream).toBe(
+            '/v1/harness/sessions/{session_id}/sample/stream',
+        );
+        expect(HARNESS_ROUTES.sessionsBySessionIdSampleStream('ses_1')).toBe(
+            '/v1/harness/sessions/ses_1/sample/stream',
         );
         // W1: the regenerate operation is a POST on the thread's own message address; its
         // builder takes the same two ids, in the same path order, as every other thread child.

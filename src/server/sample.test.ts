@@ -46,7 +46,7 @@ import type {
     HarnessUsage
 } from '../engine/harness';
 import { HARNESS_PATH_TEMPLATES, HARNESS_ROUTES } from '../engine/shared/harness-api';
-import type { SampleThreadMessage } from '../engine/shared/harness-api';
+import type { SampleStreamFrame, SampleThreadMessage } from '../engine/shared/harness-api';
 import { HarnessError } from '../engine/util';
 import { threadKey } from './api-reads';
 import { createHarnessRegistry, createToolCatalogue, createWebSearchCatalogueEntry } from './harnesses';
@@ -243,6 +243,45 @@ const createSession = async (runtime: HarnessRuntime, messages: HarnessMessage[]
 const sampleCall = (runtime: HarnessRuntime, sessionId: string, body: unknown) =>
     call(runtime, 'POST', HARNESS_ROUTES.sessionsBySessionIdSample(sessionId), body);
 
+// R4 streaming: the SSE arm of the same route. Like regenerate, validation happens before
+// the stream opens, so the dispatcher answers `{kind:'json'}` for every pre-stream refusal
+// and `{kind:'stream'}` only once the request is approved.
+const sampleStreamCall = (runtime: HarnessRuntime, sessionId: string, body: unknown) =>
+    runtime.api({
+        method: 'POST',
+        pathname: HARNESS_ROUTES.sessionsBySessionIdSampleStream(sessionId),
+        mount: '/v1/harness',
+        readBody: async <T>() => body as T
+    });
+
+// Drive one stream arm to completion and collect its frames. The signal is the CONSUMER's
+// (the writer's abort wiring feeds the same controller in production).
+const runStream = async (
+    result: Awaited<ReturnType<typeof sampleStreamCall>>,
+    signal?: AbortSignal
+): Promise<SampleStreamFrame[]> => {
+    if (result.kind !== 'stream') throw new Error('expected the sample route to open a stream');
+
+    const frames: SampleStreamFrame[] = [];
+    const controller = new AbortController();
+
+    await result.start(async (item) => {
+        frames.push(item as SampleStreamFrame);
+    }, signal ?? controller.signal);
+
+    return frames;
+};
+
+// One reusable gate: the abort test parks the scripted transport until the consumer hangs up.
+const gateOf = (): { wait: Promise<void>; release: () => void } => {
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+
+    return { wait, release };
+};
+
 const transcriptOf = async (runtime: HarnessRuntime, sessionId: string): Promise<HarnessMessage[]> => {
     const page = await call(
         runtime,
@@ -341,6 +380,13 @@ describe('sample generated contract', () => {
     it('publishes the exact path template and client builder', () => {
         expect(HARNESS_PATH_TEMPLATES.sessionsBySessionIdSample).toBe('/v1/harness/sessions/{session_id}/sample');
         expect(HARNESS_ROUTES.sessionsBySessionIdSample('session-1')).toBe('/v1/harness/sessions/session-1/sample');
+        // R4 streaming: the sibling SSE template, and it renders like every other session child.
+        expect(HARNESS_PATH_TEMPLATES.sessionsBySessionIdSampleStream).toBe(
+            '/v1/harness/sessions/{session_id}/sample/stream'
+        );
+        expect(HARNESS_ROUTES.sessionsBySessionIdSampleStream('session-1')).toBe(
+            '/v1/harness/sessions/session-1/sample/stream'
+        );
     });
 });
 
@@ -735,5 +781,242 @@ describe('sample endpoint', () => {
         });
         expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
         expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+});
+
+// R4 STREAMING ARM: the same no-write sample, delivered as `SampleStreamFrame` SSE.
+//
+// These tests drive the dispatcher's stream arm directly (the `runStream` helper), exactly
+// like ./regenerate.test.ts: the bytes on the wire are the writer's
+// (`createHarnessSseResponse`), and what is pinned HERE is the frame ordering, the exact
+// frame bodies, the pre-stream JSON refusals, and the no-write invariant after a full run.
+describe('sample stream endpoint', () => {
+    it('streams exact deltas then the done aggregate, and writes nothing', async () => {
+        const usage: HarnessUsage = { input: 1, output: 2, total: 3 };
+        const scripted = scriptedPreset('sample', async function* () {
+            yield { type: 'reasoning', delta: 'streamed thinking' };
+            yield { type: 'text', delta: 'streamed ' };
+            yield { type: 'text', delta: 'answer' };
+            yield { type: 'done', stopReason: 'stop', toolCalls: [], usage };
+        });
+        const runtime = runtimeOf(tempRoot('stream-success'), scripted.preset);
+        const sessionId = await createSession(runtime);
+        const beforeTranscript = await transcriptOf(runtime, sessionId);
+        const beforeRevisions = revisionSnapshot(runtime, sessionId);
+        const beforeThreads = runtime.store.liveSession(sessionId).harness.threads().length;
+
+        const frames = await runStream(
+            await sampleStreamCall(runtime, sessionId, {
+                thread_id: THREAD,
+                messages: [
+                    { role: 'user', content: 'field draft' },
+                    { role: 'assistant', content: 'prior proposed answer' },
+                    { role: 'user', content: '' }
+                ]
+            })
+        );
+
+        // EXACT frame sequence: one delta per text event (reasoning has no frame), then ONE
+        // done with the public addresses and the aggregate. No revision: nothing was written.
+        expect(frames).toEqual([
+            { type: 'delta', delta: 'streamed ' },
+            { type: 'delta', delta: 'answer' },
+            {
+                type: 'done',
+                session_id: sessionId,
+                thread_id: THREAD,
+                message: {
+                    content: 'streamed answer',
+                    reasoning: 'streamed thinking',
+                    model: 'scripted/test',
+                    usage: { input: 1, output: 2, total: 3 }
+                }
+            }
+        ]);
+
+        // The provider request is the projected committed history plus the appended entries,
+        // byte for byte what the JSON arm sends for the same inputs.
+        expect(scripted.requests).toEqual([
+            {
+                model: 'scripted/test',
+                messages: [
+                    { role: 'system', content: 'sys' },
+                    { role: 'user', content: 'question one' },
+                    { role: 'assistant', content: 'old answer one' },
+                    { role: 'user', content: 'field draft' },
+                    { role: 'assistant', content: 'prior proposed answer' },
+                    { role: 'user', content: '' }
+                ] as HarnessMessage[],
+                tools: []
+            }
+        ]);
+
+        // NO-WRITE INVARIANT, asserted AFTER the stream completed.
+        expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
+        expect(runtime.store.liveSession(sessionId).harness.threads().length).toBe(beforeThreads);
+        expect(runtime.store.liveSession(sessionId).turns).toEqual([]);
+        expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+
+    it('emits reset at a retry boundary and done with the final attempt only', async () => {
+        const scripted = scriptedPreset('sample', async function* (_request, attempt) {
+            if (attempt === 0) {
+                yield { type: 'text', delta: 'partial ' };
+                yield { type: 'error', message: 'temporary failure' };
+                return;
+            }
+
+            yield { type: 'text', delta: 'final answer' };
+            yield { type: 'done', stopReason: 'stop', toolCalls: [] };
+        });
+        const runtime = runtimeOf(tempRoot('stream-retry'), scripted.preset);
+        const sessionId = await createSession(runtime);
+
+        const frames = await runStream(await sampleStreamCall(runtime, sessionId, { thread_id: THREAD, messages: [] }));
+
+        expect(frames).toEqual([
+            { type: 'delta', delta: 'partial ' },
+            { type: 'reset' },
+            { type: 'delta', delta: 'final answer' },
+            {
+                type: 'done',
+                session_id: sessionId,
+                thread_id: THREAD,
+                message: { content: 'final answer', model: 'scripted/test' }
+            }
+        ]);
+        // The engine retried exactly once; the failed attempt's text is not the aggregate.
+        expect(scripted.requests).toHaveLength(2);
+    });
+
+    it('emits an empty-answer error frame instead of a done with empty content', async () => {
+        const scripted = scriptedPreset('sample', respond(['   ']));
+        const runtime = runtimeOf(tempRoot('stream-empty'), scripted.preset);
+        const sessionId = await createSession(runtime);
+        const beforeTranscript = await transcriptOf(runtime, sessionId);
+        const beforeRevisions = revisionSnapshot(runtime, sessionId);
+
+        const frames = await runStream(await sampleStreamCall(runtime, sessionId, { thread_id: THREAD, messages: [] }));
+
+        // The whitespace text still streamed; the terminal frame refuses it as an answer.
+        expect(frames).toEqual([
+            { type: 'delta', delta: '   ' },
+            {
+                type: 'error',
+                error: { message: 'The model returned an empty answer.', code: 'empty-answer' }
+            }
+        ]);
+        expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
+        expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+
+    it('emits a provider-failed error frame and writes nothing', async () => {
+        const scripted = scriptedPreset('sample', fail('provider refused the request', 'provider-rejected'));
+        const runtime = runtimeOf(tempRoot('stream-provider-failure'), scripted.preset);
+        const sessionId = await createSession(runtime);
+        const beforeTranscript = await transcriptOf(runtime, sessionId);
+        const beforeRevisions = revisionSnapshot(runtime, sessionId);
+
+        const frames = await runStream(await sampleStreamCall(runtime, sessionId, { thread_id: THREAD, messages: [] }));
+
+        expect(frames).toEqual([
+            {
+                type: 'error',
+                error: { message: 'provider refused the request', code: 'provider-failed' }
+            }
+        ]);
+        expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
+        expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+
+    it('aborts silently on a consumer disconnect and leaves everything unchanged', async () => {
+        const gate = gateOf();
+        const scripted = scriptedPreset('sample', async function* (request) {
+            yield { type: 'text', delta: 'partial' };
+            await gate.wait;
+
+            // Once the consumer is gone the run is cancelled by its signal; throwing an abort
+            // is what a transport that honours the signal does, and the route must swallow it.
+            if (request.signal?.aborted === true) throw new DOMException('aborted', 'AbortError');
+
+            yield { type: 'done', stopReason: 'stop', toolCalls: [] };
+        });
+        const runtime = runtimeOf(tempRoot('stream-abort'), scripted.preset);
+        const sessionId = await createSession(runtime);
+        const beforeTranscript = await transcriptOf(runtime, sessionId);
+        const beforeRevisions = revisionSnapshot(runtime, sessionId);
+        const controller = new AbortController();
+        const result = await sampleStreamCall(runtime, sessionId, { thread_id: THREAD, messages: [] });
+
+        if (result.kind !== 'stream') throw new Error('expected a stream');
+
+        const frames: SampleStreamFrame[] = [];
+
+        await result.start(async (item) => {
+            frames.push(item as SampleStreamFrame);
+
+            if ((item as SampleStreamFrame).type === 'delta') {
+                controller.abort();
+                gate.release();
+            }
+        }, controller.signal);
+
+        // No error frame and no done: a disconnect is not a failure to report, and the client
+        // keeps whatever text it already painted.
+        expect(frames).toEqual([{ type: 'delta', delta: 'partial' }]);
+        expect(await transcriptOf(runtime, sessionId)).toEqual(beforeTranscript);
+        expect(revisionSnapshot(runtime, sessionId)).toEqual(beforeRevisions);
+    });
+
+    it('keeps every pre-stream refusal an ordinary JSON envelope', async () => {
+        const scripted = scriptedPreset('sample', respond(['never requested']));
+        const runtime = runtimeOf(tempRoot('stream-pre-stream'), scripted.preset);
+        const sessionId = await createSession(runtime);
+
+        // Narrow once per refusal: the dispatcher's JSON arm also carries the epoch header,
+        // which is not this route's contract under test.
+        const jsonOf = async (result: Awaited<ReturnType<typeof sampleStreamCall>>) => {
+            if (result.kind !== 'json') throw new Error('expected a pre-stream JSON refusal');
+
+            return { status: result.status, body: result.body };
+        };
+
+        // Malformed nested body: the JSON arm's exact 400 sentence, and no stream is opened.
+        expect(
+            await jsonOf(
+                await sampleStreamCall(runtime, sessionId, {
+                    thread_id: THREAD,
+                    messages: [{ role: 'system', content: 'trusted?' }]
+                })
+            )
+        ).toEqual({
+            status: 400,
+            body: { error: { message: '"messages[0].role" must be "user" or "assistant".' } }
+        });
+
+        // Unknown conversation.
+        expect(
+            await jsonOf(await sampleStreamCall(runtime, sessionId, { thread_id: 'missing', messages: [] }))
+        ).toEqual({
+            status: 404,
+            body: { error: { message: `Unknown thread "missing" in session "${sessionId}".` } }
+        });
+        expect(scripted.requests).toEqual([]);
+
+        // The shaper runs BEFORE the stream opens on this route, so `{ stop }` is a 422
+        // envelope (not an error frame), and the provider is never asked.
+        const stopping = scriptedPreset('sample', respond(['never requested']), {
+            previewTranscript: () => ({ stop: 'The selected preload source is missing.' })
+        });
+        const stopRuntime = runtimeOf(tempRoot('stream-shaper-stop'), stopping.preset);
+        const stopSession = await createSession(stopRuntime);
+
+        expect(
+            await jsonOf(await sampleStreamCall(stopRuntime, stopSession, { thread_id: THREAD, messages: [] }))
+        ).toEqual({
+            status: 422,
+            body: { error: { message: 'The selected preload source is missing.' } }
+        });
+        expect(stopping.requests).toEqual([]);
     });
 });
