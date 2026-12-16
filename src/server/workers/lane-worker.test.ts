@@ -913,18 +913,32 @@ describe('worker mode: a stopped conversation resumes IN PLACE', () => {
 
         // The requeued row really runs ON A LANE (role == the conversation), which is the only
         // way this assertion distinguishes worker mode from a silent inline fallback.
+        //
+        // The watch is settlement-bounded, the same idiom the concurrency test above uses at
+        // `overlapped` (:327-350): `busy` is only set after a lane's handshake lands
+        // (./lane-host.ts:869-886), so on a starved machine a fixed 400 x 20 ms budget
+        // expired at 8 s before the cold lane even reported busy, even while the turn was
+        // still running and settled `done` afterwards. The predicate is untouched; only the
+        // arbitrary sample cap is replaced by the end of the run (`settle` itself is bounded
+        // at 90 s, and the 5000-sample loop cap is just a hang guard).
         const lanes = await hostReady(store);
         let sawLaneRun = false;
+        let turnSettled = false;
 
-        for (let attempt = 0; attempt < 400 && !sawLaneRun; attempt += 1) {
-            sawLaneRun = lanes.lanes().some((lane) => lane.role === target && lane.busy);
+        const watching = (async (): Promise<void> => {
+            for (let sample = 0; sample < 5000 && !sawLaneRun && !turnSettled; sample += 1) {
+                sawLaneRun = lanes.lanes().some((lane) => lane.role === target && lane.busy);
 
-            if (!sawLaneRun) await sleep(20);
-        }
-
-        expect(sawLaneRun).toBe(true);
+                if (!sawLaneRun) await sleep(20);
+            }
+        })();
 
         const settled = await settle(store, session.id, submit.turn.id);
+
+        turnSettled = true;
+        await watching;
+
+        expect(sawLaneRun).toBe(true);
 
         expect(settled.status).toBe('done');
 

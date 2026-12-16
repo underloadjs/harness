@@ -12,16 +12,25 @@ const BASE_URL = 'http://localhost:8800/providers/private/v1';
 const MODEL = 'local/basalt';
 
 // This is the only test in the package that talks to a real server, and the point
-// of it is the SERVER's behaviour (a stubbed transport cannot 500 on us). Skip
-// when nothing is listening so the suite stays runnable offline; run it against a
-// live endpoint to confirm the wire guard actually clears the failure.
-const providerUp = await fetch(`${BASE_URL}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 })
-})
-    .then((response) => response.ok)
-    .catch(() => false);
+// of it is the SERVER's behaviour (a stubbed transport cannot 500 on us). It is a
+// NON-DEFAULT live check: the committed suite must stay offline and deterministic,
+// so nothing is dialled unless the operator opts in with
+// `UNDERLOAD_HARNESS_LIVE=1`. When opted in, the readiness probe is still bounded by
+// an AbortSignal (a dev service on 8800 can accept connections without answering;
+// the old unbounded module-top-level fetch hung collection outside testTimeout).
+// Run `UNDERLOAD_HARNESS_LIVE=1 yarn vitest run src/engine/transport/openai.poison.live.test.ts`
+// against a live endpoint to confirm the wire guard actually clears the failure.
+const liveOptIn = process.env.UNDERLOAD_HARNESS_LIVE === '1';
+const providerUp = liveOptIn
+    ? await fetch(`${BASE_URL}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 }),
+          signal: AbortSignal.timeout(5_000)
+      })
+          .then((response) => response.ok)
+          .catch(() => false)
+    : false;
 
 // The 32,450-character unterminated string from journal line 86565, verbatim shape.
 const POISON = '{"command":"echo ' + '0123456789'.repeat(3244);
