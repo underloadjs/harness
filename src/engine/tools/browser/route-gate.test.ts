@@ -30,6 +30,7 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { probeModeBlocksFileRead } from '../files/fs-capabilities.test-support';
 import {
     PLAYWRIGHT_INSTALL_MESSAGE,
     assertFileSourceReadable,
@@ -574,9 +575,11 @@ describe('the file preflight (R4)', () => {
         }
     });
 
-    // `chmod 000` denies the open only as a non-root POSIX user; on Windows or as root the
-    // kernel still reads it. The EACCES classifier is pinned exactly above, independently, so
-    // this real-door case is the one environment-dependent leg.
+    // `chmod 000` denies the open only as a non-root POSIX user on a mount whose mode bits
+    // bind; on Windows, as root, or on a permission-ignoring mount (the repo's fuseblk Temp
+    // reports 0777 for every chmod) the kernel still reads it. The EACCES classifier is
+    // pinned exactly above, independently, so this real-door case is the one
+    // environment-dependent leg; probe the actual `access(R_OK)` denial before asserting it.
     it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
         'refuses an unreadable file with the same sentence',
         async () => {
@@ -584,10 +587,14 @@ describe('the file preflight (R4)', () => {
 
             const unreadable = join(PREFLIGHT_DIRECTORY, 'unreadable.html');
 
-            await writeFile(unreadable, '<p>secret</p>', 'utf8');
-            await chmod(unreadable, 0o000);
-
             try {
+                // Capability probe: only on a host whose 0000 file really fails R_OK is
+                // there an unreadable fixture to refuse; skip just this leg elsewhere.
+                if (!(await probeModeBlocksFileRead(PREFLIGHT_DIRECTORY))) return;
+
+                await writeFile(unreadable, '<p>secret</p>', 'utf8');
+                await chmod(unreadable, 0o000);
+
                 await expect(assertFileSourceReadable('browser', unreadable)).rejects.toThrow(
                     `browser "file" is not readable: ${unreadable}`
                 );

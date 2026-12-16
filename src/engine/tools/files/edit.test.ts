@@ -64,11 +64,15 @@ import { toolParameterKey } from '../../core';
 import { HarnessError } from '../../util';
 import { STAGING_MARKER } from './atomic-publish';
 import { edit, FILE_EDIT_ERROR_CODES, FILE_EDIT_MAX_BYTES, FILE_EDIT_METADATA } from './edit.tool';
+import { probeModeBits } from './fs-capabilities.test-support';
 import { write } from './write.tool';
 
 const TEMP_ROOT = fileURLToPath(new URL('../../../../../../Temp', import.meta.url));
 
 let workdir: string;
+// Probed on the real fixture mount: chmod mode bits are not stored on Windows or on
+// permission-ignoring FUSE/NTFS mounts (the repo's fuseblk Temp reports 0777 always).
+let modeBitsBind = false;
 
 const seed = async (name: string, content: string): Promise<string> => {
     const path = join(workdir, name);
@@ -127,6 +131,7 @@ const expectBinaryRefusal = async (
 beforeAll(async () => {
     await mkdir(TEMP_ROOT, { recursive: true });
     workdir = await mkdtemp(join(TEMP_ROOT, 'harness-file-edit-'));
+    modeBitsBind = await probeModeBits(workdir);
 });
 
 afterAll(async () => {
@@ -700,7 +705,11 @@ describe('edit', () => {
         // A NUL is valid UTF-8, so the decoder would have accepted it — but `read` calls
         // the file binary and `write` will not create it, so an edit that accepted one was
         // rewriting a file no other tool in this package can open again.
-        const path = await seedBytes('encoding/nul.txt', '41 00 41 0a');
+        //
+        // Fixture name is deliberate: `nul.txt` is a reserved DOS device name, which
+        // ntfs-3g and Windows reject with EINVAL before the NUL-byte content can be written;
+        // `nul-byte.txt` names the same test shape on every filesystem.
+        const path = await seedBytes('encoding/nul-byte.txt', '41 00 41 0a');
 
         await expectBinaryRefusal(
             () => edit([{ path, oldString: 'A', newString: 'B' }]),
@@ -1138,9 +1147,11 @@ describe('edit - the publish (C2, M3)', () => {
         await chmod(path, 0o755);
 
         const before = await stat(path);
-        // The mode worth preserving, asserted before the call so a platform that models chmod
-        // loosely (Windows) fails the fixture rather than silently passing it.
-        if (process.platform !== 'win32') expect(before.mode & 0o7777).toBe(0o755);
+        // The mode worth preserving, asserted before the call only when this mount stores
+        // mode bits; Windows and mode-ignoring mounts (the repo's fuseblk Temp) cannot
+        // construct the 0755 fixture, so only the mode claims are guarded while the
+        // inode/rename/size assertions below still run everywhere.
+        if (modeBitsBind) expect(before.mode & 0o7777).toBe(0o755);
 
         await expect(edit([{ path, oldString: 'one', newString: 'ONE' }])).resolves.toEqual([
             { path, replacements: 1, bytes: Buffer.byteLength('#!/bin/sh\nONE\n', 'utf8') }
@@ -1154,7 +1165,7 @@ describe('edit - the publish (C2, M3)', () => {
         expect(after.size).toBe(Buffer.byteLength('#!/bin/sh\nONE\n', 'utf8'));
         // The rename swaps the inode, so the mode has to travel with it: a 0755 script that
         // came back 0644 would silently stop being executable.
-        expect(after.mode & 0o7777).toBe(before.mode & 0o7777);
+        if (modeBitsBind) expect(after.mode & 0o7777).toBe(before.mode & 0o7777);
         // No staging sibling survives the success.
         await expect(stagingEntries(dir)).resolves.toEqual([]);
         await expect(readTextFile(path, 'utf8')).resolves.toBe('#!/bin/sh\nONE\n');
@@ -1337,7 +1348,9 @@ describe('edit - the publish (C2, M3)', () => {
         await expect(readTextFile(path, 'utf8')).resolves.toBe('ONE\n');
 
         const after = await stat(path);
-        if (process.platform !== 'win32') expect(after.mode & 0o777).toBe(0o444);
+        // Mode preservation is asserted only where chmod bits bind; the edit result and
+        // content above remain the portable assertions on a mode-ignoring mount.
+        if (modeBitsBind) expect(after.mode & 0o777).toBe(0o444);
     });
 
     it('refuses a file it cannot read, with the permission code and the target as data', async () => {

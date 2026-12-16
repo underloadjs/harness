@@ -52,15 +52,20 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toolParameterKey } from '../../core';
 import { HarnessError } from '../../util';
+import { probeModeBits } from './fs-capabilities.test-support';
 import { write, FILE_WRITE_ERROR_CODES, WRITE_METADATA } from './write.tool';
 
 const TEMP_ROOT = fileURLToPath(new URL('../../../../../../Temp', import.meta.url));
 
 let workdir: string;
+// Probed on the real fixture mount: chmod mode bits are not stored on Windows or on
+// permission-ignoring FUSE/NTFS mounts (the repo's fuseblk Temp reports 0777 always).
+let modeBitsBind = false;
 
 beforeAll(async () => {
     await mkdir(TEMP_ROOT, { recursive: true });
     workdir = await mkdtemp(join(TEMP_ROOT, 'harness-file-write-'));
+    modeBitsBind = await probeModeBits(workdir);
 });
 
 afterAll(async () => {
@@ -261,16 +266,18 @@ describe('write', () => {
         const before = (await stat(target)).mode & 0o7777;
 
         // The contract is "unchanged by the write", and it has to be checked against a
-        // mode that is worth losing: on POSIX that is the 0755 just set (Windows chmod
-        // only models the read-only flag, so it asserts the equality alone).
-        if (process.platform !== 'win32') expect(before).toBe(0o755);
+        // mode that is worth losing: only where chmod mode bits actually bind is the
+        // 0755 premise and the mode-equality claim meaningful (Windows and the repo's
+        // mode-ignoring fuseblk Temp report 0777 for every chmod). The write receipt and
+        // isFile assertions remain portable and still run on those mounts.
+        if (modeBitsBind) expect(before).toBe(0o755);
 
         await expect(write([{ path: target, content: '#!/bin/sh\n# v2\n' }])).resolves.toEqual([
             { path: target, bytes: 15 }
         ]);
 
         const after = await stat(target);
-        expect(after.mode & 0o7777).toBe(before);
+        if (modeBitsBind) expect(after.mode & 0o7777).toBe(before);
         expect(after.isFile()).toBe(true);
     });
 
@@ -897,7 +904,9 @@ describe('write - the published refusals and disclosures (L5, L6, M9, M11, H6)',
         const after = await stat(path);
         expect(after.isFile()).toBe(true);
         expect(after.size).toBe(8);
-        if (process.platform !== 'win32') expect(after.mode & 0o777).toBe(0);
+        // Mode preservation is asserted only where chmod bits bind; the replacement and
+        // content assertions above remain the portable half on a mode-ignoring mount.
+        if (modeBitsBind) expect(after.mode & 0o777).toBe(0);
     });
 
     it('refuses an unknown field by name instead of ignoring it', async () => {
