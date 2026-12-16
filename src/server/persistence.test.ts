@@ -44,9 +44,8 @@ import {
     readHarnessDatabase,
     repairInterruptedToolCalls
 } from './persistence';
-import { createHarnessRuntime } from './runtime';
+import { createHarnessRuntime as createUntrackedHarnessRuntime, getHarnessRuntime as getUntrackedHarnessRuntime, setHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
-import { getHarnessRuntime, setHarnessRuntime } from './runtime';
 // v2 layout readers shared with every suite that inspects persisted bytes.
 import {
     harnessIndexFileOf,
@@ -91,6 +90,26 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Every store this suite builds, so `afterAll` can close its journal append fd BEFORE
+// deleting the scratch roots. On the repo's ntfs-3g Temp mount an unlinked-but-open
+// journal becomes a `.fuse_hidden` entry that `fs.rmSync(..., { recursive: true })`
+// cannot remove (Node's recursive rm spins on the ENOTEMPTY/FUSE mismatch); closing the
+// fd first makes the cleanup identical to a capable filesystem.
+const runtimeStores: SessionStore[] = [];
+const trackStore = <TStore extends SessionStore>(store: TStore): TStore => {
+    if (!runtimeStores.includes(store)) runtimeStores.push(store);
+    return store;
+};
+const createHarnessRuntime = (...args: Parameters<typeof createUntrackedHarnessRuntime>): HarnessRuntime => {
+    const runtime = createUntrackedHarnessRuntime(...args);
+    trackStore(runtime.store);
+    return runtime;
+};
+const getHarnessRuntime = (...args: Parameters<typeof getUntrackedHarnessRuntime>): HarnessRuntime => {
+    const runtime = getUntrackedHarnessRuntime(...args);
+    trackStore(runtime.store);
+    return runtime;
+};
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-persistence-${label}-`));
     roots.push(root);
@@ -98,6 +117,9 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    // Close every journal fd first (see `runtimeStores`): a store that was never
+    // explicitly disposed otherwise leaves the file unlinked-but-open on this mount.
+    for (const store of runtimeStores) store.dispose();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -1774,9 +1796,11 @@ describe('T5 durable harness deletion', () => {
         fs.writeFileSync(blocker, 'not a directory', 'utf8');
 
         const registry = createHarnessRegistry();
-        const store = new SessionStore(SETTINGS, registry, undefined, {
-            persistence: new HarnessPersistence(path.join(blocker, 'nested'))
-        });
+        const store = trackStore(
+            new SessionStore(SETTINGS, registry, undefined, {
+                persistence: new HarnessPersistence(path.join(blocker, 'nested'))
+            })
+        );
 
         return { store, registry };
     };

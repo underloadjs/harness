@@ -74,6 +74,15 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Every store this suite builds, so `afterAll` can close its journal fd BEFORE deleting
+// the scratch roots. On the repo's ntfs-3g Temp mount an unlinked-but-open journal file
+// becomes a `.fuse_hidden` entry that `fs.rmSync({ recursive: true })` spins on; disposing
+// the store first makes cleanup identical to a capable filesystem.
+const stores: SessionStore[] = [];
+const trackStore = <TStore extends SessionStore>(store: TStore): TStore => {
+    if (!stores.includes(store)) stores.push(store);
+    return store;
+};
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-references-${label}-`));
     roots.push(root);
@@ -81,6 +90,7 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const store of stores) store.dispose();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -297,11 +307,13 @@ const teamPreset = (
     );
 
 const createStore = (presets: HarnessPreset[], persistence?: HarnessPersistence): SessionStore =>
-    new SessionStore(
-        DEFAULTS,
-        createHarnessRegistry(presets),
-        undefined,
-        persistence === undefined ? {} : { persistence }
+    trackStore(
+        new SessionStore(
+            DEFAULTS,
+            createHarnessRegistry(presets),
+            undefined,
+            persistence === undefined ? {} : { persistence }
+        )
     );
 
 // R-TREF: ONE member, and the entry agent told to `delegate` to ITSELF. Rank A cannot
@@ -860,11 +872,13 @@ describe('reference persistence', () => {
         firstStore.dispose();
 
         const database = persistence.load();
-        const secondStore = new SessionStore(
-            DEFAULTS,
-            createHarnessRegistry([fixture.preset]),
-            undefined,
-            { persistence, ...(database === undefined ? {} : { database }) }
+        const secondStore = trackStore(
+            new SessionStore(
+                DEFAULTS,
+                createHarnessRegistry([fixture.preset]),
+                undefined,
+                { persistence, ...(database === undefined ? {} : { database }) }
+            )
         );
 
         const restored = secondStore.get(created.id);
@@ -897,7 +911,7 @@ describe('reference persistence', () => {
 
 describe('POST /tasks references', () => {
     const runtimeOf = (presets: HarnessPreset[]): HarnessRuntime => {
-        const store = new SessionStore(SETTINGS, createHarnessRegistry(presets));
+        const store = trackStore(new SessionStore(SETTINGS, createHarnessRegistry(presets)));
         return createHarnessRuntime({
             settings: SETTINGS,
             defaults: DEFAULTS,

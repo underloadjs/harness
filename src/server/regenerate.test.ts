@@ -55,6 +55,7 @@ import { projectRegeneratePrefix, regenerateReplacementOf } from './regenerate';
 import { createHarnessRuntime } from './runtime';
 import type { HarnessRuntime } from './runtime';
 import { SessionError } from './sessions';
+import type { SessionStore } from './sessions';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const REPO_ROOT = path.resolve(PACKAGE_ROOT, '../../..');
@@ -63,6 +64,16 @@ const SCRATCH_ROOT = path.join(REPO_ROOT, 'Temp', 'W1');
 fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Every store this suite builds via `runtimeOf`, so `afterAll` can close its journal fd
+// BEFORE deleting the scratch roots. On the repo's ntfs-3g Temp mount an unlinked-but-open
+// journal becomes a `.fuse_hidden` entry that `fs.rmSync({ recursive: true })` spins on;
+// disposing the store first makes cleanup identical to a capable filesystem.
+const runtimeStores: SessionStore[] = [];
+const trackStore = (store: SessionStore): SessionStore => {
+    if (!runtimeStores.includes(store)) runtimeStores.push(store);
+
+    return store;
+};
 
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(SCRATCH_ROOT, `regenerate-${label}-`));
@@ -72,6 +83,7 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const store of runtimeStores) store.dispose();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -286,8 +298,8 @@ const refusalOf = async (run: () => Promise<unknown>): Promise<SessionError> => 
     throw new Error('expected the store to refuse the write');
 };
 
-const runtimeOf = (root: string, preset: HarnessPreset): HarnessRuntime =>
-    createHarnessRuntime({
+const runtimeOf = (root: string, preset: HarnessPreset): HarnessRuntime => {
+    const runtime = createHarnessRuntime({
         root,
         settings: SETTINGS,
         defaults: DEFAULTS,
@@ -295,6 +307,11 @@ const runtimeOf = (root: string, preset: HarnessPreset): HarnessRuntime =>
         catalogue: CATALOGUE,
         loadEnvironment: false
     });
+
+    trackStore(runtime.store);
+
+    return runtime;
+};
 
 type JsonAnswer = { status: number; body: Record<string, any> };
 

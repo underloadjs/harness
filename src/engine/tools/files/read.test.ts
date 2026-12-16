@@ -77,6 +77,7 @@ import {
     FILE_READ_WIRE_BUDGET
 } from './read.tool';
 import type { FileReadEntry, FileReadLimits, FileReadResult } from './read.tool';
+import { probeEscapingFileName } from './fs-capabilities.test-support';
 
 // A DIRECT call now receives the `toolText()` envelope, because the whole point of the
 // tool is that a model and a machine consume the same facts in two different renderings
@@ -1720,6 +1721,13 @@ describe('read', () => {
         // is why the case is `runIf`-guarded above), so the fixture is a real file on a
         // real path rather than a mock; the ONLY thing this read differs in from
         // `big-multiline.txt` is how the name is spelled.
+        //
+        // A POSIX-looking host can still mount the repo Temp through ntfs-3g, which
+        // rejects `"` and `\` with EINVAL despite process.platform === 'linux'. Probe the
+        // actual filename operation before seeding; only this escape-heavy path case has
+        // no fixture on such a mount, while every portable read assertion still runs.
+        if (!(await probeEscapingFileName(workdir))) return;
+
         const QUOTES = 200;
         const BACKSLASHES = 40;
         const name = `${'"'.repeat(QUOTES)}${'\\'.repeat(BACKSLASHES)}.txt`; // 244 bytes, inside NAME_MAX

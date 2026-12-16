@@ -40,6 +40,10 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Journals opened by this suite; close their append fds before deleting the Temp roots
+// (an open unlinked journal leaves `.fuse_hidden` on the repo's ntfs-3g mount, which
+// makes `fs.rmSync(..., { recursive: true })` spin). See ./journal.test.ts.
+const journals: HarnessJournal[] = [];
 
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-journal-progress-${label}-`));
@@ -50,6 +54,7 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const journal of journals) journal.close();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -57,6 +62,7 @@ const open = (root: string): HarnessJournal => {
     const journal = new HarnessJournal(root, 'session-1');
 
     journal.open();
+    journals.push(journal);
 
     return journal;
 };

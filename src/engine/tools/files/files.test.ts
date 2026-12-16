@@ -131,6 +131,11 @@ import {
     registration
 } from './files.tool';
 import { edit } from './edit.tool';
+import {
+    probeModeBlocksDirectoryList,
+    probeModeBlocksDirectoryRemove,
+    probeModeBlocksDirectoryWrite
+} from './fs-capabilities.test-support';
 import { write } from './write.tool';
 
 const TEMP_ROOT = fileURLToPath(new URL('../../../../../../Temp', import.meta.url));
@@ -235,10 +240,16 @@ const treeState = async (root: string): Promise<string[]> => {
     return lines;
 };
 
-// `chmod 000` is not a barrier for root, which reads any mode, so the two assertions that
-// depend on a directory refusing to be LISTED are pinned only on a host where the mode
-// binds. Same concession ./write.test.ts makes for permission-driven behavior.
-const permissionsBind = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0;
+// `chmod 000` is not a barrier for root, Windows, or a permission-ignoring mount (the
+// repo's fuseblk Temp reports 0777 for every chmod), so the assertions that depend on a
+// directory refusing to be listed/written are pinned only on a host where the ACTUAL
+// operation is denied. These are measured in beforeAll on the fixture mount through
+// ./fs-capabilities.test-support.ts instead of guessed from platform/uid. Each flag
+// guards only the syscall-specific segment (list vs write vs rmdir), keeping unaffected
+// portable assertions running.
+let directoryListPermissionsBind = false;
+let directoryWritePermissionsBind = false;
+let directoryRemovePermissionsBind = false;
 
 // Counts what a directory really holds, excluding the root itself, in the four numbers a
 // failed copy quotes (D5). Measured rather than hard-coded because `readdir`'s unspecified
@@ -278,6 +289,9 @@ const escapeLink = async (linkPath: string, targetDir: string): Promise<void> =>
 beforeAll(async () => {
     await mkdir(TEMP_ROOT, { recursive: true });
     workdir = await mkdtemp(join(TEMP_ROOT, 'harness-files-'));
+    directoryListPermissionsBind = await probeModeBlocksDirectoryList(workdir);
+    directoryWritePermissionsBind = await probeModeBlocksDirectoryWrite(workdir);
+    directoryRemovePermissionsBind = await probeModeBlocksDirectoryRemove(workdir);
     // The tool resolves every path against the process working directory (no sandbox,
     // same as ./write and ./list), so the relative spellings this suite pins are read
     // relative to the fixture, not to the package source tree.
@@ -1184,7 +1198,7 @@ describe('files move and copy', () => {
         // non-root uid: `copy -> ro/missing/copy.txt` was generic while `copy -> ro/copy.txt`
         // (parent already exists, so that line is a no-op and `copyFile` answers the SAME errno)
         // was `code: 'EACCES'`. Both legs are pinned here: the fixed shape and the untouched one.
-        if (!permissionsBind) return;
+        if (!directoryWritePermissionsBind) return;
 
         await seed('rodest/copy-source.txt', 'payload');
         await seed('rodest/move-source.txt', 'payload');
@@ -1610,7 +1624,7 @@ describe('files move and copy', () => {
     });
 
     it('quantifies the half-built tree a failed copy left in the destination', async () => {
-        if (!permissionsBind) return;
+        if (!directoryListPermissionsBind) return;
 
         await seed('half/a.txt', 'aaa'); // 3 B
         await seed('half/deep/inner.txt', 'inner');
@@ -1851,7 +1865,7 @@ describe('files move and copy', () => {
         });
         expect(swap.message).toContain('The source is a directory too, so the call swaps one tree for the other.');
 
-        if (!permissionsBind) return;
+        if (!directoryListPermissionsBind) return;
 
         // An UNLISTABLE destination directory is counted as non-empty and says the count is
         // unknown: a `000` mode must never read as "empty, so `overwrite` is enough".
@@ -2189,7 +2203,7 @@ describe('files delete', () => {
     });
 
     it('removes a verified-empty directory with rmdir, so a race cannot delete a tree nobody asked for', async () => {
-        if (!permissionsBind) return;
+        if (!directoryRemovePermissionsBind) return;
 
         await dir('race/empty');
 
@@ -2324,7 +2338,7 @@ describe('files delete', () => {
     });
 
     it('names the listing failure of an unreadable directory instead of hiding it behind the directory advice', async () => {
-        if (!permissionsBind) return;
+        if (!directoryListPermissionsBind) return;
 
         await seed('secret/inner/x.txt', 'x');
 

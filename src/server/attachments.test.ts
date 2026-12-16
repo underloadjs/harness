@@ -39,6 +39,7 @@ import type { HarnessRuntime } from './runtime';
 import { createHarnessRuntime } from './runtime';
 import { createHarnessServiceHandler } from './service';
 import { SessionError } from './sessions';
+import type { SessionStore } from './sessions';
 // v2 layout reader (./persistence-test-helpers.ts): this suite pins that attachment bytes reach
 // the persisted session shard, which is a different file than the v1 whole-document state.
 import { readPersistedDocument } from './persistence-test-helpers';
@@ -61,6 +62,15 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Every store this suite builds via `runtimeOf`, so `afterAll` can close its journal fd
+// BEFORE deleting the scratch roots. On the repo's ntfs-3g Temp mount an unlinked-but-open
+// journal becomes a `.fuse_hidden` entry that `fs.rmSync({ recursive: true })` spins on;
+// disposing the store first makes cleanup identical to a capable filesystem.
+const runtimeStores: SessionStore[] = [];
+const trackStore = (store: SessionStore): SessionStore => {
+    if (!runtimeStores.includes(store)) runtimeStores.push(store);
+    return store;
+};
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-attachments-${label}-`));
     roots.push(root);
@@ -68,6 +78,7 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const store of runtimeStores) store.dispose();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -239,14 +250,19 @@ const gatedPreset = (
     return { preset, started };
 };
 
-const runtimeOf = (preset: HarnessPreset, root?: string): HarnessRuntime =>
-    createHarnessRuntime({
+const runtimeOf = (preset: HarnessPreset, root?: string): HarnessRuntime => {
+    const runtime = createHarnessRuntime({
         ...(root === undefined ? {} : { root }),
         settings: SETTINGS,
         defaults: DEFAULTS,
         registry: createHarnessRegistry([preset]),
         loadEnvironment: false
     });
+
+    trackStore(runtime.store);
+
+    return runtime;
+};
 
 // ---------------------------------------------------------------------------
 // HTTP helpers

@@ -51,6 +51,7 @@ import { HarnessError } from '../../util';
 import { MODEL_TOOL_RESULT_BUDGET_BYTES, boundToolResult } from '../../core/result-budget';
 import { modelPayloadBytes } from '../../core/payload-bytes';
 import { MAX_RESULTS_LIMIT, expandBraces, globToRegExp, matchGlob, walkFiles } from './glob';
+import { probeEscapingFileName } from './fs-capabilities.test-support';
 import { FILE_GLOB_CONTENT_BUDGET, GLOB_METADATA, glob, globPageAllowance } from './glob.tool';
 
 const TEMP_ROOT = fileURLToPath(new URL('../../../../../../Temp', import.meta.url));
@@ -449,6 +450,12 @@ describe('glob', () => {
         const restoredCwd = process.cwd();
 
         try {
+            // Capability probe: `"` and `\` are illegal in Windows names and on ntfs-3g
+            // mounts (the repo's fuseblk Temp returns EINVAL), so this fixture can only
+            // exist where the filesystem accepts those characters. Only this escape-cost
+            // case is skipped there; the rest of the glob suite has portable fixtures.
+            if (!(await probeEscapingFileName(fixture))) return;
+
             for (let index = 0; index < 1000; index++) {
                 await seedUnder(fixture, `n"${index}"-目录.txt${'x'.repeat(30)}`, 'x\n');
             }

@@ -27,6 +27,10 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Journals opened by this suite. A `HarnessJournal` holds an append fd; on the repo's
+// ntfs-3g Temp mount an open unlinked file leaves a `.fuse_hidden` entry that makes
+// `fs.rmSync({ recursive: true })` spin, so close every handle before deleting `roots`.
+const journals: HarnessJournal[] = [];
 
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-journal-${label}-`));
@@ -37,6 +41,7 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const journal of journals) journal.close();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -55,6 +60,7 @@ const open = (root: string, sessionId = 'session-1'): HarnessJournal => {
     const journal = new HarnessJournal(root, sessionId);
 
     journal.open();
+    journals.push(journal);
 
     return journal;
 };
@@ -245,9 +251,7 @@ describe('lifecycle', () => {
         // deterministically on every platform, without needing permissions.
         fs.writeFileSync(path.join(root, 'sessions'), 'occupied', 'utf8');
 
-        const journal = new HarnessJournal(root, 'blocked');
-
-        journal.open();
+        const journal = open(root, 'blocked');
 
         expect(journal.error).toBeTypeOf('string');
         expect(journal.failures).toBeGreaterThan(0);

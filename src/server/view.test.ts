@@ -59,6 +59,22 @@ const TEMP_ROOT = path.join(REPO_ROOT, 'Temp');
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Every store/journal this suite opens, so `afterAll` can close their fds BEFORE deleting
+// the scratch roots. On the repo's ntfs-3g Temp mount an unlinked-but-open journal file
+// becomes a `.fuse_hidden` entry that `fs.rmSync({ recursive: true })` spins on; closing
+// the handles first makes cleanup identical to a capable filesystem.
+const stores: SessionStore[] = [];
+const journals: HarnessJournal[] = [];
+const trackStore = (store: SessionStore): SessionStore => {
+    if (!stores.includes(store)) stores.push(store);
+
+    return store;
+};
+const trackJournal = (journal: HarnessJournal): HarnessJournal => {
+    if (!journals.includes(journal)) journals.push(journal);
+
+    return journal;
+};
 
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(TEMP_ROOT, `harness-view-${label}-`));
@@ -69,6 +85,8 @@ const tempRoot = (label: string): string => {
 };
 
 afterAll(() => {
+    for (const store of stores) store.dispose();
+    for (const journal of journals) journal.close();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -235,15 +253,15 @@ const twoRunPreset = (name = 'splitter', firstText = 'part one', secondText = 'p
 const storeOf = (presets: HarnessPreset[], root?: string): SessionStore => {
     const registry = createHarnessRegistry(presets);
 
-    if (root === undefined) return new SessionStore(SETTINGS, registry);
+    if (root === undefined) return trackStore(new SessionStore(SETTINGS, registry));
 
     const persistence = new HarnessPersistence(root);
     const database = persistence.load();
 
-    return new SessionStore(SETTINGS, registry, undefined, {
+    return trackStore(new SessionStore(SETTINGS, registry, undefined, {
         persistence,
         ...(database === undefined ? {} : { database })
-    });
+    }));
 };
 
 const journalFileOf = (root: string, sessionId: string): string =>
@@ -516,7 +534,7 @@ describe('restart reconstruction (R4)', () => {
 
         // A crash-active turn: its events were appended to the log, but its record
         // never reached a document (a failed/lost checkpoint).
-        const journal = new HarnessJournal(path.join(root, 'harness'), created.id);
+        const journal = trackJournal(new HarnessJournal(path.join(root, 'harness'), created.id));
 
         journal.open();
         journal.append({

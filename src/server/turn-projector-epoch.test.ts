@@ -42,6 +42,10 @@ const SCRATCH_ROOT = path.join(REPO_ROOT, 'Temp', 'orch-plan', 'w8');
 fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
 
 const roots: string[] = [];
+// Journals opened by this suite; close their append fds before deleting the Temp roots
+// (an open unlinked journal leaves `.fuse_hidden` on the repo's ntfs-3g mount, which
+// makes `fs.rmSync(..., { recursive: true })` spin). See ./journal.test.ts.
+const journals: HarnessJournal[] = [];
 
 const tempRoot = (label: string): string => {
     const root = fs.mkdtempSync(path.join(SCRATCH_ROOT, `epoch-journal-${label}-`));
@@ -51,7 +55,17 @@ const tempRoot = (label: string): string => {
     return root;
 };
 
+const openJournal = (root: string, sessionId: string): HarnessJournal => {
+    const journal = new HarnessJournal(root, sessionId);
+
+    journal.open();
+    journals.push(journal);
+
+    return journal;
+};
+
 afterAll(() => {
+    for (const journal of journals) journal.close();
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -122,9 +136,7 @@ const nodesOf = (display: ReturnType<typeof foldEvents>['display'], id: string):
 
 describe('the epoch survives the trip to disk and back (T-W8)', () => {
     it('writes the epoch into the durable line and reads the identical frame back', () => {
-        const journal = new HarnessJournal(tempRoot('round-trip'), 'session-epoch');
-
-        journal.open();
+        const journal = openJournal(tempRoot('round-trip'), 'session-epoch');
         expect(journal.error).toBeUndefined();
 
         RESTARTED_CHILD.forEach((event, index) => {
@@ -186,9 +198,7 @@ describe('the epoch survives the trip to disk and back (T-W8)', () => {
     });
 
     it('keeps a record that names no epoch byte-identical through the same trip', () => {
-        const journal = new HarnessJournal(tempRoot('legacy'), 'session-legacy');
-
-        journal.open();
+        const journal = openJournal(tempRoot('legacy'), 'session-legacy');
         expect(journal.error).toBeUndefined();
 
         restarted().forEach((event, index) => {
@@ -252,9 +262,7 @@ describe('the epoch survives the trip to disk and back (T-W8)', () => {
     it('writes the version-1 journal line unchanged apart from the payload key', async () => {
         // The line format is a published, hand-inspectable contract (./journal.ts). Only the
         // payload gained a key: same header, same field order for the envelope, same version.
-        const journal = new HarnessJournal(tempRoot('format'), 'session-format');
-
-        journal.open();
+        const journal = openJournal(tempRoot('format'), 'session-format');
 
         journal.append({
             turnId: 'turn-1',
