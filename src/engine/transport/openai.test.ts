@@ -6,7 +6,7 @@
 // Node environment ON PURPOSE: the `keeps the transport free of any Node built-in
 // import` guard near the end of this file reads `./openai.ts` off disk with `fs` +
 // `fileURLToPath(import.meta.url)`. The repository ROOT config (../../../vitest.config.ts)
-// defaults to `jsdom`, where `import.meta.url` is shimmed to a non-file URL, so a root
+// defaults to `happy-dom`, where `import.meta.url` is shimmed to a non-file URL, so a root
 // `yarn vitest run` failed that one test with `TypeError: The URL must be of scheme
 // file` — the browser-safety pin never actually ran. Same reasoning as the harness
 // package's own node config, and as service/src/server/start.test.ts:1-9.

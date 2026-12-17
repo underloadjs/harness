@@ -42,7 +42,7 @@
 //
 // Node environment ON PURPOSE: every assertion here reads the source tree through
 // `fileURLToPath(import.meta.url)` (./openai.ts, package.json, the tsconfigs). Under the
-// repository ROOT config (../../../vitest.config.ts, `environment: 'jsdom'`) that call
+// repository ROOT config (../../../vitest.config.ts, `environment: 'happy-dom'`) that call
 // threw `TypeError: The URL must be of scheme file` at COLLECTION time — the whole file
 // was an unrunnable suite in a root `yarn vitest run`. The package's own vitest.config.ts
 // already pins `node`; the docblock keeps that true for the root run too. Same reasoning

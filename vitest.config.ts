@@ -18,7 +18,7 @@ import { defineConfig } from 'vitest/config';
 //
 // Node environment: the harness builds and executes underload programs, and the
 // preset tools touch the filesystem and spawn processes, so tests exercise real
-// Node APIs rather than a DOM. The browser client has its own jsdom config at
+// Node APIs rather than a DOM. The browser client has its own happy-dom config at
 // src/frontend/vitest.config.ts and is excluded here.
 //
 // `scripts/**` is in scope on purpose: the packaging helpers and the contract
@@ -35,7 +35,7 @@ export default defineConfig({
         environment: 'node',
         globals: true,
         include: ['src/**/*.{test,spec}.{ts,tsx}', 'scripts/**/*.{test,spec}.{ts,tsx}'],
-        // jsdom-only client tests live under src/frontend and run with
+        // browser-client tests live under src/frontend and run with
         // `yarn test:frontend` (src/frontend/vitest.config.ts).
         exclude: ['**/node_modules/**', '**/dist/**', 'src/frontend/**'],
         passWithNoTests: true,

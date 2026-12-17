@@ -5762,7 +5762,7 @@ aliased to `VITE_*`.
 
 ```bash
 yarn test              # vitest run (library + server + shared)
-yarn test:frontend     # vitest run --config src/frontend/vitest.config.ts (UI, jsdom)
+yarn test:frontend     # vitest run --config src/frontend/vitest.config.ts (UI, happy-dom)
 yarn typecheck         # tsc --noEmit
 yarn build             # regenerate the TWO generated catalogues (harness-tools.manifest.json
                        # + the plugin manifest) — nothing is compiled, see npm Publishing
@@ -5842,7 +5842,7 @@ yarn publish    # prepublishOnly runs, in order: typecheck -> test -> build ->
   `dompurify`, `highlight.js` and `marked` joined them because `src/frontend/ui/markdown.ts`
   imports them: a source-only publish means an installed consumer that evaluates the
   client tree really needs those packages resolvable (there is no bundle that could have
-  inlined them). `jsdom` stays a `devDependency` — only tests import it. Nothing is
+  inlined them). `happy-dom` stays a `devDependency` — only tests use it. Nothing is
   "externalised" any more because nothing is bundled; a consumer's own bundler decides
   that, and `yarn test:package:runtime` fails the release if any declared specifier does
   not resolve from a copied install.

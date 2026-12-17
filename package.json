@@ -106,7 +106,7 @@
     "license": "ISC",
     "devDependencies": {
         "@types/node": "^25.9.1",
-        "jsdom": "^29.0.2",
+        "happy-dom": "^21.0.4",
         "playwright": "^1.65.1",
         "vite": "^8.0.8",
         "vite-node": "^6.0.0",
