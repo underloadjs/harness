@@ -40,6 +40,14 @@
 //   6. a snapshot that needs NO pruning is restored with no diagnostic at all (the tolerant
 //      path is silent, so `restoreErrors` keeps its "what went wrong" meaning).
 //
+// R4 note (restore union): the kernel's restore now UNIONs the switchable tools the rebuild
+// holds that the document never recorded (../engine/harness.ts `restore`, gated on the
+// store's `enableAllTools` build flag). Every pin ABOVE is a no-op under it by construction:
+// a seeded record names the whole switchable population its build can hold, so there is no
+// unrecorded live name to append, and a WITHHELD ghost is never appended either — a switch
+// survives the union exactly as it survived the verbatim restore. The last describe below
+// pins the one case the union DOES change: a tool registered after the save.
+//
 // Everything runs against injected scripted presets and a REAL database root under the
 // repo-root Temp/ directory (no provider, no network), exactly like
 // ./restore-isolation.test.ts and ./persistence.test.ts. "Restart" always means a FRESH
@@ -49,7 +57,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { agent, harness } from '../engine/harness';
+import { agent, harness, tool } from '../engine/harness';
 import type { HarnessStream, HarnessStreamEvent } from '../engine/harness';
 import { createHarnessRegistry, createToolCatalogue, createWebSearchCatalogueEntry, describeHarness } from './harnesses';
 import { SHARED_TOOL_NAMES, createToolboxHarness } from './harnesses/toolbox';
@@ -146,6 +154,44 @@ const toolboxPreset = (): HarnessPreset => ({
             progress,
             // Forwarded UNMODIFIED, exactly as a shipped card receives it, so the store's
             // per-build `enableAllTools` reaches `HarnessConfiguration`.
+            report
+        )
+});
+
+// The SAME card as `toolboxPreset`, rebuilt with ONE extra switchable tool the first process
+// never registered — the shape a deployment takes on when it ships a new tool under an
+// existing card. Registered through the factory's `extraTools` seam, so it lands in the
+// registry before the store's seed/union pass sees it.
+const toolboxPresetWithExtraTool = (): HarnessPreset => ({
+    ...toolboxPreset(),
+    create: (settings, progress, report) =>
+        createToolboxHarness(
+            {
+                agents: {
+                    boss: agent({
+                        model: settings.model,
+                        instruction: 'Scripted toolbox boss.',
+                        stream: answerStream('ok')
+                    }),
+                    helper: agent({
+                        model: settings.model,
+                        instruction: 'Scripted toolbox helper.',
+                        stream: answerStream('ok')
+                    })
+                },
+                entry: 'boss',
+                ranks: { boss: 'A', helper: 'B' },
+                extraTools: {
+                    brandNew: tool({
+                        name: 'brandNew',
+                        description: 'Registered after the save.',
+                        tags: ['prune'],
+                        execute: () => 'brandNew'
+                    })
+                }
+            },
+            settings,
+            progress,
             report
         )
 });
@@ -785,5 +831,46 @@ export const execute = () => ({ switchProbe: true });
         // switched off", and `[]` would be a different byte in every restored record.
         expect(JSON.stringify(readDocument(root).sessions[0].core.discovery)).toEqual(before);
         expect(Object.keys(readDocument(root).sessions[0].core.discovery ?? {})).not.toContain('withheld');
+    });
+});
+
+// R4 — THE UNION, through the store's own rebuild: the kernel's restore appends the switchable
+// tools the rebuild holds that the document never recorded (../engine/harness.ts `restore`,
+// gated on the `enableAllTools` build flag the store sets on BOTH paths). A seeded record names
+// the whole population its build can hold, so this is the ONE shape the union changes: the card
+// gained a tool AFTER the save. The engine-level pins (order, cap, withheld, deny list, the
+// unseeded gate) live in ../engine/harness.discovery.test.ts; this pins the server path and the
+// durable consequence — the next save carries the appended name, so the union is not a per-boot
+// coincidence.
+describe('a tool registered after the save joins the restored session (R4 union)', () => {
+    it('enables the new name on rebuild and writes it back, so a third load sees it committed', async () => {
+        const root = tempRoot('union-new-tool');
+        const first = runtimeOf(root, [toolboxPreset()]);
+        const sessionId = await createSession(first, 'toolbox');
+
+        // The precondition: the seeded toolbox, exactly as every pin above states it.
+        expect(enabledOf(first, sessionId)).toEqual(ENABLED_NAMES);
+        first.store.dispose();
+
+        // The SAME card, rebuilt with one extra switchable tool the first process never had.
+        const later = runtimeOf(root, [toolboxPresetWithExtraTool()]);
+
+        // No prune ran (nothing went stale) and the union did: the committed 24 keep their
+        // order and the newly available name follows, inside the default cap of 32.
+        expect(later.store.restoreErrors).toEqual([]);
+        expect(enabledOf(later, sessionId)).toEqual([...ENABLED_NAMES, 'brandNew']);
+
+        // The appended name is durable, not a per-boot coincidence: the next save states it,
+        // so a third load restores a document that already records it.
+        later.store.dispose();
+
+        expect(readDocument(root).sessions[0].core.discovery?.enabled).toEqual([...ENABLED_NAMES, 'brandNew']);
+
+        const third = runtimeOf(root, [toolboxPresetWithExtraTool()]);
+
+        expect(third.store.restoreErrors).toEqual([]);
+        expect(enabledOf(third, sessionId)).toEqual([...ENABLED_NAMES, 'brandNew']);
+
+        third.store.dispose();
     });
 });

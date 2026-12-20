@@ -6153,6 +6153,13 @@ export type HarnessSnapshot = {
         // Enabled searchable tool names, newest selector match first, then retained
         // prior entries. Capped at maxEnabledTools by the harness; restore trims an
         // over-cap list from the end.
+        //
+        // R4: this is the COMMITTED subset, not a declaration of the whole toolbox — the
+        // document never records which tools existed when it was written, so restore
+        // cannot re-apply it verbatim on a seeded harness. A restore APPENDS, after the
+        // committed entries, every live switchable name the rebuild holds that this list
+        // never recorded (the create-time seed's selection; see `enableAllTools`), and the
+        // cap trims that appended tail first.
         enabled: string[];
         // Per-query offsets for progressive discovery; empty when no query has a
         // continued tail.
@@ -6171,6 +6178,10 @@ export type HarnessSnapshot = {
         // what strictness costs here) — and a name that appears in BOTH lists is treated as
         // switched off, because that is the only reading of a user's decision that survives a
         // stale `enabled` entry.
+        //
+        // R4: the restore union honours this list exactly like the seed does — a withheld
+        // name (or one the host's global provider disables) is never appended, so a switch
+        // survives a restart against the union just as it survived the verbatim restore.
         withheld?: string[];
     };
     // Tools created at runtime (host `createTool` or the model's toolCreate).
@@ -6449,6 +6460,10 @@ export type HarnessConfiguration = {
     // to surface a useful set). Must be a positive safe integer. This is a bound on
     // the enabled set, NOT a cap on selectTools matches: toolRequest reports/omits
     // nothing artificially beyond this configured bound.
+    //
+    // R4: the bound also shapes the restore union — a seeded restore keeps the persisted
+    // entries first, so an over-cap union trims the APPENDED newly-available names first
+    // and never displaces a committed entry.
     maxEnabledTools?: number;
     // START WITH THE WHOLE SWITCHABLE TOOLBOX ON (server-toolbox default, R1).
     //
@@ -6470,11 +6485,20 @@ export type HarnessConfiguration = {
     // the rows rather than thrown.
     //
     // WHAT IT DOES NOT DO: it never enables a core declaration (those are always in context
-    // and spend no slot), it emits no `stateChange` (construction is not a mutation the host
-    // has to persist separately — the server snapshots the harness after creation anyway),
-    // it is NOT snapshot state (a restore re-applies the persisted `discovery.enabled`, so an
-    // existing session keeps exactly the enabled set it committed), and `reset()` still
-    // empties the enabled set: a cleared conversation is a different event from a new one.
+    // and spend no slot), and it emits no `stateChange` (construction is not a mutation the host
+    // has to persist separately — the server snapshots the harness after creation anyway).
+    // `reset()` still empties the enabled set: a cleared conversation is a different event from
+    // a new one.
+    //
+    // R4 — WHAT A RESTORE DOES UNDER THIS FLAG: the persisted `discovery.enabled` is still
+    // re-applied first, in its committed order, but the pass is no longer the whole story —
+    // restore now APPENDS every live switchable name the rebuild holds that the document
+    // never recorded (the seed's own selection: `occupiesSearchableSlot`, minus the host's
+    // deny list, minus the conversation's `withheld` switches), bounded by `maxEnabledTools`
+    // with the appended tail trimmed first. An existing session therefore keeps exactly the
+    // entries it committed AND gains the tools that became available after the snapshot was
+    // written; the flag is NOT snapshot state in either direction, and a harness built
+    // WITHOUT it restores byte-for-byte verbatim, union included.
     enableAllTools?: boolean;
     // Preload the bundled preset catalogue (src/tools/) into the registry. True by
     // default: discovery exists so a large catalogue costs nothing until it is
@@ -6858,6 +6882,12 @@ export type Harness = {
     // fails, and no created-tool source is executed (compilation only). Applying a
     // snapshot is idempotent: tools previously restored here are replaced, not
     // duplicated. Throws HarnessError while an agent run is in progress.
+    //
+    // R4: the enabled set is re-applied from the snapshot and then UNIONED with the
+    // switchable tools the rebuild made available that the document never recorded —
+    // the create-time seed's selection, gated on `HarnessConfiguration.enableAllTools`
+    // (an unseeded harness restores verbatim). Withheld and globally disabled names are
+    // never appended; `maxEnabledTools` trims the appended tail first.
     restore: (snapshot: HarnessSnapshot) => void;
     // Teardown (T1.6, the missing counterpart of `harness.dispose` in the event
     // catalogue). Emits `harness.dispose` ONCE and clears every plugin subscription.
@@ -6881,6 +6911,10 @@ export type Harness = {
     // maxEnabledTools. Persists for the harness's lifetime (not just one call),
     // which is what lets a later turn call a tool discovered earlier. Copied on
     // read; `reset()` empties it.
+    //
+    // R4: on a SEEDED harness a restore appends the switchable names the rebuild made
+    // available after the snapshot was written (the seed's selection, committed entries
+    // first), so this list can grow across a restart without any toolRequest call.
     readonly discoveredTools: string[];
     // THE CONVERSATION'S TOOL SWITCHES — the names the user of THIS session has switched
     // off for its agents (`HarnessConfiguration`'s tool panel, `toolManage enable|disable`,
@@ -6905,7 +6939,9 @@ export type Harness = {
     //     this conversation, never for the tool implementation itself.
     //
     // Independent of `discoveredTools` by construction: a name appears in both lists only in
-    // a hand-edited snapshot, and `restore` resolves that in favour of the switch. `reset()`
+    // a hand-edited snapshot, and `restore` resolves that in favour of the switch. R4's
+    // restore union never APPENDS a withheld name either — a switch survives a restart
+    // against the union exactly as it survived the verbatim restore. `reset()`
     // clears it — a new conversation starts with everything on.
     readonly withheldTools: readonly string[];
     // Whether THIS harness's kernel would let a caller move one name in or out of the
@@ -6957,8 +6993,12 @@ export type Harness = {
     // again on the restore path, so a host that wants `reset` to answer the same toolbox after a
     // restart has to ask for the seed on THAT build too. The shipped store does
     // (`src/server/sessions.ts` `create` for a create, `restoreSession` for a restore) and it is
-    // safe there: `restore()` replaces the enabled set from the persisted snapshot afterwards
-    // (`src/harness.ts` `restore`), so the seed refills nothing until a reset asks for it. Built
+    // safe there: `restore()` re-applies the persisted enabled set first and then appends only
+    // the switchable names the document never recorded (the R4 union, `src/harness.ts`
+    // `restore`) — committed entries keep their exact committed state, withheld and globally
+    // disabled names are never appended, and names the conversation merely evicted or never
+    // matched come back on because the document cannot tell them from tools added after the
+    // snapshot was written. Built
     // unseeded, this seam is a no-op on a restored session and its reset silently answers an
     // empty toolbox while the same session, reset in its own process, answers a full one.
     //

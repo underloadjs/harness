@@ -810,12 +810,16 @@ an error. It is off for a library harness unless you pass it;
 the shipped server passes it on BOTH of its build paths — for every session it CREATES
 (`SessionStore.create` → `buildHarness(…, { enableAllTools: true })`), which is what makes a
 brand-new conversation usable immediately, and for every session it RESTORES
-(`SessionStore.restoreSession`, the same call). The restore
-seed changes nothing about the conversation that comes back: `harness.restore()` ends by
-replacing the enabled set wholesale with the persisted `discovery.enabled`
-(`src/harness.ts` `restore()`), so a restart still cannot switch a tool back on for a conversation
-that had switched it off — a restored session keeps exactly the set it committed, and the
-switched-off names travel with it in the snapshot's additive `discovery.withheld`. It is there
+(`SessionStore.restoreSession`, the same call). On the restore path the seed is a
+capability flag, not a wholesale refill: `harness.restore()` re-applies the persisted
+`discovery.enabled` first (`src/harness.ts` `restore()`), so a restart still cannot switch a
+tool back on for a conversation that had switched it off — the switched-off names travel with
+it in the snapshot's additive `discovery.withheld` — and since R4 it then APPENDS the
+switchable names the REBUILD holds that the document never recorded (the seed's own selection:
+deny list and withheld names excluded, `maxEnabledTools` trimming the appended tail first).
+The document never records the tool universe at write time, so a name merely evicted or never
+matched is indistinguishable from one registered after the save, and the union admits it — a
+restored session keeps every entry it committed AND gains what became available since. It is there
 because the RESET re-seam below is gated on that same build configuration, which belongs to the
 process that built the harness: built unseeded, a session reset after a restart had no seed to
 re-run. A session RESET is the other event that starts a new conversation, so the server re-runs
@@ -823,8 +827,10 @@ the same pass there (`SessionStore.reset` → `harness.enableAllSwitchableTools(
 in every process — `create → reset` and `create → restart → reset` are the same toolbox. A restart
 on its own is not, and stays exactly as described above. A record written before this seed existed
 is no exception: nothing about the posture is stored per session (the committed set already is,
-inside the snapshot), so a legacy session refills on its first RESET like any other, and a plain
-restart of one never refills it. The ONE case that still resets to an empty toolbox is a session
+inside the snapshot), so a legacy session refills on its first RESET like any other — and since
+R4 a plain restart of one ALSO picks up the switchable tools the rebuild made available that its
+short `enabled` list never named (the union above; withheld names still never come back). The ONE
+case that still resets to an empty toolbox is a session
 whose preset factory withholds the seed from the configuration — an injected or scripted preset
 that builds its own harness (`src/server/session-reset-toolbox.test.ts`,
 `src/server/sessions.test.ts`); every shipped preset forwards it, and a library `harness()` caller

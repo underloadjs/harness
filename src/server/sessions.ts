@@ -3070,12 +3070,15 @@ export class SessionStore {
     //
     //   - `create`: the seed IS the starting set. A session that has never run gets every
     //     switchable tool ticked instead of making the model spend a discovery round trip first.
-    //   - `restoreSession`: the seed is a CAPABILITY FLAG, not a refill. `harness.restore()` ends
-    //     by replacing the enabled set wholesale with the persisted `discovery.enabled`
-    //     (src/harness.ts `restore` -> `setActiveTools` — it clears first), so the conversation still
-    //     comes back with exactly the set it COMMITTED, including an empty one. A restart has
-    //     never refilled a session that had switched tools off, and still does not; what the seed
-    //     on this path adds is the ability to re-run later.
+    //   - `restoreSession`: the seed is a CAPABILITY FLAG, not a wholesale refill.
+    //     `harness.restore()` re-applies the persisted `discovery.enabled` first (src/harness.ts
+    //     `restore` -> `setActiveTools` — it clears first), so the conversation still comes back
+    //     with the entries it COMMITTED, in their committed order, including an empty set — and
+    //     since R4 it then APPENDS the switchable names the REBUILD holds that the document never
+    //     recorded (a newly registered tool, a capability gate this build opened), withheld and
+    //     globally disabled names excluded. A restart has never refilled a session that had
+    //     switched tools off, and still does not; what the seed on this path adds is the ability
+    //     to re-run later, plus the union's membership rule.
     //
     // WHY THE RESTORE PATH HAS TO ASK AT ALL: the seed lives in `HarnessConfiguration`, and the
     // reset re-seam (`Harness.enableAllSwitchableTools`, src/harness.ts) is gated on exactly that
@@ -4829,8 +4832,10 @@ export class SessionStore {
     //     in `createdTools`, so it is not in the registry yet at this point, and `restore()`
     //     counts such a name as available (../harness.ts:11609) — dropping it would switch a
     //     session's own runtime tool off after a restart.
-    // Everything else keeps its switch state verbatim, so a restore that prunes nothing is
-    // byte-identical to the previous behaviour.
+    // Everything else keeps its switch state verbatim: a restore that prunes nothing hands the
+    // kernel the document exactly as it arrived (since R4 the KERNEL then unions the rebuild's
+    // unrecorded switchable names into it on a seeded harness — a store-side decision, not a
+    // pruning one, and invisible to the copy this method returns).
     //
     // The snapshot is COPIED rather than mutated: `record.core` is the parsed document and a
     // frame that needed no pruning is restored exactly as it arrived (the lane rule again).

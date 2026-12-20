@@ -1871,6 +1871,15 @@ things decide what it seeds:
   (pinned by `src/server/session-reset-toolbox.test.ts`, including the committed-EMPTY case, which
   is also the shape of a record written before the seed existed: a legacy session refills on its
   first RESET and never on a plain restart — nothing per-record is stored, so nothing migrates).
+  CORRECTED IN PLACE 2026-12-20 (R4): the overwrite gained a tail — on a SEEDED harness `restore()`
+  re-applies the persisted set and then APPENDS every live switchable name the rebuild holds that
+  the document never recorded (the seed's selection: deny list and withheld names excluded, cap
+  trims the appended tail first), because the snapshot records the committed set and never the tool
+  universe at write time. A switch still never comes back on a restart (the committed-EMPTY pin
+  stands: every name there is withheld, so the union has nothing to append), but a legacy record
+  with a merely SHORT `enabled` list and nothing withheld now picks up the missing switchables on a
+  plain restart — indistinguishable from tools registered after the save — and refills on RESET
+  like any other. An UNSEEDED harness restores verbatim, union included.
   CORRECTED IN PLACE 2026-11-13 (F2-2): the sentence
   this bullet used to carry — "`reset()` still empties the set — a cleared conversation is a
   different event from a new one" — is true of the KERNEL and was false of the SERVER. The

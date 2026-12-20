@@ -1079,9 +1079,10 @@ describe('R1 — a brand-new session starts with the whole toolbox on', () => {
 
         // AC4: the restore changes no switch state. The restore BUILD now runs the seed pass
         // (src/server/sessions.ts — that is what arms the reset re-run in this process), but
-        // `harness.restore()` replaces the enabled set with the persisted one straight afterwards,
-        // so the conversation comes back with exactly what it committed: the one name it switched
-        // off is still off after the restart, and nothing else moved.
+        // `harness.restore()` re-applies the persisted set straight afterwards, and its R4 union
+        // appends only switchable names the document never recorded — never one the conversation
+        // switched off — so the conversation comes back with exactly what it committed: the one
+        // name it switched off is still off after the restart, and nothing else moved.
         expect(namesWhere(rows, (row) => row.enabled)).toEqual(ROW_ORDER.filter((name) => name !== 'syntax'));
     });
 });

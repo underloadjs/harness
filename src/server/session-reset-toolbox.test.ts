@@ -28,11 +28,14 @@
 //      seeded one. The store now asks for the seed on both build paths (`./sessions.ts` `create`
 //      and `restoreSession`) — pinned row-for-row, and pinned as durable in the persisted
 //      document;
-//   5. the RESTORE itself is still a no-refill, which is what makes (4) safe: the restore-path
-//      seed is overwritten by `harness.restore()` (`../harness.ts` `restore` replaces the enabled
-//      set via `setActiveTools`), so a session that switched names off — even ALL of them — comes
-//      back with exactly the set it committed, in the rows AND in the document the restarted
-//      process writes;
+//   5. the RESTORE itself still never refills a SWITCHED-OFF name, which is what makes (4) safe:
+//      `harness.restore()` re-applies the committed set first (`../harness.ts` `restore` via
+//      `setActiveTools`) and its R4 union appends only names the document never recorded — never
+//      a withheld one — so a session that switched names off, even ALL of them, comes back with
+//      exactly the set it committed, in the rows AND in the document the restarted process writes.
+//      (On a same-build restart there are no unrecorded live names at all, so every pin below is
+//      byte-identical to the pre-R4 kernel; the union's own pins live in
+//      ../engine/harness.discovery.test.ts and ./restore-enabled-tool-prune.test.ts);
 //   6. a preset whose factory DROPS the store's report (a scripted fixture, a library handle, the
 //      CLI) stays an unseeded toolbox through create, reset, and restart-then-reset: the gate above
 //      is what keeps `reset` and `create` two names for ONE posture, and it is not removed. What
@@ -47,8 +50,8 @@
 //   - ../harness.ts                  — `seedSwitchableTools` (the one pass, and its
 //                                      `configuration.enableAllTools === true` call at the end of
 //                                      construction), `enableAllSwitchableTools` (gated on that same
-//                                      configuration), `reset`, and the overwrite `restore` performs
-//                                      when it hands the persisted set to `setActiveTools`
+//                                      configuration), `reset`, and the re-apply-plus-union `restore`
+//                                      performs when it hands the persisted set to `setActiveTools`
 //   - ../types/index.ts              — `HarnessConfiguration.enableAllTools`,
 //                                      `Harness.enableAllSwitchableTools`
 //   - ../harness-server.swagger.yaml         — `SessionToolSummary.enabled` (the promise's wording)
@@ -517,8 +520,10 @@ describe('POST /sessions/{id}/reset re-applies the new-session toolbox seed', ()
     });
 
     // Requirement 2: the restore build now carries the seed (./sessions.ts `restoreSession`), and
-    // that is only safe because `harness.restore()` REPLACES the enabled set with the persisted one
-    // (../harness.ts `restore` -> `setActiveTools`) before the session is ever published. Pinned
+    // that is only safe because `harness.restore()` re-applies the persisted enabled set first
+    // (../harness.ts `restore` -> `setActiveTools`) before the session is ever published, and its
+    // R4 union appends nothing a withheld name covers — a switch survives the restart against the
+    // union exactly as it survived the verbatim restore. Pinned
     // from both sides: the
     // switches a conversation moved stay moved, and the document the restarted process writes next
     // still reflects the committed set rather than the construction seed.
@@ -569,16 +574,17 @@ describe('POST /sessions/{id}/reset re-applies the new-session toolbox seed', ()
         expect(namesWhere(await rowsOf(reopened.api, sessionId), (row) => row.enabled)).toEqual(ROW_ORDER);
     });
 
-    // The strongest form of the same guarantee: a committed set that is EMPTY. A seed that
-    // UNIONED into the restored set instead of being replaced by it would light up here.
-    //
-    // This is also the shape of a LEGACY record — one written before the seed existed, whose
-    // `discovery.enabled` holds the handful of names a `toolRequest` round happened to match (or
-    // nothing at all). It restores exactly as written, and its first RESET refills: the product
-    // rule the seed exists for is "a new conversation starts with every tool on", and a reset
-    // starts a new conversation. No posture field is stored on the record, so no per-record
-    // migration is needed for that to hold.
-    it('a committed EMPTY set survives a restart — the restore replaces the seed, never merges it', async () => {
+    // The strongest form of the same guarantee: a committed set that is EMPTY. The R4 union
+    // appends only names the document never recorded AND the conversation never switched off —
+    // every switchable name here was switched off, so the union has nothing to append and the
+    // empty set survives. (A LEGACY record whose enabled list is merely SHORT — the handful a
+    // `toolRequest` round matched, nothing withheld — is the shape the union DOES fill on a
+    // seeded rebuild: the document cannot tell it from a record written before those tools
+    // existed, and the seed posture says a restored session should hold them. Its first RESET
+    // still refills: the product rule the seed exists for is "a new conversation starts with
+    // every tool on", and a reset starts a new conversation. No posture field is stored on the
+    // record, so no per-record migration is needed for that to hold.)
+    it('a committed EMPTY set survives a restart — the R4 union appends nothing a switch covers', async () => {
         stubKeylessSearch();
         const root = tempRoot('restart-empty-set');
         const { api } = openPair(root);

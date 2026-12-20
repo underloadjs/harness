@@ -1618,3 +1618,192 @@ describe('the conversation tool switch (the withheld set)', () => {
     });
 });
 
+// ---------------------------------------------------------------------------
+// R4 — THE RESTORE UNION: a restored session gains the switchable tools the rebuild
+// made available that the document never recorded.
+//
+// The snapshot records the COMMITTED capped set and never the tool universe at write time,
+// so restore cannot tell "registered after the snapshot" from "trimmed/evicted since" —
+// the union is therefore the create-time SEED's selection applied on the resume path
+// (../harness.ts `restore`), gated on the same `enableAllTools` flag: an unseeded harness
+// restores byte-for-byte verbatim. Pinned here:
+//   - a tool that did not exist when the snapshot was written is enabled AND declared
+//     after restore, with the committed entries keeping their exact committed order;
+//   - withheld (operator switch) and globally disabled names are never appended;
+//   - `maxEnabledTools` trims the appended tail first and never displaces a committed
+//     entry;
+//   - a capability-gated family (browser/canvas, default-OFF) joins only when THIS build
+//     configured it — unconfigured, it registers nothing and the union has no name to add;
+//   - create/reset semantics are untouched — the seed describes above pin those, and the
+//     no-flag restore path below pins the gate itself.
+// ---------------------------------------------------------------------------
+
+describe('the restore union — R4: newly available switchable tools join a restored session', () => {
+    // The rebuild's registry: the two committed fixtures PLUS one tool that did not exist
+    // when the source snapshot was written. Registered last, so registration order puts it
+    // behind `file-00`/`file-01` exactly like a tool a deployment added after the save.
+    const withBrandNew = {
+        ...fixtures(2),
+        brandNew: tool({ name: 'brandNew', description: 'brandNew fixture.', tags: ['widgets'], execute: () => 'brandNew' })
+    };
+
+    const committedSeed = seedOf(['file-00', 'file-01']);
+
+    const sourceOf = (tools: Record<string, ReturnType<typeof tool>>, maxEnabledTools?: number) =>
+        harness({
+            agents: { writer: brain(scripted([answer('source')])) },
+            tools,
+            presets: false,
+            ...(maxEnabledTools === undefined ? {} : { maxEnabledTools }),
+            enableAllTools: true
+        });
+
+    const targetOf = (
+        tools: Record<string, ReturnType<typeof tool>>,
+        configuration: Partial<{
+            maxEnabledTools: number;
+            seed: boolean;
+            browser: boolean;
+            canvas: boolean;
+            deny: string;
+            seen: HarnessStreamRequest[];
+        }> = {}
+    ) =>
+        harness({
+            agents: {
+                writer: brain(
+                    scripted([answer('restored')], configuration.seen)
+                )
+            },
+            tools,
+            presets: false,
+            ...(configuration.seed === false ? {} : { enableAllTools: true }),
+            ...(configuration.maxEnabledTools === undefined
+                ? {}
+                : { maxEnabledTools: configuration.maxEnabledTools }),
+            ...(configuration.browser === undefined ? {} : { browser: configuration.browser }),
+            ...(configuration.canvas === undefined ? {} : { canvas: configuration.canvas }),
+            ...(configuration.deny === undefined
+                ? {}
+                : { toolSettings: { isToolDisabled: (name: string) => name === configuration.deny } })
+        });
+
+    it('enables and declares a tool that did not exist when the snapshot was written', async () => {
+        const snapshot = JSON.parse(JSON.stringify(sourceOf(fixtures(2)).snapshot())) as HarnessSnapshot;
+
+        // The document states the COMMITTED set only — `brandNew` is nowhere in it. That is
+        // the whole premise: the snapshot never recorded the universe, so the union cannot
+        // be universe-restricted.
+        expect(snapshot.discovery.enabled).toEqual(committedSeed);
+
+        const seen: HarnessStreamRequest[] = [];
+        const target = targetOf(withBrandNew, { seen });
+        target.restore(snapshot);
+
+        // Committed order first, the newly available name appended after.
+        expect(target.discoveredTools).toEqual([...committedSeed, 'brandNew']);
+
+        // AND declared to the next request — enabled without a declaration would be a slot
+        // the model can never spend.
+        await target('continue');
+
+        expect((seen[0].tools ?? []).map((declaration) => declaration.name)).toEqual([
+            'toolRequest',
+            'tasks',
+            ...committedSeed,
+            'brandNew'
+        ]);
+    });
+
+    it('never appends a withheld name — the operator switch survives the union', () => {
+        const source = sourceOf(fixtures(2));
+
+        source.runtime.manageTool(undefined, { operation: 'disable', name: 'file-01' });
+        source.runtime.manageTool(undefined, { operation: 'disable', name: 'tasks' });
+
+        const snapshot = JSON.parse(JSON.stringify(source.snapshot())) as HarnessSnapshot;
+
+        expect(snapshot.discovery.enabled).toEqual(seedOf(['file-00']));
+        expect(snapshot.discovery.withheld).toEqual(['file-01', 'tasks']);
+
+        const target = targetOf(withBrandNew);
+        target.restore(snapshot);
+
+        // The committed set minus the switch, the union appended — and `file-01` is NOT
+        // among the appended names even though it is live and switchable in this build.
+        expect(target.discoveredTools).toEqual([...seedOf(['file-00']), 'brandNew']);
+        expect(target.withheldTools).toEqual(['file-01', 'tasks']);
+    });
+
+    it('never appends a name the deployment denies globally', () => {
+        const snapshot = JSON.parse(JSON.stringify(sourceOf(fixtures(2)).snapshot())) as HarnessSnapshot;
+
+        // The deny list is a per-build fact the document cannot carry (the seed skips it for
+        // the same reason), so the union must consult the LIVE provider exactly like the
+        // construction pass does.
+        const denied = targetOf(withBrandNew, { deny: 'brandNew' });
+        denied.restore(snapshot);
+
+        expect(denied.discoveredTools).toEqual(committedSeed);
+    });
+
+    it('adds a capability-gated family only when THIS build configured it', () => {
+        const snapshot = JSON.parse(JSON.stringify(sourceOf(fixtures(1)).snapshot())) as HarnessSnapshot;
+
+        // Unconfigured on BOTH sides: the browser/canvas rows register nothing, so the union
+        // has no name to add and the committed set is the whole answer.
+        const plain = targetOf(fixtures(1));
+        plain.restore(snapshot);
+
+        expect(plain.discoveredTools).toEqual(seedOf(['file-00']));
+
+        // Configured on the rebuild: all seven default-OFF rows are live and switchable HERE
+        // (browser block, then canvas block, in harness.ts registration order), so the union
+        // admits them after the committed entries.
+        const configured = targetOf(fixtures(1), { browser: true, canvas: true });
+        configured.restore(snapshot);
+
+        expect(configured.discoveredTools).toEqual([
+            ...seedOf(['file-00']),
+            'screenshot',
+            'browser',
+            'userClick',
+            'userType',
+            'canvas',
+            'userDraw',
+            'userView'
+        ]);
+    });
+
+    it('keeps the committed entries first and trims the appended tail at maxEnabledTools', () => {
+        const snapshot = JSON.parse(JSON.stringify(sourceOf(withBrandNew).snapshot())) as HarnessSnapshot;
+
+        // An edited/legacy document can name fewer entries than the cap: the union fills the
+        // remaining slots in registration order and never displaces a committed entry.
+        snapshot.discovery.enabled = ['toolRegistry'];
+        const filling = targetOf(withBrandNew, { maxEnabledTools: 3 });
+        filling.restore(snapshot);
+
+        expect(filling.discoveredTools).toEqual(['toolRegistry', 'toolList', 'toolManage']);
+
+        // A full cap: EVERY appended name drops first — the committed leading entries are
+        // untouched, which is the "append after, trim from the end" order made explicit.
+        const full = targetOf(withBrandNew, { maxEnabledTools: 3 });
+        full.restore(JSON.parse(JSON.stringify(sourceOf(withBrandNew).snapshot())) as HarnessSnapshot);
+
+        expect(full.discoveredTools).toEqual(['toolRegistry', 'toolList', 'toolManage']);
+    });
+
+    it('leaves an unseeded harness verbatim — the union belongs to the seed posture', () => {
+        const snapshot = JSON.parse(JSON.stringify(sourceOf(withBrandNew).snapshot())) as HarnessSnapshot;
+
+        // The gate is `configuration.enableAllTools`, the ONE auto-enable posture: a library
+        // consumer that never asks for the seed keeps its committed set byte-for-byte through
+        // a restore that registers more switchable tools than the document names.
+        const target = targetOf(withBrandNew, { seed: false });
+        target.restore(snapshot);
+
+        expect(target.discoveredTools).toEqual([...committedSeed, 'brandNew']);
+    });
+});
+

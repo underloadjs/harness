@@ -19847,8 +19847,51 @@ export const harness = (configuration: HarnessConfiguration): Harness => {
         // exact "I switched it off and it came back" bug on restart. The drop is local to
         // this pass: nothing about the capped set's own arithmetic changes.
         const withheldFromSnapshot = new Set(restoredWithheld);
+        const persistedEnabled = next.discovery.enabled.filter((name) => !withheldFromSnapshot.has(name));
 
-        setActiveTools(next.discovery.enabled.filter((name) => !withheldFromSnapshot.has(name)));
+        // R4 — THE RESTORE UNION: a restored session gains the switchable tools the
+        // REBUILD made available that the document never recorded.
+        //
+        // WHY THE UNION IS NOT UNIVERSE-RESTRICTED: `snapshot()` records only the capped
+        // `discovery.enabled` list (plus `withheld` and `createdTools`) — never the set of
+        // tools that existed when the document was written — so restore cannot tell a
+        // tool that is NEW since the snapshot from one merely trimmed, evicted, or never
+        // matched. The document carries no universe to restrict against. The union is
+        // therefore the create-time SEED's posture applied on the resume path: every live
+        // switchable name the rebuilt harness holds that is neither recorded nor switched
+        // off joins the set, in registration order, AFTER the persisted entries — exactly
+        // the selection `seedSwitchableTools` makes (same predicate `occupiesSearchableSlot`,
+        // same deny-list and withheld exclusions), which is why a capability-gated family
+        // (browser/canvas, default-OFF) joins only when THIS build configured it: an
+        // unconfigured family registers nothing, so there is no name to append.
+        //
+        // WHY IT IS GATED ON `configuration.enableAllTools`: the flag is the ONE auto-enable
+        // posture this kernel has — construction seeds under it, `enableAllSwitchableTools`
+        // re-seeds under it, and a library consumer that never passes it stays byte-for-byte
+        // empty through create, reset, AND restore. Unioning an unseeded harness would fill
+        // an enabled set its own contract says stays empty until a discovery call.
+        //
+        // ORDER AND CAP: persisted entries keep their committed order first, appended names
+        // follow; `setActiveTools` caps in iteration order, so `maxEnabledTools` trims the
+        // appended tail first and never displaces a committed entry. A withheld (operator
+        // switch) or globally disabled name is excluded here — the same two exclusions the
+        // seed makes — so a switch survives the restart and unioning cannot undo it.
+        let restoredEnabled = persistedEnabled;
+
+        if (configuration.enableAllTools === true) {
+            const committed = new Set(persistedEnabled);
+            const newlyAvailable = Object.keys(tools).filter(
+                (name) =>
+                    !committed.has(name) &&
+                    !withheldFromSnapshot.has(name) &&
+                    !isToolGloballyDisabled(name) &&
+                    occupiesSearchableSlot(name)
+            );
+
+            restoredEnabled = [...persistedEnabled, ...newlyAvailable];
+        }
+
+        setActiveTools(restoredEnabled);
 
         // Replace the live switch set with the snapshot's, in sorted-write order. Absent
         // key (every v2 file written before this feature) means an empty set, which is why
